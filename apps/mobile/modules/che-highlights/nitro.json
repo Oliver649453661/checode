@@ -1,0 +1,20 @@
+{
+  "$schema": "https://nitro.margelo.com/nitro.schema.json",
+  "cxxNamespace": ["chehighlights"],
+  "ios": {
+    "iosModuleName": "CheHighlightsNative"
+  },
+  "android": {
+    "androidNamespace": ["chehighlights"],
+    "androidCxxLibName": "chehighlights"
+  },
+  "autolinking": {
+    "CheHighlights": {
+      "all": {
+        "language": "c++",
+        "implementationClassName": "HybridCheHighlights"
+      }
+    }
+  },
+  "ignorePaths": ["node_modules", "Vendor"]
+}

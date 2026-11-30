@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--che-font-sans);
+  --font-mono: var(--che-font-mono);
+  --color-background: var(--che-background);
+  --color-foreground: var(--che-foreground);
+  --color-popover: var(--che-popover);
+  --color-popover-foreground: var(--che-popover-foreground);
+  --color-primary: var(--che-primary);
+  --color-primary-foreground: var(--che-primary-foreground);
+  --color-muted: var(--che-muted);
+  --color-muted-foreground: var(--che-muted-foreground);
+  --color-accent: var(--che-accent);
+  --color-accent-foreground: var(--che-accent-foreground);
+  --color-border: var(--che-border);
+  --color-input: var(--che-input);
+  --color-ring: var(--che-ring);
+  --radius-sm: calc(var(--che-radius) - 4px);
+  --radius-md: calc(var(--che-radius) - 2px);
+  --radius-lg: var(--che-radius);
+  --radius-xl: calc(var(--che-radius) + 4px);
+  --radius-2xl: calc(var(--che-radius) + 8px);
+}
+
+:host {
+  --che-font-sans:
+    "DM Sans Variable", "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui,
+    sans-serif;
+  --che-font-mono:
+    "SF Mono", "SFMono-Regular", "JetBrains Mono", Consolas, "Liberation Mono", Menlo, monospace;
+  --che-radius: 0.625rem;
+  --che-background: white;
+  --che-foreground: oklch(0.269 0 0);
+  --che-popover: white;
+  --che-popover-foreground: oklch(0.269 0 0);
+  --che-primary: oklch(0.488 0.217 264);
+  --che-primary-foreground: white;
+  --che-destructive: oklch(0.577 0.245 27.325);
+  --che-muted: rgb(0 0 0 / 4%);
+  --che-muted-foreground: oklch(0.556 0 0);
+  --che-accent: rgb(0 0 0 / 4%);
+  --che-accent-foreground: oklch(0.269 0 0);
+  --che-border: rgb(0 0 0 / 8%);
+  --che-input: rgb(0 0 0 / 10%);
+  --che-ring: oklch(0.488 0.217 264);
+  color: var(--che-foreground);
+  font-family: var(--che-font-sans);
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--che-border);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--che-ring) 72%, transparent);
+  outline-offset: -2px;
+}
+
+/* Utility display classes must not override the native hidden state. */
+[hidden] {
+  display: none !important;
+}

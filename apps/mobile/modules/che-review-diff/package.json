@@ -1,0 +1,19 @@
+{
+  "name": "@cheche/mobile-review-diff-native",
+  "version": "0.0.0",
+  "private": true,
+  "expo-module": {
+    "ios": {
+      "modules": [
+        "CheReviewDiffModule"
+      ]
+    },
+    "android": {
+      "modules": [
+        "expo.modules.chereviewdiff.CheReviewDiffModule"
+      ]
+    }
+  },
+  "author": "cheche",
+  "license": "MIT"
+}

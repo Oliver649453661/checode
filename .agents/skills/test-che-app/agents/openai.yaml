@@ -1,0 +1,4 @@
+interface:
+  display_name: "Che App Testing"
+  short_description: "Test web and desktop in Che's Browser panel"
+  default_prompt: "Use $test-che-app to verify the affected web or desktop flow through Che's Browser panel."

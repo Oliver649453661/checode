@@ -1,0 +1,20 @@
+{
+  "name": "@cheche/secret-provider-definitions",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./registry": {
+      "types": "./src/registry.ts",
+      "import": "./src/registry.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit"
+  },
+  "dependencies": {
+    "@cheche/secret-provider-core": "workspace:*",
+    "@cheche/secret-provider-onepassword": "workspace:*"
+  },
+  "author": "cheche",
+  "license": "MIT"
+}

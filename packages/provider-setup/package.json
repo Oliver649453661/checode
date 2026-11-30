@@ -1,0 +1,25 @@
+{
+  "name": "@cheche/provider-setup",
+  "version": "0.1.0",
+  "private": true,
+  "author": "cheche",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./Discovery": "./src/Discovery.ts",
+    "./Install": "./src/Install.ts",
+    "./Login": "./src/Login.ts",
+    "./Recipes": "./src/Recipes.ts",
+    "./Releases": "./src/Releases.ts",
+    "./Runtime": "./src/Runtime.ts",
+    "./Types": "./src/Types.ts",
+    "./Versions": "./src/Versions.ts"
+  },
+  "dependencies": {
+    "@cheche/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:"
+  }
+}

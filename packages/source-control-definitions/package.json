@@ -1,0 +1,27 @@
+{
+  "name": "@cheche/source-control-definitions",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./registry": {
+      "types": "./src/registry.ts",
+      "import": "./src/registry.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit"
+  },
+  "dependencies": {
+    "@cheche/source-control-azure-devops": "workspace:*",
+    "@cheche/source-control-bitbucket": "workspace:*",
+    "@cheche/source-control-core": "workspace:*",
+    "@cheche/source-control-cursor-origin": "workspace:*",
+    "@cheche/source-control-forgejo": "workspace:*",
+    "@cheche/source-control-gitcafe": "workspace:*",
+    "@cheche/source-control-github": "workspace:*",
+    "@cheche/source-control-gitlab": "workspace:*",
+    "@cheche/source-control-tanstack-source": "workspace:*"
+  },
+  "author": "cheche",
+  "license": "MIT"
+}

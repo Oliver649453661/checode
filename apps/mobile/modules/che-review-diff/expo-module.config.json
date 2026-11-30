@@ -1,0 +1,10 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["CheReviewDiffModule"],
+    "podspecPath": "CheReviewDiffNative.podspec"
+  },
+  "android": {
+    "modules": ["expo.modules.chereviewdiff.CheReviewDiffModule"]
+  }
+}

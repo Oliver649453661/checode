@@ -1,0 +1,19 @@
+{
+  "name": "@cheche/mobile-terminal-native",
+  "version": "0.0.0",
+  "private": true,
+  "expo-module": {
+    "ios": {
+      "modules": [
+        "CheTerminalModule"
+      ]
+    },
+    "android": {
+      "modules": [
+        "expo.modules.cheterminal.CheTerminalModule"
+      ]
+    }
+  },
+  "author": "cheche",
+  "license": "MIT"
+}

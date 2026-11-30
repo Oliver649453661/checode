@@ -1,0 +1,20 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["CheNativeControlsModule", "CheKeyboardCommandsModule"],
+    "appDelegateSubscribers": [
+      "CheWorkspaceOrientationSubscriber",
+      "CheMenuDismissTouchGateSubscriber",
+      "CheBackgroundGraceSubscriber"
+    ]
+  },
+  "android": {
+    "modules": [
+      "expo.modules.chenativecontrols.CheNativeControlsModule",
+      "expo.modules.chenativecontrols.CheWorkspaceNavigationModule",
+      "expo.modules.chenativecontrols.CheKeyboardCommandsModule",
+      "expo.modules.chenativecontrols.CheFoldPostureModule",
+      "expo.modules.chenativecontrols.CheSecretInputModule"
+    ]
+  }
+}
