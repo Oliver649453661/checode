@@ -7,10 +7,11 @@ import * as Path from "effect/Path";
 
 import {
   androidSdk,
-  buildRunTitle,
+  clientStatus,
+  ensureClient,
   NativeClientError,
   prebuildAndroid,
-  remoteBuildState,
+  resolveArtifact,
 } from "./mobile-native-client.ts";
 
 const caches = [".gradle/history", "app/.cxx/object"];
@@ -91,63 +92,90 @@ it.layer(NodeServices.layer)("androidSdk", (it) => {
   );
 });
 
-it("finds a Blacksmith build by its run title and reads its state", () => {
-  const fingerprint = "a".repeat(40);
-  const title = buildRunTitle("android", "x86_64", fingerprint);
-  assert.strictEqual(title, `Dev client android x86_64 ${fingerprint}`);
-  assert.strictEqual(buildRunTitle("ios", null, fingerprint), `Dev client ios ${fingerprint}`);
-  const run = (
-    createdAt: string,
-    status: string,
-    conclusion: string | null,
-    displayTitle = title,
-  ) => ({
-    displayTitle,
-    status,
-    conclusion,
-    createdAt,
-  });
-  const since = Date.parse("2026-11-09T12:00:00Z");
-  assert.strictEqual(remoteBuildState([], title, since), "none");
-  // Another client's run, and a run from before this wait, say nothing about this build.
-  assert.strictEqual(
-    remoteBuildState(
-      [
-        run(
-          "2026-11-09T12:05:00Z",
-          "in_progress",
-          null,
-          buildRunTitle("android", "arm64-v8a", fingerprint),
-        ),
-        run("2026-11-09T11:00:00Z", "completed", "failure"),
-      ],
-      title,
-      since,
-    ),
-    "none",
+it.layer(NodeServices.layer)("resolveArtifact (local cache mode)", (it) => {
+  it.effect("reuses a locally cached APK without reading remote cache credentials", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "native-client-home-" });
+      const fp = "a".repeat(40);
+      const cachedDir = path.join(
+        home,
+        ".cache/checode/native-clients/artifacts/android/development-x86_64",
+        fp,
+      );
+      yield* fs.makeDirectory(cachedDir, { recursive: true });
+      yield* fs.writeFileString(path.join(cachedDir, "app-debug.apk"), "apk-bytes");
+      yield* fs.writeFileString(`${cachedDir}.json`, JSON.stringify({ buildMs: 4200 }));
+
+      let built = false;
+      const resolved = yield* resolveArtifact(home, "android", "x86_64", fp, () =>
+        Effect.sync(() => {
+          built = true;
+        }),
+      );
+
+      assert.strictEqual(built, false);
+      assert.strictEqual(resolved.source, "local");
+      assert.strictEqual(resolved.buildMs, 4200);
+      assert.strictEqual(resolved.file, path.join(cachedDir, "app-debug.apk"));
+    }),
   );
-  assert.strictEqual(
-    remoteBuildState([run("2026-11-09T12:01:00Z", "queued", null)], title, since),
-    "running",
+
+  it.effect("builds locally on cache miss and stores build metadata locally", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "native-client-miss-" });
+      const fp = "b".repeat(40);
+
+      const resolved = yield* resolveArtifact(home, "android", "arm64-v8a", fp, (_p, _abi, dir) =>
+        Effect.gen(function* () {
+          yield* fs.makeDirectory(dir, { recursive: true });
+          yield* fs.writeFileString(path.join(dir, "app-debug.apk"), "built-apk");
+        }),
+      );
+
+      assert.strictEqual(resolved.source, "build");
+      assert.strictEqual(yield* fs.exists(resolved.file), true);
+      assert.strictEqual(yield* fs.exists(`${resolved.directory}.json`), true);
+    }),
   );
-  assert.strictEqual(
-    remoteBuildState([run("2026-11-09T12:01:00Z", "completed", "success")], title, since),
-    "succeeded",
-  );
-  // The newest run decides: a retry that is running outranks the failure before it.
-  assert.strictEqual(
-    remoteBuildState(
-      [
-        run("2026-11-09T12:01:00Z", "completed", "failure"),
-        run("2026-11-09T12:09:00Z", "in_progress", null),
-      ],
-      title,
-      since,
-    ),
-    "running",
-  );
-  assert.strictEqual(
-    remoteBuildState([run("2026-11-09T12:01:00Z", "completed", "cancelled")], title, since),
-    "failed",
+
+  it.effect("evaluates clientStatus and ensureClient strictly from local binary and record", () =>
+    Effect.gen(function* () {
+      const fp = "c".repeat(40);
+      assert.strictEqual(clientStatus(fp, null, null), "missing");
+      assert.strictEqual(clientStatus(fp, "bin-1", null), "unknown");
+      assert.strictEqual(
+        clientStatus(fp, "bin-1", { fingerprint: "other", binary: "bin-1" }),
+        "stale",
+      );
+      assert.strictEqual(
+        clientStatus(fp, "bin-1", { fingerprint: fp, binary: "bin-1" }),
+        "compatible",
+      );
+
+      let saved: { fingerprint: string; binary: string } | null = null;
+      let installedBinary: string | null = null;
+      const result = yield* ensureClient({
+        fingerprint: Effect.succeed(fp),
+        installedBinary: Effect.sync(() => installedBinary),
+        readRecord: Effect.succeed(null),
+        install: () =>
+          Effect.sync(() => {
+            installedBinary = "bin-2";
+            return "local" as const;
+          }),
+        saveRecord: (record) =>
+          Effect.sync(() => {
+            saved = record;
+          }),
+      });
+
+      assert.strictEqual(result.installed, true);
+      assert.strictEqual(result.source, "local");
+      assert.deepStrictEqual(saved, { fingerprint: fp, binary: "bin-2" });
+    }),
   );
 });

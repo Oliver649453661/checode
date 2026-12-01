@@ -5,7 +5,7 @@ import * as NodePath from "node:path";
 
 import { acquireServiceSelectionLock } from "../../cloud/serviceSelectionLock.ts";
 
-export const WINDOWS_SHADOW_METADATA = ".checode-shadow-config";
+const WINDOWS_SHADOW_METADATA = ".checode-shadow-config";
 
 export const isShadowConfigFile = (name: string) =>
   /\.(?:toml|md|rules|ya?ml)$/iu.test(name) || /^instructions\.txt$/iu.test(name);
@@ -70,17 +70,5 @@ export async function syncWindowsShadowConfig(shared: string, shadow: string, na
     return true;
   } finally {
     release();
-  }
-}
-
-export async function listMirroredWindowsConfigs(shadow: string): Promise<ReadonlyArray<string>> {
-  try {
-    return (await NodeFSP.readdir(NodePath.join(shadow, WINDOWS_SHADOW_METADATA)))
-      .filter((name) => name.endsWith(".sha256"))
-      .map((name) => name.slice(0, -".sha256".length))
-      .filter(isShadowConfigFile);
-  } catch (error) {
-    if (missing(error)) return [];
-    throw error;
   }
 }

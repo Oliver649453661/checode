@@ -452,7 +452,7 @@ export function managedProvidersRoot(baseDir: string): string {
   return pathModuleFor(baseDir).join(baseDir, "providers");
 }
 
-export function managedProviderShimsDir(baseDir: string): string {
+function managedProviderShimsDir(baseDir: string): string {
   return pathModuleFor(baseDir).join(baseDir, "providers", "shims");
 }
 

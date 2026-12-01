@@ -1,15 +1,17 @@
-The Words tarball comes from the [`fork/che-words` branch](https://github.com/pingdotgg/pierre/tree/fork/che-words) of our fork of [pierrecomputer/pierre](https://github.com/pierrecomputer/pierre). Its `che-fork.json` records the source commit and the upstream base. The fork adds opt-in options, all off by default so default output stays byte-identical to upstream:
+# Web forked dependencies
+
+## `@pierre/words` (`pierre-words-0.2.2-t3.4-7c04b7f1.tgz`)
+
+Built from the open-source [`pierre` fork](https://github.com/pingdotgg/pierre) of [pierrecomputer/pierre](https://github.com/pierrecomputer/pierre) (MIT / Apache-2.0). Its `package/t3-fork.json` records source commit `7c04b7f1` and upstream base; preserve the embedded license and provenance metadata intact. All fork options default to off so default output matches upstream:
 
 - `singleTilde: false`: only `~~` strikes.
-- `windowsPaths`: backslashes in Windows drive paths stay.
+- `windowsPaths`: backslashes in Windows drive paths stay intact.
 - `codeMeta`: code fence info after the language becomes `data-meta`.
-- `sourcePositions`: `data-sourcepos` byte ranges on list items, links, images, code blocks, math and directives.
-- `directives`: the named remark-directive text and leaf directives.
+- `sourcePositions`: `data-sourcepos` byte ranges on list items, links, images, code blocks, math, and directives.
+- `directives`: named `remark-directive` text and leaf directives.
 - `escapeHtml`: raw HTML renders as escaped text.
-- `leadingWhitespace`: spaces typed at the start of paragraph lines show, in `data-leading-whitespace` spans.
-- `texDelimiters`: with `math`, `\(…\)` and `\[…\]` are math, as Che's llm-math reads them.
+- `leadingWhitespace`: spaces at the start of paragraph lines render in `data-leading-whitespace` spans.
+- `texDelimiters`: with `math`, `\(…\)` and `\[…\]` parse as math alongside `llm-math`.
 - `autolinkBoundaries`: end ASCII bare URLs before CJK/Arabic punctuation and keep trailing `_`/`~` when not closing emphasis.
 
-To replace it, commit the change on `fork/che-words`, bump `packages/words/package.json` to the next `0.2.2-che.N` and update `che-fork.json`'s `source`, then run `moon run words:build` (or `node scripts/build.ts && tsdown`) and `npm pack` in `packages/words`. Name the archive with the first eight characters of the source commit, such as `pierre-words-0.2.2-t3.4-7c04b7f1.tgz`, update the path in `apps/web/package.json`, and run `vp i`.
-
-Change it through the fork, never with a pnpm patch: the next tarball would drop the patch without a trace.
+When rebuilding from your own fork (`0.2.2-che.N-<shortsha>.tgz`), bump `packages/words/package.json`, run `moon run words:build` (or `node scripts/build.ts && tsdown`) and `npm pack` in `packages/words`, update `apps/web/package.json`, and run `pnpm install`. Never patch a local `.tgz` dependency via `patchedDependencies`.

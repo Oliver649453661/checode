@@ -35,7 +35,6 @@ jobs:
     steps:
       # This repository is public, so Git needs no credentials. checkout's
       # credential cleanup runs submodule foreach even with submodules disabled,
-      # which fails on the orphaned gitlinks in our vendored .repos tree.
       - name: Checkout
         shell: bash
         env:
@@ -46,7 +45,7 @@ jobs:
           git init .
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           git fetch --no-tags --depth=1 origin "$CHECKOUT_REF"
-          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git sparse-checkout disable || true
           git checkout --detach FETCH_HEAD
 
       - name: Setup Vite+

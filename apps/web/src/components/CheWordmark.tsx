@@ -17,5 +17,3 @@ export function CheWordmark(props: SVGProps<SVGSVGElement>) {
     </svg>
   );
 }
-
-export { CheWordmark as CheCodeWordmark };

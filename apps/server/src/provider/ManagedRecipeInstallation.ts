@@ -4,8 +4,6 @@ import * as NodeOS from "node:os";
 import { ProviderDriverKind, type ProviderInstallState } from "@cheche/contracts";
 import {
   CLAUDE_RECIPE,
-  CODEX_RECIPE,
-  GEMINI_RECIPE,
   KIRO_RECIPE,
   LifecycleError,
   OPENCODE_RECIPE,
@@ -58,24 +56,7 @@ export function recipeForDriver(driver: ProviderDriverKind): CliRecipe | undefin
   }
 }
 
-export function recipeById(id: string): CliRecipe | undefined {
-  switch (id) {
-    case "claude":
-      return CLAUDE_RECIPE;
-    case "codex":
-      return CODEX_RECIPE;
-    case "kiro":
-      return KIRO_RECIPE;
-    case "opencode":
-      return OPENCODE_RECIPE;
-    case "gemini":
-      return GEMINI_RECIPE;
-    default:
-      return undefined;
-  }
-}
-
-export function defaultManagedProvidersRoot(baseDir?: string): string {
+function defaultManagedProvidersRoot(baseDir?: string): string {
   const root =
     baseDir?.trim() ||
     process.env.CHECODE_DATA_DIR?.trim() ||
@@ -158,9 +139,7 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
   };
 
   const stateRef = yield* SubscriptionRef.make<ProviderInstallState>(readInstalledState());
-  let active:
-    | { readonly id: string; readonly fiber: Fiber.Fiber<void> }
-    | undefined;
+  let active: { readonly id: string; readonly fiber: Fiber.Fiber<void> } | undefined;
 
   const checkForUpdate: Effect.Effect<void> = Effect.tryPromise({
     try: () =>
@@ -185,11 +164,7 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
   const start: Effect.Effect<ProviderInstallState, ManagedRecipeInstallationError> = Effect.gen(
     function* () {
       const cur = yield* SubscriptionRef.get(stateRef);
-      if (
-        cur.phase === "downloading" ||
-        cur.phase === "extracting" ||
-        cur.phase === "verifying"
-      ) {
+      if (cur.phase === "downloading" || cur.phase === "extracting" || cur.phase === "verifying") {
         return cur;
       }
       const operationId = NodeCrypto.randomUUID().replaceAll("-", "").slice(0, 16);

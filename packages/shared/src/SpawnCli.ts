@@ -25,8 +25,7 @@ const isExistingFile = (candidate: string): boolean => {
 
 /** Locate `command` along `PATH` on Windows using executable extension precedence. */
 function locateOnWindowsPath(command: string, env: NodeJS.ProcessEnv): string | undefined {
-  const hasPathSeparator =
-    command.includes("\\") || command.includes("/") || command.includes(":");
+  const hasPathSeparator = command.includes("\\") || command.includes("/") || command.includes(":");
   const hasExt = NodePath.win32.extname(command) !== "";
   if (hasPathSeparator) {
     if (isExistingFile(command)) return command;
@@ -117,55 +116,6 @@ export function resolveCliLaunch(
   return { file: located, args: [...args], shell: false };
 }
 
-export interface IsolatedEnvOptions {
-  readonly baseEnv?: NodeJS.ProcessEnv | undefined;
-  readonly tmpDir?: string | undefined;
-  readonly profileDir?: string | undefined;
-  readonly homeEnvKey?: string | undefined;
-  readonly extraEnv?: Readonly<Record<string, string>> | undefined;
-}
-
-/** Builds a child environment with `TMP`/`TEMP`/`NPM_CONFIG_CACHE` redirected off the system drive. */
-export function buildIsolatedEnv(options: IsolatedEnvOptions): NodeJS.ProcessEnv {
-  const base = options.baseEnv ?? NodeProcess.env;
-  const effectiveTmp =
-    options.profileDir !== undefined
-      ? NodePath.join(options.profileDir, "tmp")
-      : options.tmpDir;
-
-  const isolated: Record<string, string | undefined> = { ...base };
-
-  if (options.profileDir !== undefined) {
-    NodeFS.mkdirSync(options.profileDir, { recursive: true });
-    if (options.homeEnvKey !== undefined) {
-      isolated[options.homeEnvKey] = options.profileDir;
-    }
-    isolated["XDG_CONFIG_HOME"] = NodePath.join(options.profileDir, ".config");
-    isolated["XDG_CACHE_HOME"] = NodePath.join(options.profileDir, ".cache");
-  }
-
-  if (effectiveTmp !== undefined) {
-    const npmCache = NodePath.join(effectiveTmp, "npm-cache");
-    NodeFS.mkdirSync(effectiveTmp, { recursive: true });
-    NodeFS.mkdirSync(npmCache, { recursive: true });
-    isolated["TMP"] = effectiveTmp;
-    isolated["TEMP"] = effectiveTmp;
-    isolated["TMPDIR"] = effectiveTmp;
-    isolated["NPM_CONFIG_CACHE"] = npmCache;
-  }
-
-  if (NodeProcess.versions["electron"] !== undefined) {
-    isolated["ELECTRON_RUN_AS_NODE"] = "1";
-  }
-
-  if (options.extraEnv !== undefined) {
-    for (const [key, value] of Object.entries(options.extraEnv)) {
-      isolated[key] = value;
-    }
-  }
-  return isolated;
-}
-
 /** Spawns a CLI process safely across Windows `.cmd` shims and POSIX binaries. */
 export function spawnCli(
   command: string,
@@ -210,34 +160,4 @@ export function killProcessTreeSync(
       // Process already exited.
     }
   }
-}
-
-/** Terminates a `ChildProcess` and awaits its `close` event with a bounded deadline. */
-export async function disposeChildProcess(
-  child: NodeChildProcess.ChildProcess,
-  isClosed: () => boolean,
-  graceMs = 3_000,
-): Promise<void> {
-  if (isClosed()) return;
-  killProcessTreeSync(child.pid);
-  await new Promise<void>((resolve) => {
-    if (isClosed()) {
-      resolve();
-      return;
-    }
-    const timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Already dead.
-      }
-      resolve();
-    }, graceMs);
-    const done = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    child.once("close", done);
-    child.once("error", done);
-  });
 }

@@ -1,1 +1,1 @@
-export { CheAppIcon, CheCodeAppIcon } from "./CheAppIcon";
+export { CheCodeAppIcon } from "./CheAppIcon";
