@@ -13,11 +13,11 @@ Settings that `che.json` can declare resolve in this order (first non-inherited 
 
 ## Schema reference
 
-Add `"$schema": "https://checode.dev/schema/che.json"` for editor autocomplete and validation:
+Add `"$schema"` for editor autocomplete and validation (use `"https://raw.githubusercontent.com/Oliver649453661/checode/main/docs/schemas/che.schema.json"`, `"./docs/schemas/che.schema.json"` inside the CheCode repo, or `"https://checode.dev/schema/che.json"` when deployed):
 
 ```json
 {
-  "$schema": "https://checode.dev/schema/che.json",
+  "$schema": "https://raw.githubusercontent.com/Oliver649453661/checode/main/docs/schemas/che.schema.json",
   "iconPath": "assets/logo.svg",
   "defaultThreadEnvMode": "worktree",
   "worktreeSubmodules": "top-level",

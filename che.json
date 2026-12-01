@@ -1,5 +1,5 @@
 {
-  "$schema": "https://checode.dev/schema/che.json",
+  "$schema": "./docs/schemas/che.schema.json",
   "iconPath": "assets/dev/blueprint-web-apple-touch-180.png",
   "scripts": [
     {
