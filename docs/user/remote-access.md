@@ -14,9 +14,9 @@ Cheche Connect links your host to your other devices without router port-forward
 
 By default, any device signed into your Cheche Connect account can connect. Turn on **Require approval for new devices** in **Settings → Sharing & access** on the host so new devices must present a short code (valid 10 minutes) that you approve from an existing device or via `che auth connect-device approve <code>`. Revoke devices anytime in **Settings → Sharing & access** or `che auth connect-device revoke <code>`.
 
-### More machines with Cheche Chat
+### Managed tunnel quotas
 
-Free Cheche Connect accounts can link up to **3 host machines** (phones and browsers don't count). Link a paid Cheche Chat account from your account menu → **Cheche Chat → Link Cheche Chat** to raise the limit to **10** (Pro) or **100** (Premier).
+By default, each Cheche Connect relay account allows up to **3 managed host tunnels** (phones, browsers, and direct LAN/Tailscale routes don't count). Self-hosted relay operators can change the global default with `RELAY_DEFAULT_MANAGED_TUNNEL_LIMIT` or set per-account caps in `relay_managed_tunnel_limits`.
 
 ## Pair over a LAN or private network
 

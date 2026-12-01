@@ -1,15 +1,15 @@
 # Product usage data and diagnostics
 
-CheCode sends lightweight product usage events and relay connection traces to keep the app reliable and fast. Prompts, responses, file contents, and credentials are never included (unless you explicitly approve an [agent feedback](#agent-feedback) card with conversation text attached).
+Product usage telemetry is **disabled by default** in CheCode (`CHECODE_TELEMETRY_ENABLED` defaults to off). Even when explicitly opted in, prompts, responses, file contents, and credentials are never included (unless you explicitly approve an [agent feedback](#agent-feedback) card with conversation text attached).
 
-## Product usage events
+## Product usage events (opt-in)
 
-The server sends usage events to `ingest.checode.dev` under a hashed random install ID (plus a hashed Cheche Connect account ID when signed in, and random client device IDs). Events contain provider, catalog model name (non-catalog models report as custom), reasoning effort, permission mode, turn/request outcome, duration, release channel, and token counts.
+When `CHECODE_TELEMETRY_ENABLED=true` is set, the server sends usage events under a hashed random install ID (plus a hashed Cheche Connect account ID when signed in, and random client device IDs). Events contain provider, catalog model name (non-catalog models report as custom), reasoning effort, permission mode, turn/request outcome, duration, release channel, and token counts.
 
-## Disable telemetry
+## Configure or lock telemetry
 
-- **Server / CLI**: Set `CHECODE_TELEMETRY_ENABLED=false` or `DO_NOT_TRACK=1` before starting (`DO_NOT_TRACK=1` takes precedence). CI environments (`CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `JENKINS_URL`) disable telemetry by default unless `CHECODE_TELEMETRY_ENABLED=true`.
-- **Desktop app**: Export `CHECODE_TELEMETRY_ENABLED=false` or `DO_NOT_TRACK=1` in your shell profile (macOS/Linux) or user environment variables (Windows) and restart.
+- **Server / CLI**: Disabled by default. Set `CHECODE_TELEMETRY_ENABLED=true` to opt in, or set `CHECODE_TELEMETRY_ENABLED=false` / `DO_NOT_TRACK=1` (`DO_NOT_TRACK=1` always takes precedence).
+- **Desktop app**: Disabled by default (`CHECODE_TELEMETRY_ENABLED=false`).
 - **Managed policy**: Administrators can set `"telemetry": false` in [managed policy](./managed-policy.md#other-capabilities) for servers and desktop apps.
 - **Mobile app**: Toggle **Send crash reports** and **Send connection traces** separately in **Settings → About CheCode → Diagnostics**.
 

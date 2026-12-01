@@ -7,17 +7,19 @@ import { QRCodeSvg } from "../ui/qr-code";
 import { SettingsRow } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 
-const stores = [
+const RELEASES_URL = "https://github.com/Oliver649453661/checode/releases";
+
+const platforms = [
   {
     label: msg("iPhone and iPad"),
-    store: "App Store",
-    url: "https://apps.apple.com/us/app/che-code-remote-claude-more/id6787819824",
+    platform: "iOS",
+    url: RELEASES_URL,
     Icon: AppleIcon,
   },
   {
     label: "Android",
-    store: "Google Play",
-    url: "https://play.google.com/store/apps/details?id=com.cheche.checode",
+    platform: "Android",
+    url: RELEASES_URL,
     Icon: AndroidIcon,
   },
 ];
@@ -32,15 +34,15 @@ export function MobileAppSettingsRow() {
       description={gt("Connect to your server from your phone or tablet.")}
       control={
         <div className="flex items-center gap-2">
-          {stores.map(({ label, store, url, Icon }) => (
-            <Popover key={store}>
+          {platforms.map(({ label, platform, url, Icon }) => (
+            <Popover key={platform}>
               <PopoverTrigger render={<Button size="sm" variant="outline" />}>
                 <Icon />
                 {m(label)}
               </PopoverTrigger>
               <PopoverPopup align="end">
                 <div className="flex flex-col items-center gap-3">
-                  <PopoverTitle>{store}</PopoverTitle>
+                  <PopoverTitle>{platform}</PopoverTitle>
                   <p className="text-xs text-muted-foreground">
                     <T>Scan with your phone camera.</T>
                   </p>
@@ -50,7 +52,7 @@ export function MobileAppSettingsRow() {
                       size={128}
                       level="M"
                       marginSize={1}
-                      title={gt("{store} link", { store })}
+                      title={gt("{store} link", { store: platform })}
                     />
                   </div>
                   <Button
@@ -59,7 +61,7 @@ export function MobileAppSettingsRow() {
                     render={<a href={url} target="_blank" rel="noreferrer noopener" />}
                   >
                     <T>
-                      Open <Var>{store}</Var>
+                      Open <Var>{platform}</Var>
                     </T>
                   </Button>
                 </div>

@@ -6,15 +6,15 @@ Run CheCode as a background user service on Linux, macOS, or Windows so your hos
 
 Install the `che` CLI first ([Command line](./install.md#command-line)), then run these commands on the host machine:
 
-| Task                                    | Command                                                   |
-| --------------------------------------- | --------------------------------------------------------- |
-| Set up access from other devices        | `che up`                                                   |
-| Check how other devices reach it        | `che status`                                               |
-| Install and start (or repair)           | `che service install`                                      |
-| Check status and log path               | `che service status`                                       |
-| Update to a newer release               | `che update`                                               |
-| Restart                                 | `che service restart`                                      |
-| Stop and remove from startup            | `che service uninstall`                                    |
+| Task                                    | Command                                                     |
+| --------------------------------------- | ----------------------------------------------------------- |
+| Set up access from other devices        | `che up`                                                    |
+| Check how other devices reach it        | `che status`                                                |
+| Install and start (or repair)           | `che service install`                                       |
+| Check status and log path               | `che service status`                                        |
+| Update to a newer release               | `che update`                                                |
+| Restart                                 | `che service restart`                                       |
+| Stop and remove from startup            | `che service uninstall`                                     |
 | Remove service, launcher, and downloads | `che uninstall` (keeps `~/.che/userdata` and `service.env`) |
 
 - Pairing codes are never written to logs; run `che pair` or `che up` on the host to connect a device.
@@ -81,8 +81,8 @@ Run `che service status` on the host to see the log path and health checks:
 | `linger-disabled`                      | Run `sudo loginctl enable-linger "$(id -un)"` (or `ssh -t your-server '...'`), then retry setup as your normal user. Never run CheCode as root. |
 | `linger-unavailable`                   | Check `loginctl show-user "$(id -un)" --property=Linger` and verify `systemd-logind`.                                                           |
 | `user-manager-unavailable`             | Run `systemctl --user status` in a login session to verify systemd user support.                                                                |
-| `service-disabled` / `service-stopped` | Check the log and `systemctl --user status checode.service`, then run `che service install`.                                                      |
-| `restart-pending`                      | Run `che service restart` to switch to the newly installed version.                                                                              |
+| `service-disabled` / `service-stopped` | Check the log and `systemctl --user status checode.service`, then run `che service install`.                                                    |
+| `restart-pending`                      | Run `che service restart` to switch to the newly installed version.                                                                             |
 
 For Cheche Connect issues, see [Cheche Connect troubleshooting](./che-connect-troubleshooting.md).
 

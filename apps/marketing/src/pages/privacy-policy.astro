@@ -29,9 +29,9 @@ const sections = [
           <p class="section-number">01</p>
           <h2>Introduction</h2>
           <p>
-            This Privacy Policy (the “Policy”) describes how cheche (the “Company,” “Che
-            Tools,” “we,” or “us”) collects, uses, and shares personal information when you use the Che
-            Code desktop and mobile applications, the hosted CheCode web application located at
+            This Privacy Policy (the “Policy”) describes how cheche (the “Company,” “we,” or
+            “us”) collects, uses, and shares personal information when you use the CheCode
+            desktop and mobile applications, the hosted CheCode web application located at
             {" "}<a href="https://app.checode.dev">https://app.checode.dev</a>, or the optional Cheche Connect
             service (together, the “Services”), or visit the CheCode marketing website located at
             {" "}<a href="https://checode.dev">https://checode.dev</a> (the “Site”). This Policy applies to
@@ -82,12 +82,11 @@ const sections = [
               headline.
             </li>
             <li>
-              <strong>Product usage data.</strong> By default, CheCode sends us pseudonymous product
-              usage data, such as which provider and model a turn used, whether it succeeded, and
-              your app version and operating system. Events are linked to a hashed random install
-              ID, hashed random IDs of the devices that connect to it, and, when you are signed in to
-              Cheche Connect, a hashed account ID. We use this data to improve the product. You can turn
-              this off at any time; see “Product Usage Data” under Your Choices below.
+              <strong>Product usage data (opt-in only).</strong> Product usage telemetry is disabled
+              by default in CheCode and is transmitted only if you explicitly set{" "}
+              <code>CHECODE_TELEMETRY_ENABLED=true</code>. When enabled, events include provider and
+              catalog model names, turn outcome, app version, and operating system under a hashed
+              random install ID. See “Product Usage Data” under Your Choices below.
             </li>
             <li>
               <strong>Agent feedback reports.</strong> If you turn on Agent feedback in Settings,
@@ -103,11 +102,6 @@ const sections = [
               is offline, Cheche Connect stores incoming webhook requests to your scheduled tasks,
               including their headers and body, for up to 24 hours so they can be delivered when
               the environment reconnects.
-            </li>
-            <li>
-              <strong>Cheche Chat account linking.</strong> If you link a Cheche Chat account to your Che
-              account, we send your Che account user ID and its primary email address to Cheche Chat to
-              verify the link and apply your Cheche Chat plan to Cheche Connect.
             </li>
             <li>
               <strong>Mobile crash reports and diagnostics.</strong> By default, the mobile app
@@ -242,12 +236,6 @@ const sections = [
             artificial-intelligence providers configured in your environment. Because you bring and
             configure your own coding-agent harness and provider, the applicable third parties vary.
             Those providers process information under their own terms and privacy policies.
-          </p>
-
-          <h3>Accounts You Link</h3>
-          <p>
-            If you link a Cheche Chat account, we share your Che account user ID and primary email
-            address with Cheche Chat to verify the link, as described above.
           </p>
 
           <h3>Third-Party Service Providers</h3>
@@ -386,11 +374,11 @@ const sections = [
 
           <h3>Product Usage Data</h3>
           <p>
-            To stop sending product usage data and Cheche Connect diagnostic traces from the desktop app
-            or server, set the environment variable{" "}<code>CHECODE_TELEMETRY_ENABLED=false</code
-            >{" "}or{" "}<code>DO_NOT_TRACK=1</code>{" "}where CheCode runs, for example in your
-            shell profile, and restart CheCode. Administrators can also turn this off with a
-            managed policy.
+            Product usage telemetry from the desktop app and server is disabled by default unless{" "}
+            <code>CHECODE_TELEMETRY_ENABLED=true</code> is explicitly configured. Setting{" "}
+            <code>CHECODE_TELEMETRY_ENABLED=false</code> or <code>DO_NOT_TRACK=1</code> keeps
+            telemetry and Cheche Connect diagnostic traces off, and administrators can also lock
+            telemetry off with a managed policy.
           </p>
           <p>
             In the mobile app, turn off <strong>Send crash reports</strong> and

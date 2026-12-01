@@ -2,23 +2,16 @@
 import { getImage } from "astro:assets";
 import desktopScreenshot from "../../assets/app-desktop.webp";
 import Layout from "../../layouts/Layout.astro";
-import {
-  ANDROID_PLAY_STORE_URL,
-  GITHUB_REPOSITORY_URL,
-  IOS_APP_STORE_URL,
-} from "../../lib/site";
+import { GITHUB_REPOSITORY_URL, MOBILE_RELEASES_URL } from "../../lib/site";
 import { MARKETING_STATS } from "../../lib/stats";
-import { tweets } from "../../lib/tweets";
 import { softwareJsonLd } from "../../lib/seo";
 import { messagesFor } from "../../i18n";
-import { fillTemplate, localeStaticPaths, localizedHref, templateParts } from "../../i18n/locales";
+import { fillTemplate, localeStaticPaths, localizedHref } from "../../i18n/locales";
 
 export const getStaticPaths = localeStaticPaths;
 
 const { locale } = Astro.props;
 const t = messagesFor(locale).home;
-const users = new Intl.NumberFormat(locale).format(Number(MARKETING_STATS.users.replaceAll(",", "")));
-
 const screenshot = await getImage({
   src: desktopScreenshot,
   widths: [864, 1180, 1728, 2360],
@@ -26,16 +19,6 @@ const screenshot = await getImage({
   quality: 90,
 });
 
-const desktopEndorsementRows = [
-  tweets.filter((_, index) => index % 2 === 0),
-  tweets.filter((_, index) => index % 2 === 1),
-];
-
-const mobileEndorsementRows = [
-  tweets.filter((_, index) => index % 3 === 0),
-  tweets.filter((_, index) => index % 3 === 1),
-  tweets.filter((_, index) => index % 3 === 2),
-];
 ---
 
 <Layout
@@ -100,9 +83,9 @@ const mobileEndorsementRows = [
         </a>
         <p class="hero-mobile-line">
           {t.alsoOnPhone}
-          <a href={IOS_APP_STORE_URL} target="_blank" rel="noopener noreferrer">iOS</a>
+          <a href={MOBILE_RELEASES_URL} target="_blank" rel="noopener noreferrer">iOS</a>
           <span aria-hidden="true">·</span>
-          <a href={ANDROID_PLAY_STORE_URL} target="_blank" rel="noopener noreferrer">Android</a>
+          <a href={MOBILE_RELEASES_URL} target="_blank" rel="noopener noreferrer">Android</a>
         </p>
       </div>
 
@@ -125,95 +108,6 @@ const mobileEndorsementRows = [
           </figure>
         </div>
       </div>
-    </div>
-  </section>
-
-  <section id="endorsements" class="sec-endorsements" aria-labelledby="endorsements-title">
-    <div class="container">
-      <div class="endorsements-head">
-        <h2 id="endorsements-title">
-          {templateParts(t.endorsementsTitle).map((part) =>
-            typeof part === "string" ? part : <span class="endorsements-count">{users}</span>,
-          )}
-        </h2>
-        <p>{t.endorsementsSub}</p>
-      </div>
-    </div>
-
-    <div class="endorsement-carousel endorsement-carousel--desktop" aria-label={t.endorsementsLabel}>
-        {
-          desktopEndorsementRows.map((row, rowIndex) => (
-            <div class:list={["endorsement-row", rowIndex === 1 && "is-reverse"]}>
-              <div class="endorsement-track">
-                {[0, 1].map((groupIndex) => (
-                  <div class="endorsement-track-group" aria-hidden={groupIndex === 1 ? "true" : undefined}>
-                    {row.map((tweet) => (
-                      <a
-                        class="endorsement-card"
-                        href={tweet.link}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        aria-label={fillTemplate(t.readPost, { handle: tweet.handle })}
-                        tabindex={groupIndex === 1 ? "-1" : undefined}
-                      >
-                        <div class="endorsement-author">
-                          <img
-                            src={`/pfps/${tweet.handle}.webp`}
-                            alt=""
-                            width="28"
-                            height="28"
-                            loading="lazy"
-                            decoding="async"
-                          />
-                          <div class="endorsement-handle">@{tweet.handle}</div>
-                        </div>
-                        <p>{tweet.excerpt ?? tweet.content}</p>
-                      </a>
-                    ))}
-                  </div>
-                ))}
-              </div>
-            </div>
-          ))
-        }
-    </div>
-
-    <div class="endorsement-carousel endorsement-carousel--mobile" aria-label={t.endorsementsLabel}>
-        {
-          mobileEndorsementRows.map((row, rowIndex) => (
-            <div class:list={["endorsement-row", rowIndex === 1 && "is-reverse"]}>
-              <div class="endorsement-track">
-                {[0, 1].map((groupIndex) => (
-                  <div class="endorsement-track-group" aria-hidden={groupIndex === 1 ? "true" : undefined}>
-                    {row.map((tweet) => (
-                      <a
-                        class="endorsement-card"
-                        href={tweet.link}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        aria-label={fillTemplate(t.readPost, { handle: tweet.handle })}
-                        tabindex={groupIndex === 1 ? "-1" : undefined}
-                      >
-                        <div class="endorsement-author">
-                          <img
-                            src={`/pfps/${tweet.handle}.webp`}
-                            alt=""
-                            width="28"
-                            height="28"
-                            loading="lazy"
-                            decoding="async"
-                          />
-                          <div class="endorsement-handle">@{tweet.handle}</div>
-                        </div>
-                        <p>{tweet.excerpt ?? tweet.content}</p>
-                      </a>
-                    ))}
-                  </div>
-                ))}
-              </div>
-            </div>
-          ))
-        }
     </div>
   </section>
 
@@ -479,10 +373,9 @@ const mobileEndorsementRows = [
 
   const hero = document.querySelector<HTMLElement>(".hero");
   const field = document.querySelector<HTMLElement>(".hero-float");
-  const tracks = Array.from(document.querySelectorAll<HTMLElement>(".endorsement-track"));
   const caret = document.querySelector<HTMLElement>(".caret");
   if (hero && field && caret) {
-    startHomeMotion({ hero, field, tracks, caret });
+    startHomeMotion({ hero, field, caret });
   }
 </script>
 

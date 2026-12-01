@@ -53,7 +53,7 @@ The issue is on the client device's network:
 - **Link not yet applied**: Restart CheCode on the host (`che service restart` or restart desktop app).
 - **Expired session**: Sign out of Cheche Connect and sign back in.
 - **Waiting for device approval**: Approve the displayed code from an existing device or run `che auth connect-device approve <code>` on the host ([Approve new devices](./remote-access.md#approve-new-devices)).
-- **Machine limit reached**: Deregister an unused host or [link a paid Cheche Chat account](./remote-access.md#more-machines-with-che-chat), then restart the host.
+- **Machine limit reached**: Deregister an unused host, use a direct Tailscale route, or raise the quota on your self-hosted relay ([Managed tunnel quotas](./remote-access.md#managed-tunnel-quotas)), then restart the host.
 
 ## The clock is off
 
@@ -67,8 +67,8 @@ Update CheCode on the host machine ([Updating CheCode](./updating.md)).
 
 | Error                                            | Fix                                                                                                                           |
 | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
-| `environment_link_limit_exceeded` / tunnel limit | Deregister an unused host or link a paid Cheche Chat account, then restart the host.                                              |
-| `auth_invalid` / `invalid_bearer`                | Run `che connect login` (or `che connect logout && che connect`), then restart the server.                                       |
+| `environment_link_limit_exceeded` / tunnel limit | Deregister an unused host or increase `RELAY_DEFAULT_MANAGED_TUNNEL_LIMIT` on your relay, then restart the host.              |
+| `auth_invalid` / `invalid_bearer`                | Run `che connect login` (or `che connect logout && che connect`), then restart the server.                                    |
 | Expired or invalid link proof                    | Sync system clock, update CheCode, and restart.                                                                               |
 | HTTP 403 (unrecognized)                          | If device approval is on, update the client and approve it; otherwise check proxies/firewalls and save any Cloudflare Ray ID. |
 | HTTP 408, 429, or 5xx                            | Temporary—wait a few minutes for automatic retry.                                                                             |

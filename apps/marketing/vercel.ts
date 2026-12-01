@@ -7,9 +7,7 @@ export const config: VercelConfig = {
   installCommand: "npm install -g vite-plus && vp install --filter '@cheche/marketing...'",
   buildCommand: "vp run --filter @cheche/marketing build",
   outputDirectory: "dist",
-  // One URL per page: `/download/` and `/download` both served 200 before, which splits ranking signals.
   trailingSlash: false,
-  // curl | sh requires plain, uncompressed scripts with no cache across deploys.
   headers: [
     {
       source: "/install.sh",
@@ -31,19 +29,6 @@ export const config: VercelConfig = {
       source: "/app",
       destination: "https://app.checode.dev",
       permanent: true,
-    },
-    // One QR code in the desktop app serves both stores. iPadOS reports a Mac, so it gets /download.
-    {
-      source: "/mobile",
-      has: [{ type: "header", key: "user-agent", value: ".*(iPhone|iPad|iPod).*" }],
-      destination: "https://apps.apple.com/us/app/che-code-remote-claude-more/id6787819824",
-      permanent: false,
-    },
-    {
-      source: "/mobile",
-      has: [{ type: "header", key: "user-agent", value: ".*Android.*" }],
-      destination: "https://play.google.com/store/apps/details?id=com.cheche.checode",
-      permanent: false,
     },
     {
       source: "/mobile",

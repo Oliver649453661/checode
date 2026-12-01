@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://checode.dev">
+  <a href="https://github.com/Oliver649453661/checode">
     <img src="./assets/prod/che-black-web-icon-192x192.png" width="80" height="80" alt="CheCode logo" />
   </a>
 </p>
@@ -9,79 +9,53 @@
 <p align="center">The open-source control plane for coding agents.</p>
 
 <p align="center">
-  <a href="https://checode.dev/download"><strong>Download</strong></a> ·
-  <a href="https://apps.apple.com/us/app/che-code-remote-claude-more/id6787819824">iOS</a> ·
-  <a href="https://play.google.com/store/apps/details?id=com.cheche.checode">Android</a> ·
-  <a href="https://app.checode.dev">Web</a> ·
+  <a href="https://github.com/Oliver649453661/checode/releases"><strong>Releases</strong></a> ·
   <a href="./docs/README.md">Docs</a> ·
-  <a href="https://discord.gg/jn4EGJjrvv">Discord</a>
+  <a href="./docs/user/install.md">Install</a> ·
+  <a href="./docs/user/remote-access.md">Remote Access</a> ·
+  <a href="https://github.com/Oliver649453661/checode/issues">Issues</a>
 </p>
 
 <p align="center">
-  <a href="https://checode.dev">
-    <img src="./.github/readme/hero.webp" width="100%" alt="CheCode on desktop with a finished Claude thread, next to the phone app asking to approve a command from Codex" />
+  <a href="https://github.com/Oliver649453661/checode">
+    <img src="./.github/readme/hero.webp" width="100%" alt="CheCode desktop and mobile clients orchestrating Claude Code, Codex, and multi-agent threads" />
   </a>
 </p>
 
-CheCode runs the coding agents on your machine and gives them one fast interface. Start a thread at your desk, then approve the next step from your phone.
+CheCode runs the coding agents on your machine and gives them one fast interface across desktop, web, and mobile. Start a thread at your desk, review diffs in an isolated worktree, or approve the next step remotely over LAN, Tailscale, or a self-hosted Cheche Connect relay.
 
-It works with Claude Code, Codex, Cursor, OpenCode, Grok Build, Antigravity, Kiro, Pi, Muse Code, fx, and any [ACP](./docs/user/providers-acp.md) agent. If an agent is set up on your computer, CheCode can control it.
+It works with Claude Code, Codex, Cursor, OpenCode, Grok Build, Antigravity, Kiro, Pi, Muse Code, fx, and any [ACP](./docs/user/providers-acp.md) agent.
 
-## What you get
+## Highlights
 
-- **Your subscriptions.** CheCode does not resell tokens. It drives the agents you are already signed in to.
-- **Every agent in one place.** Change models in the middle of a thread. Let Claude hand a task to Codex.
-- **Desktop, web, and phone.** One server, and every client shows the same threads. There are apps for iOS and Android.
-- **Remote ready.** Run agents on any machine. Connect over your local network, Tailscale, or [Cheche Connect](./docs/user/remote-access.md).
-- **Git built in.** Each thread can work in its own worktree. Review the diff, then commit, push, and open a pull request with one button.
-- **Fast.** Performance is a feature here. We measure it, and we treat a dropped frame as a bug.
-- **Open.** Source code is MIT licensed. If you don't like something, fork it under your own branding (see [Trademarks and forks](#trademarks-and-forks)).
+- **Bring your own subscriptions.** CheCode never resells tokens—it drives the agent CLIs and SDKs you are already signed into.
+- **Every agent in one workspace.** Switch models mid-thread or hand off structured context between Claude, Codex, and ACP agents.
+- **Isolated local data home.** Desktop, CLI, background service, and managed providers share one deterministic `DataHome` (`--base-dir` > `CHECODE_DATA_HOME` > `CHECODE_HOME` > `CHE_HOME` > persisted `location.json`) so upgrades and uninstalls never touch your threads or worktrees.
+- **Direct & self-hosted remote access.** Pair directly over LAN or Tailscale HTTPS with zero cloud account required, or deploy your own optional [Cheche Connect relay](./infra/relay/README.md).
+- **Git worktrees built in.** Run parallel agent threads in isolated branches, inspect inline diffs, and open pull requests.
+- **Opt-in privacy.** Product telemetry and cloud integrations are off by default in clean environments.
 
 ## Install
 
-### Desktop app
+### Desktop & CLI Releases
 
-[Download CheCode](https://checode.dev/download) for macOS, Windows, or Linux. You can also use a package manager:
-
-| Platform       | Command                                                              |
-| -------------- | -------------------------------------------------------------------- |
-| macOS          | `brew install --cask che-code`                                        |
-| Windows        | `winget install Cheche.CheCode` or `scoop install extras/checode`     |
-| Arch Linux     | `yay -S checode-bin`                                                  |
-| Nix            | `nix profile add github:NixOS/nixpkgs/nixos-unstable#checode`         |
-| Debian, Ubuntu | `.deb` from [Releases](https://github.com/Oliver649453661/checode/releases) |
-
-### Command line
-
-This installs the `che` command. Run `che` to start the server and open the web app.
+Download packaged builds for macOS (`.dmg`), Windows (`.exe` NSIS installer), and Linux (`.AppImage` / `.deb`) from [GitHub Releases](https://github.com/Oliver649453661/checode/releases), or build and run directly from source:
 
 ```bash
-curl -fsSL https://checode.dev/install.sh | sh
+git clone https://github.com/Oliver649453661/checode.git
+cd checode
+pnpm install --frozen-lockfile
+./node_modules/.bin/vp run build:desktop
+node apps/server/dist/bin.mjs
 ```
 
-On Windows, in PowerShell:
+### Mobile Client (iOS & Android)
 
-```powershell
-irm https://checode.dev/install.ps1 | iex
-```
-
-To try it once without an install, run `npx che@latest`.
-
-### Phone
-
-Get the app from the [App Store](https://apps.apple.com/us/app/che-code-remote-claude-more/id6787819824) or [Google Play](https://play.google.com/store/apps/details?id=com.cheche.checode). Then follow [remote access](./docs/user/remote-access.md) to connect it to your computer.
+Build the native Expo / React Native client from `apps/mobile` or install signed release artifacts from [GitHub Releases](https://github.com/Oliver649453661/checode/releases), then pair with your host via LAN, Tailscale, or Cheche Connect ([remote access guide](./docs/user/remote-access.md)).
 
 ### Sign in to an agent
 
-CheCode needs one agent that is installed and signed in. For example, install [Claude Code](https://claude.com/product/claude-code) and run `claude auth login`, or install [Codex CLI](https://developers.openai.com/codex/cli) and run `codex login`.
-
-[Provider setup](./docs/user/install.md#providers) has the steps for each agent. [Install CheCode](./docs/user/install.md) covers nightly builds, AppImage, WSL, and NixOS.
-
-## "Wait, what are you selling me?"
-
-Nothing. We built CheCode because we wanted the best possible development experience with agents. We were inspired by existing solutions like the Codex desktop app, Conductor, Claude Desktop and Cursor Glass, but none met our bar.
-
-We wanted something performant, remote-ready, and truly open. If we ever go the wrong direction, we want you to have everything you need to fork the source code and build the tool that you want, under your own name and branding.
+CheCode requires at least one installed and authenticated agent CLI on the host machine—for example [Claude Code](https://claude.com/product/claude-code) (`claude auth login`) or [Codex CLI](https://developers.openai.com/codex/cli) (`codex login`). See [Install & provider setup](./docs/user/install.md#providers).
 
 ## Documentation
 
@@ -92,30 +66,16 @@ We wanted something performant, remote-ready, and truly open. If we ever go the 
 - [Connect outside agents over MCP](./docs/user/outside-agents.md)
 - [FAQ](./docs/user/faq.md)
 
-[All docs](./docs/README.md) has the full list.
+[All docs](./docs/README.md) has the complete index.
 
 ## Contributing
 
-We have limited review capacity. Small, focused fixes are the most likely to be merged. Features need an approved discussion first.
+- Read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request.
+- Build and verify changes locally with [00_development.md](./docs/operations/00_development.md) and `node scripts/audit-independence.ts`.
+- Report bugs in [GitHub Issues](https://github.com/Oliver649453661/checode/issues).
 
-- Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you report a bug or open a pull request.
-- Put feature requests in [Ideas](https://github.com/Oliver649453661/checode/discussions/categories/ideas).
-- Build from source with the [development runbook](./docs/operations/00_development.md#first-checkout). The [architecture overview](./docs/internals/01_architecture.md) explains how it works.
-- Get help in [Discord](https://discord.gg/jn4EGJjrvv).
+## License & Branding
 
-## License
+The source code in this repository is licensed under the [MIT License](./LICENSE), retaining upstream copyright attribution alongside **cheche** modifications.
 
-The source code in this repository is licensed under the [MIT License](./LICENSE).
-
-## Trademarks and forks
-
-The MIT license applies **only to the source code**. It does not grant any rights to cheche's trademarks, branding, or trade dress, including the **CheCode** name, wordmark, logos, and application icons.
-
-If you fork, redistribute, or build on CheCode's source code:
-
-- **Use your own branding.** Replace the CheCode name, wordmark, logos, and application icons in any public fork, redistributed build, website, package, or app store listing.
-- **Be explicitly clear that your project is unofficial.** Do not use the CheCode name, wordmark, logo, or branding in your own projects without making it unmistakably clear that your project is unofficial and not affiliated with or endorsed by cheche
-
-Using our name, wordmark, logo, or branding in a way that suggests official status or affiliation is trademark infringement and unlawful. **Any project indicating or implying that it is an official version of CheCode when it is not will be pursued to the full extent of the law.**
-
-See [TRADEMARK.md](./TRADEMARK.md) for the full trademark and branding policy.
+The MIT License applies to the source code only; **CheCode** and **cheche** names, logos, and icons are covered by [TRADEMARK.md](./TRADEMARK.md). Public forks and redistributed builds should use their own project name and icons.

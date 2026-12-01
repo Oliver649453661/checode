@@ -35,8 +35,8 @@ A managed policy lets an administrator set defaults, lock settings, and restrict
 
 Use **one** source per machine (having both a native policy and a policy file prevents CheCode from starting):
 
-| OS          | Native policy                                                                     | Policy file (admin-writable only)                 |
-| ----------- | --------------------------------------------------------------------------------- | ------------------------------------------------- |
+| OS          | Native policy                                                                     | Policy file (admin-writable only)                  |
+| ----------- | --------------------------------------------------------------------------------- | -------------------------------------------------- |
 | **macOS**   | Device configuration profile for `com.cheche.checode`                             | `/Library/Application Support/CheCode/policy.json` |
 | **Windows** | GPO template or `Policy` (`REG_SZ`) under `HKLM\SOFTWARE\Policies\Cheche\CheCode` | `C:\Program Files\CheCode\policy.json`             |
 | **Linux**   | —                                                                                 | `/etc/checode/policy.json`                         |

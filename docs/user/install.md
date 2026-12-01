@@ -22,9 +22,9 @@ irm https://checode.dev/install.ps1 | iex
 
 Set `CHECODE_CHANNEL=nightly` for nightly builds or `CHECODE_VERSION=<ver>` to pin a version. To try once without installing, run `npx che@latest` (requires Node.js; always runs the latest stable release).
 
-| Task                          | Command                                                                 |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| Start server and open web app | `che` (or `che ./my-project`)                                             |
+| Task                          | Command                                                                  |
+| ----------------------------- | ------------------------------------------------------------------------ |
+| Start server and open web app | `che` (or `che ./my-project`)                                            |
 | Start server without browser  | `che serve`                                                              |
 | Set up remote access          | `che up` ([Remote access](./remote-access.md))                           |
 | Run in the background         | `che service install` ([Background service](./background-service.md))    |
@@ -46,18 +46,14 @@ node apps/server/dist/bin.mjs
 
 ## Desktop app
 
-Download from [GitHub Releases](https://github.com/Oliver649453661/checode/releases) or install via a package manager:
+Download packaged installers directly from [GitHub Releases](https://github.com/Oliver649453661/checode/releases):
 
-| Platform                | Command                                                          |
-| ----------------------- | ---------------------------------------------------------------- |
-| macOS                   | `brew install --cask che-code`                                    |
-| Windows                 | `winget install Cheche.CheCode` or `scoop install extras/checode` |
-| Debian / Ubuntu         | `sudo apt install ./Che-Code-*.deb`                               |
-| Arch Linux              | `yay -S checode-bin` (or `yay -S checode-nightly-bin`)             |
-| Nix (flakes, Nix 2.30+) | `nix profile add github:NixOS/nixpkgs/nixos-unstable#checode`     |
-
-- **Linux AppImage**: `chmod +x ./Che-Code-*.AppImage && ./Che-Code-*.AppImage` (x86_64 and ARM64). `.deb` self-updates with a password prompt; update AUR packages via your AUR helper (`yay -Syu`).
-- **NixOS / Home Manager**: Add `pkgs.checode` to `environment.systemPackages` or `home.packages` (`checode-desktop` launches the app; `che` is included). Update via Nix rather than the in-app updater.
+| Platform        | Package                                                     |
+| --------------- | ----------------------------------------------------------- |
+| macOS           | `CheCode-*-arm64.dmg` / `CheCode-*-x64.dmg`                 |
+| Windows         | `CheCode-Setup-*-x64.exe` (installs under `<DataHome>\app`) |
+| Debian / Ubuntu | `sudo apt install ./CheCode-*.deb`                          |
+| Linux AppImage  | `chmod +x ./CheCode-*.AppImage && ./CheCode-*.AppImage`     |
 
 ### The `che` command
 
@@ -71,9 +67,8 @@ Select a WSL distro in **Settings → Sharing & access** to run agents and proje
 
 ## Mobile app
 
-Install from the [App Store](https://apps.apple.com/us/app/che-code-remote-claude-more/id6787819824) or [Google Play](https://play.google.com/store/apps/details?id=com.cheche.checode) (QR codes are also in **Settings → About → Mobile app**). The mobile app connects to a server on another machine via [remote access](./remote-access.md).
+Download mobile release artifacts from [GitHub Releases](https://github.com/Oliver649453661/checode/releases) or build the Expo / React Native client from `apps/mobile` (links are also available in **Settings → About → Mobile app**). The mobile app connects to a server on another machine via [remote access](./remote-access.md).
 
-- Store builds work with both Stable and Nightly servers. Optional Android beta APKs are under [Android beta releases](https://github.com/Oliver649453661/checode/releases?q=android-beta-).
 - If the mobile app crashes on launch, open **Settings → Diagnostics** on the next launch to copy recent startup crash reports.
 
 ## Providers
@@ -106,8 +101,8 @@ If a working CLI times out during CheCode's readiness check, increase its probe 
 CHECODE_CODEX_PROBE_TIMEOUT_MS=60000 CHECODE_CLAUDE_PROBE_TIMEOUT_MS=60000 che serve
 ```
 
-| Provider     | Environment variable                   |
-| ------------ | -------------------------------------- |
+| Provider     | Environment variable                    |
+| ------------ | --------------------------------------- |
 | Codex        | `CHECODE_CODEX_PROBE_TIMEOUT_MS`        |
 | Claude       | `CHECODE_CLAUDE_PROBE_TIMEOUT_MS`       |
 | Cursor       | `CHECODE_CURSOR_PROBE_TIMEOUT_MS`       |
