@@ -12,8 +12,8 @@ import { withMessageSenderNote } from "@cheche/contracts";
 
 import * as Config from "effect/Config";
 
-export const DEFAULT_HANDOFF_TOKEN_CAP = 16_000;
-const HANDOFF_BYTE_CAP = 64_000;
+export const DEFAULT_HANDOFF_TOKEN_CAP = 32_000;
+const HANDOFF_BYTE_CAP = 128_000;
 export const handoffTokenCapConfig = Config.Int("CHECODE_CONTEXT_HANDOFF_TOKEN_CAP").pipe(
   Config.withDefault(DEFAULT_HANDOFF_TOKEN_CAP),
   Config.map((value) => Math.max(1_024, Math.min(HANDOFF_BYTE_CAP, value))),

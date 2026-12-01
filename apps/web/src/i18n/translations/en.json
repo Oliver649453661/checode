@@ -1831,6 +1831,7 @@
   "e447e12ceb134557": "Review: {label}",
   "f967fe7fc56614f5": "The composer is not ready",
   "1c07566252e98588": "Try citing the selection after the connection or pending input is resolved.",
+  "37f9e17d2dca2cba": "Try opening a side chat after the connection or pending input is resolved.",
   "2e995206e087c3fc": "Try replying after the connection or pending input is resolved.",
   "604ec3067171a0d7": "Conversation",
   "d6182a057ea12624": "Parent thread",
@@ -3318,10 +3319,7 @@
     {
       "t": "span",
       "i": 2,
-      "c": [
-        " ",
-        "on the computer that opened this page"
-      ]
+      "c": [" ", "on the computer that opened this page"]
     }
   ],
   "b2d53b4d1d48fbef": [
@@ -3333,10 +3331,7 @@
     {
       "t": "span",
       "i": 2,
-      "c": [
-        " ",
-        "· whoever runs it gets this access"
-      ]
+      "c": [" ", "· whoever runs it gets this access"]
     }
   ],
   "c54cc9c75db9dc58": "Only approve a sign-in you just started.",
@@ -3431,6 +3426,7 @@
   "3390f0b2396998c0": "Cite selection in composer",
   "e5dc8d61a6d178ed": "Shorten selection",
   "a5b06aaaba1d742f": "Cite",
+  "b2707ba5428633d9": "Ask about selection in side chat",
   "b1d8a5a24bd684e3": "subagent",
   "5a805b37d8940816": "command",
   "da2da87e78bd6b11": "monitor",
@@ -4252,12 +4248,16 @@
   "6d2a5fa8b6b24167": "Update this environment's CheCode server to browse issues.",
   "6435447ce7656f13": "Show {label}",
   "993dcd04611f9571": "Save securely",
+  "c429e169b925c299": "Inserted reply into main chat",
   "ccbe48efc8e30c52": "Delete side chat \"{title}\"?",
   "3a859b690f41e899": "This permanently clears its conversation history.",
   "980f2db81b9eb4b5": "Could not delete the side chat",
+  "60ed2bc8be4eb6b5": "Inserts the latest side-chat reply into the main composer.",
+  "87a47de65f3722ae": "Available after the assistant replies.",
   "c1844a6d9443df20": "Adds this side chat to the main thread's next message.",
   "e42d6bd2de470521": "Delete side chat",
   "6a116665c8d9ad75": "Close side chat",
+  "5cbc41fec9889fc2": "Insert reply",
   "a5e57fdfde50aade": "Add to chat",
   "492a438bf9dbd45d": "This side chat was deleted.",
   "255a537ab23ddd2d": "This thread is no longer available.",
@@ -9323,6 +9323,7 @@
   "a6bb8751795e444e": "Detected local CLI{version}",
   "73717c8070a3986a": "CLI not installed yet.",
   "3b09959d8fe5e199": "Remove managed {cli} runtime from {environment}? Account profiles and sign-ins are kept.",
+  "89c48dced786eef2": "Supports custom mirrors via CHECODE_NPM_REGISTRY or NPM_CONFIG_REGISTRY for restricted networks.",
   "cb67cd512891b7cc": "Check & update CLI",
   "9b89ca8577584436": "Remove runtime",
   "3786b79153b77d3e": "Download managed CLI",
@@ -10483,6 +10484,7 @@
   "5503ef439beb8d42": "Terminal close confirmation",
   "d5dd27a4eb853248": "Delete confirmation",
   "86b43caa9ff41ea2": "Quit shortcut",
+  "dd2e0c88ac9c9641": "Close to system tray",
   "cf4973ea5bda78ac": "Thread title instructions",
   "7be0e8cf7e371977": "Restore default settings?",
   "31c08fdf005eb2ba": "This will reset: {settings}.",
@@ -10504,6 +10506,7 @@
   "b210068e1f078ffa": "Confirm terminal closing",
   "d3d5e97af7697bee": "Reset quit shortcut behavior to default",
   "0c853c878aab1908": "Quit shortcut behavior",
+  "db19b9cd570c5f01": "Reset close to system tray to default",
   "22e745b7db60e52f": "Display",
   "9f294af5bddaafa9": "Reset language to default",
   "093effae2951a4e7": "Reset time format to default",
@@ -10607,6 +10610,7 @@
   "84f3d2cefc8d2a74": "Ask before deleting a thread and its chat history.",
   "ca169211b232a6c4": "Ask before closing terminals and stopping their running processes.",
   "3fc130f1e8170073": "Hold mode also quits on two quick presses.",
+  "4a67f0498127b815": "Minimize CheCode to the Windows notification area when clicking the window close button. Use the tray menu or Quit shortcut to exit completely.",
   "72c7fda6ae301e6d": "System default follows your browser or OS language.",
   "b9ebecdb8db71466": "System default follows your browser or OS clock preference.",
   "62f8a7774dc1ffb7": "Queue",
@@ -12302,6 +12306,7 @@
   "53390c9ebb75f5d3": "ask before thread second click inline action",
   "a26bd55959bfa3d3": "ask before thread chat history",
   "de504407a9dfe3bd": "confirmation desktop app exit direct hold double click press twice",
+  "9dc1949aebfafdfd": "windows tray minimize hide background close button notification area",
   "a8a6da6439b8333e": "generated thread titles source control content default provider",
   "0c5fc3b5e41e1956": "generated thread titles prompt custom style naming rename regenerate",
   "a83570bcb45d8fa1": "about check for updates download install upgrade release",

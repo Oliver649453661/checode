@@ -5,9 +5,14 @@ import * as NodePath from "node:path";
 import {
   applyDataHomeTempEnvironment,
   isNonSystemWindowsDrivePath,
+  pruneCompileCacheDirectory,
   resolveDefaultCheBaseDir,
 } from "@cheche/shared/DataHome";
 import { enablePreparedServerCache } from "../../../scripts/lib/server-compile-cache.ts";
+
+type CompileCacheModule = typeof NodeModule & {
+  readonly getCompileCacheDir?: () => string | undefined;
+};
 
 // Redirect temp & V8 compile cache onto the data drive on Windows before any runtime module loads.
 try {
@@ -39,7 +44,16 @@ try {
       process.env.ELECTRON_RUN_AS_NODE === "1" &&
       enablePreparedServerCache(process.argv[1] ?? "", directory);
     if (!prepared && !process.env.APPIMAGE) {
-      NodeModule.enableCompileCache(directory);
+      const result = NodeModule.enableCompileCache(directory);
+      const activeDir =
+        (typeof result === "object" && result !== null && "directory" in result
+          ? (result as { readonly directory?: string }).directory
+          : undefined) ?? (NodeModule as CompileCacheModule).getCompileCacheDir?.();
+      pruneCompileCacheDirectory({
+        cacheRoot: directory,
+        activeDir,
+        runtimeKind: process.env.ELECTRON_RUN_AS_NODE === "1" ? "node" : "electron",
+      });
     }
   }
 } catch {}

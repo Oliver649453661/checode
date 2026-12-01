@@ -97,6 +97,17 @@ export default function SideThreadPane(props: {
   const [deleting, setDeleting] = useState(false);
   // Closing an unused side chat deletes it, which would leave the link unreadable.
   const canAddToChat = shell !== null && shell.latestUserMessageAt !== null;
+  const latestAssistantReply = (() => {
+    const items = projection?.turnItems;
+    if (!items?.length) return null;
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      const item = items[index];
+      if (item?.type === "assistant_message" && item.text.trim().length > 0) {
+        return item.text.trim();
+      }
+    }
+    return null;
+  })();
   const addToChat = () => {
     if (!canAddToChat) return;
     useComposerDraftStore
@@ -104,6 +115,17 @@ export default function SideThreadPane(props: {
       .addThreadContexts(parentRef, [threadContextRecord(threadRef, shell.title)], {
         insertAtCaret: false,
       });
+  };
+  const insertLatestReplyToParent = () => {
+    if (!latestAssistantReply) return;
+    const store = useComposerDraftStore.getState();
+    const existing = store.getComposerDraft(parentRef)?.prompt ?? "";
+    const separator = existing.length === 0 || /\s$/.test(existing) ? "" : "\n\n";
+    store.setPrompt(parentRef, `${existing}${separator}${latestAssistantReply}`);
+    toastManager.add({
+      type: "success",
+      title: gt("Inserted reply into main chat"),
+    });
   };
 
   const deleteSideChat = async () => {
@@ -160,6 +182,24 @@ export default function SideThreadPane(props: {
       {isSideChat ? (
         <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border pr-1 pl-3">
           <h2 className="min-w-0 flex-1 truncate text-xs font-medium">{title}</h2>
+          <SharedTooltipTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="xs"
+                aria-disabled={!latestAssistantReply || undefined}
+                onClick={insertLatestReplyToParent}
+              >
+                <T>Insert reply</T>
+              </Button>
+            }
+            label={
+              latestAssistantReply
+                ? gt("Inserts the latest side-chat reply into the main composer.")
+                : gt("Available after the assistant replies.")
+            }
+            side="bottom"
+          />
           <SharedTooltipTrigger
             render={
               <Button

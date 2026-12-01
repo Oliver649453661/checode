@@ -108,7 +108,7 @@ export class ContextHandoffServiceV2 extends Context.Service<
   ContextHandoffServiceV2Shape
 >()("che/orchestration-v2/ContextHandoffService/ContextHandoffServiceV2") {}
 
-function compactText(text: string, maxLength = 240): string {
+function compactText(text: string, maxLength = 1_600): string {
   const compacted = text.replace(/\s+/g, " ").trim();
   if (compacted.length <= maxLength) {
     return compacted;
@@ -250,28 +250,45 @@ function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
   }
 }
 
+const FORK_DELTA_SUMMARY_MAX_CHARS = 16_000;
+
 function makeForkDeltaSummary(input: {
   readonly sourceThreadId: ThreadId;
   readonly targetThreadId: ThreadId;
   readonly coveredRunOrdinals: OrchestrationV2ContextHandoff["coveredRunOrdinals"];
   readonly deltaItems: ReadonlyArray<OrchestrationV2TurnItem>;
 }): string {
-  const itemLines = input.deltaItems.flatMap((item) => {
-    const line = summarizeDeltaItem(item);
-    return line === null ? [] : [line];
-  });
-  return [
+  const headerLines = [
     "Merge-back context from forked conversation.",
     `Source thread: ${input.sourceThreadId}`,
     `Target thread: ${input.targetThreadId}`,
     `Covered fork runs: ${input.coveredRunOrdinals.from}-${input.coveredRunOrdinals.to}`,
     "",
     "Fork delta:",
-    ...(itemLines.length === 0 ? ["- No user-visible delta items."] : itemLines),
+  ];
+  const truncated = "- Earlier items truncated.";
+  const kept: Array<string> = [];
+  let omitted = false;
+  let remaining = FORK_DELTA_SUMMARY_MAX_CHARS - [...headerLines, truncated].join("\n").length;
+  for (let index = input.deltaItems.length - 1; index >= 0; index--) {
+    const line = summarizeDeltaItem(input.deltaItems[index]!);
+    if (line === null) continue;
+    if (line.length + 1 > remaining) {
+      omitted = true;
+      break;
+    }
+    kept.unshift(line);
+    remaining -= line.length + 1;
+  }
+  return [
+    ...headerLines,
+    ...(kept.length === 0 && !omitted
+      ? ["- No user-visible delta items."]
+      : [...(omitted ? [truncated] : []), ...kept]),
   ].join("\n");
 }
 
-const SIDE_CHAT_CONTEXT_MAX_CHARS = 8_000;
+const SIDE_CHAT_CONTEXT_MAX_CHARS = 16_000;
 
 /** Oldest first; raw parent items are summarized only until the context cap is reached. */
 export function makeSideChatContext(input: {

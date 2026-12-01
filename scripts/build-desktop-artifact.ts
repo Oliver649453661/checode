@@ -64,6 +64,18 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 const LINUX_ICON_SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512] as const;
 const DESKTOP_APP_ID = "com.cheche.checode";
+
+/** Redirects electron-builder & Electron zip caches onto D:\Checode\.build-cache on Windows build hosts when unset. */
+export function applyWindowsBuildEnvDefaults(
+  env: NodeJS.ProcessEnv,
+  hasDriveD: boolean,
+): NodeJS.ProcessEnv {
+  if (!hasDriveD) return env;
+  const next = { ...env };
+  next.ELECTRON_BUILDER_CACHE ??= "D:\\Checode\\.build-cache\\electron-builder";
+  next.ELECTRON_CACHE ??= "D:\\Checode\\.build-cache\\electron";
+  return next;
+}
 const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/u;
 
 const BuildPlatform = Schema.Literals(["mac", "linux", "win"]);
@@ -1659,7 +1671,9 @@ const BuildEnvConfig = Config.all({
   signed: Config.Boolean("CHECODE_DESKTOP_SIGNED").pipe(Config.withDefault(false)),
   verbose: Config.Boolean("CHECODE_DESKTOP_VERBOSE").pipe(Config.withDefault(false)),
   mockUpdates: Config.Boolean("CHECODE_DESKTOP_MOCK_UPDATES").pipe(Config.withDefault(false)),
-  mockUpdateServerPort: Config.String("CHECODE_DESKTOP_MOCK_UPDATE_SERVER_PORT").pipe(Config.option),
+  mockUpdateServerPort: Config.String("CHECODE_DESKTOP_MOCK_UPDATE_SERVER_PORT").pipe(
+    Config.option,
+  ),
   wslRuntime: Config.String("CHECODE_DESKTOP_WSL_RUNTIME").pipe(Config.option),
 });
 
@@ -2990,7 +3004,9 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     if (buildConfig.publish) {
       buildConfig.appImage = {
         artifactName:
-          updateChannel === "nightly" ? "Che-Code-Nightly-${arch}.${ext}" : "Che-Code-${arch}.${ext}",
+          updateChannel === "nightly"
+            ? "Che-Code-Nightly-${arch}.${ext}"
+            : "Che-Code-${arch}.${ext}",
       };
     }
     buildConfig.deb = {
@@ -3019,6 +3035,9 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   if (platform === "win") {
     buildConfig.npmRebuild = false;
     buildConfig.nsis = {
+      oneClick: false,
+      allowToChangeInstallationDirectory: true,
+      unicode: true,
       differentialPackage: true,
       deleteAppDataOnUninstall: false,
       include: "apps/desktop/resources/installer.nsh",
@@ -4262,7 +4281,9 @@ const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
     Flag.optional,
   ),
   arch: Flag.Literals("arch", BuildArch.literals).pipe(
-    Flag.withDescription("Build arch, for example arm64/x64/universal (env: CHECODE_DESKTOP_ARCH)."),
+    Flag.withDescription(
+      "Build arch, for example arm64/x64/universal (env: CHECODE_DESKTOP_ARCH).",
+    ),
     Flag.optional,
   ),
   buildVersion: Flag.String("build-version").pipe(

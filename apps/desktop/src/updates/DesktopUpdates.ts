@@ -353,6 +353,8 @@ function getAutoUpdateDisabledReason(args: {
   appImage?: string | undefined;
   isDebPackage: boolean;
   disabledByEnv: boolean;
+  disableAutoUpdateExplicit: Option.Option<boolean>;
+  mockUpdates: boolean;
   hasUpdateFeedConfig: boolean;
 }): string | null {
   if (args.policy.mode === "off") {
@@ -364,8 +366,12 @@ function getAutoUpdateDisabledReason(args: {
   if (args.isDevelopment || !args.isPackaged) {
     return "Automatic updates are only available in packaged production builds.";
   }
-  if (args.disabledByEnv) {
-    return "Automatic updates are disabled by the CHECODE_DISABLE_AUTO_UPDATE setting.";
+  if (Option.isSome(args.disableAutoUpdateExplicit)) {
+    if (args.disableAutoUpdateExplicit.value) {
+      return "Automatic updates are disabled by the CHECODE_DISABLE_AUTO_UPDATE setting.";
+    }
+  } else if (args.disabledByEnv && args.policy.message === null && !args.mockUpdates) {
+    return "Automatic updates are disabled by default in CheCode. Set CHECODE_DISABLE_AUTO_UPDATE=false to enable them.";
   }
   if (args.platform === "linux" && !args.appImage && !args.isDebPackage) {
     return "Automatic updates on Linux require the AppImage or the .deb package.";
@@ -495,6 +501,8 @@ export const make = Effect.gen(function* () {
         appImage: Option.getOrUndefined(config.appImagePath),
         isDebPackage,
         disabledByEnv: config.disableAutoUpdate,
+        disableAutoUpdateExplicit: config.disableAutoUpdateExplicit,
+        mockUpdates,
         hasUpdateFeedConfig: hasFeedConfig,
       }),
     );

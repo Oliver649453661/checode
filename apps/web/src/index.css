@@ -151,9 +151,9 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
 
   @variant dark {
     --appearance-contrast-target: white;
-    /* Keeps the idle thumb above 3:1 (WCAG 1.4.11) on #000; 35% renders as gray 89, just under. */
-    --app-scrollbar-thumb: rgb(255 255 255 / 36%);
-    --app-scrollbar-thumb-hover: rgb(255 255 255 / 45%);
+    /* Keeps the idle thumb above 3:1 (WCAG 1.4.11) on Space Titanium (#141416). */
+    --app-scrollbar-thumb: rgb(235 235 245 / 40%);
+    --app-scrollbar-thumb-hover: rgb(245 245 247 / 54%);
     --glass-blur: 16px;
     --glass-saturation: 1.08;
   }
@@ -177,9 +177,11 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
    default stacks are mirrored in `appearanceFonts.ts`. */
 @theme {
   --font-sans:
-    -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, "PingFang SC",
+    "HarmonyOS Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
   --font-mono:
-    ui-monospace, "SF Mono", "SFMono-Regular", Menlo, "Cascadia Mono", Consolas, "Liberation Mono", "Sarasa Mono SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans Mono CJK SC", monospace;
+    ui-monospace, "SF Mono", "SFMono-Regular", Menlo, "Cascadia Mono", Consolas, "Liberation Mono",
+    "Sarasa Mono SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans Mono CJK SC", monospace;
 }
 
 @theme inline {
@@ -206,7 +208,17 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
   --shadow-composer: 0 10px 28px -12px rgb(20 20 30 / 8%), 0 2px 6px -1px rgb(20 20 30 / 4%);
   --shadow-composer-dark: 0 16px 36px -16px rgb(0 0 0 / 72%), 0 2px 8px -2px rgb(0 0 0 / 48%);
   --shadow-brand-seal: 0 8px 20px -6px rgb(20 20 30 / 16%), 0 2px 5px -1px rgb(20 20 30 / 8%);
-  --background-image-hero-glow: radial-gradient(ellipse 75% 48% at 50% 0%, color-mix(in srgb, var(--primary) 8.5%, transparent), transparent 68%);
+  --background-image-brand-capsule-halo: linear-gradient(
+    45deg,
+    rgb(165 180 252 / 32%),
+    rgb(249 168 212 / 28%),
+    rgb(253 230 138 / 24%)
+  );
+  --background-image-hero-glow: radial-gradient(
+    ellipse 75% 48% at 50% 0%,
+    color-mix(in srgb, var(--primary) 8.5%, transparent),
+    transparent 68%
+  );
   /* Overlap the lower toolbar backdrop by one pixel to cover the composer seam. */
   --spacing-composer-seam: calc(var(--spacing) * 4 - 1px);
   /* Dark-mode shade where an attached surface meets the composer: 10px of
@@ -1153,8 +1165,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
 
 :root {
   color-scheme: light;
-  --radius: 0.5rem;
-  --background: var(--color-zinc-25);
+  --radius: 0.625rem;
+  --background: #f5f5f7;
   --app-chrome-background: var(--background);
   --toolbar-background: var(--app-chrome-background);
   --toolbar-foreground: var(--foreground);
@@ -1162,37 +1174,37 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
   --toolbar-control: var(--popover);
   --toolbar-control-foreground: var(--foreground);
   --toolbar-control-hover: var(--accent);
-  --surface-raised: color-mix(in srgb, var(--card) 20%, transparent);
-  --foreground: var(--color-zinc-900);
-  --card: var(--color-white);
-  --card-foreground: var(--color-zinc-900);
-  --popover: var(--color-white);
-  --popover-foreground: var(--color-zinc-900);
-  --primary: oklch(0.488 0.217 264);
-  --primary-foreground: var(--color-white);
-  --secondary: var(--color-zinc-50);
-  --secondary-foreground: var(--color-zinc-800);
-  --muted: var(--color-zinc-50);
-  --muted-foreground: var(--color-zinc-500);
-  --placeholder: var(--muted-foreground);
+  --surface-raised: #ffffff;
+  --foreground: #1d1d1f;
+  --card: #ffffff;
+  --card-foreground: #1d1d1f;
+  --popover: #ffffff;
+  --popover-foreground: #1d1d1f;
+  --primary: #1d1d1f;
+  --primary-foreground: #ffffff;
+  --secondary: #ebebf0;
+  --secondary-foreground: #1d1d1f;
+  --muted: #efeff4;
+  --muted-foreground: #6e6e73;
+  --placeholder: #86868b;
   --secondary-label: var(--muted-foreground);
   --icon-muted: var(--muted-foreground);
-  /* One step past the accent, so a user turn stands off the near-white canvas. */
-  --message-surface: color-mix(in srgb, var(--color-zinc-200) 55%, var(--color-zinc-100));
+  /* One step past the accent, so a user turn stands off the Apple Frost canvas. */
+  --message-surface: #ebebf0;
   --message-foreground: var(--foreground);
-  --message-action: var(--primary);
-  --message-action-foreground: var(--primary-foreground);
-  --message-action-hover: color-mix(in srgb, var(--primary) 90%, var(--background));
-  --accent: var(--color-zinc-100);
-  --accent-foreground: var(--color-zinc-900);
+  --message-action: #005bb5;
+  --message-action-foreground: #ffffff;
+  --message-action-hover: #0071e3;
+  --accent: #e8e8ed;
+  --accent-foreground: #1d1d1f;
   --error: var(--color-red-500);
   --error-foreground: var(--color-red-700);
   --tool-error-icon: var(--error);
   --error-surface: color-mix(in srgb, var(--error) 8%, transparent);
   --destructive: var(--error);
-  --border: var(--color-zinc-200);
-  --input: var(--color-zinc-300);
-  --ring: var(--primary);
+  --border: #d2d2d7;
+  --input: #e5e5ea;
+  --ring: #0071e3;
   --destructive-foreground: var(--error-foreground);
   --info: var(--color-blue-500);
   --info-foreground: var(--color-blue-700);
@@ -1205,116 +1217,96 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
   --warning: var(--color-amber-500);
   --warning-foreground: var(--color-amber-700);
   --warning-surface: color-mix(in srgb, var(--warning) 8%, transparent);
-  --update: var(--primary);
-  --update-foreground: var(--primary);
-  /* Keep every sidebar primitive on the same light surface hierarchy, including
+  --update: #0071e3;
+  --update-foreground: #005bb5;
+  /* Keep every sidebar primitive on the same Apple Frost surface hierarchy, including
      portaled mobile sheets and settings navigation outside the app sidebar. */
-  --sidebar: var(--color-zinc-50);
+  --sidebar: #f0f0f3;
   --sidebar-foreground: var(--foreground);
   --sidebar-muted-foreground: var(--muted-foreground);
-  --sidebar-control-surface: var(--color-zinc-100);
-  --sidebar-row-hover: var(--color-zinc-25);
-  --sidebar-row-active: var(--color-white);
-  --sidebar-row-selected: var(--color-white);
-  --sidebar-border: var(--border);
+  --sidebar-control-surface: #e5e5ea;
+  --sidebar-row-hover: #e6e6eb;
+  --sidebar-row-active: #ffffff;
+  --sidebar-row-selected: #ffffff;
+  --sidebar-border: #dfdfe4;
   --sidebar-stage-fade: var(--sidebar);
-  --code-background: color-mix(in srgb, var(--card) 90%, var(--background));
+  --code-background: #f0f0f5;
   --code-foreground: var(--foreground);
-  --terminal-background: var(--background);
+  --terminal-background: #f5f5f7;
   --terminal-foreground: var(--foreground);
-  --terminal-cursor: rgb(38 56 78);
-  --terminal-selection-background: rgb(37 63 99 / 20%);
+  --terminal-cursor: #0071e3;
+  --terminal-selection-background: #d4e6fc;
 
   @variant dark {
     color-scheme: dark;
-    /* The canvas is true black, matching the sidebar. Raised surfaces keep the tone they had
-       over neutral-950, so cards, popovers, and the composer still lift. Borders and hover
-       states provide separation without milky gray fills. */
-    --background: #000;
-    --surface-raised: color-mix(in srgb, var(--color-neutral-950) 97%, var(--color-white));
-    --foreground: var(--color-neutral-100);
-    --card: color-mix(in srgb, var(--color-neutral-950) 97%, var(--color-white));
-    --card-foreground: var(--color-neutral-100);
-    --popover: color-mix(in srgb, var(--color-neutral-950) 97%, var(--color-white));
-    --popover-foreground: var(--color-neutral-100);
-    --primary: oklch(0.571 0.21 264);
-    --secondary: --alpha(var(--color-white) / 3%);
-    --secondary-foreground: var(--color-neutral-100);
-    --muted: --alpha(var(--color-white) / 3%);
-    --muted-foreground: var(--color-neutral-400);
-    --accent: --alpha(var(--color-white) / 4%);
-    --accent-foreground: var(--color-neutral-100);
-    /* A user turn sits above the composer tone, level with the selected sidebar row. */
-    --message-surface: color-mix(in srgb, var(--color-neutral-950) 92%, var(--color-white));
+    /* Space Titanium hierarchy (#111113 sidebar, #141416 canvas, #1c1c1e cards,
+       #242428 user message bubbles) eliminating harsh pure-black contrast. */
+    --background: #141416;
+    --surface-raised: #222225;
+    --foreground: #f5f5f7;
+    --card: #1c1c1e;
+    --card-foreground: #f5f5f7;
+    --popover: #242428;
+    --popover-foreground: #f5f5f7;
+    --primary: #f5f5f7;
+    --primary-foreground: #141416;
+    --secondary: #242428;
+    --secondary-foreground: #f5f5f7;
+    --muted: #1e1e22;
+    --muted-foreground: #98989d;
+    --placeholder: #8e8e93;
+    --secondary-label: #98989d;
+    --icon-muted: #8e8e93;
+    --accent: #26262a;
+    --accent-foreground: #f5f5f7;
+    --message-surface: #242428;
+    --message-action: #64d2ff;
+    --message-action-foreground: #141416;
+    --message-action-hover: #8ae0ff;
     --error: color-mix(in srgb, var(--color-red-500) 90%, var(--color-white));
     --error-foreground: var(--color-red-400);
     --tool-error-icon: #fca5a5;
     --error-surface: color-mix(in srgb, var(--error) 16%, transparent);
-    --border: --alpha(var(--color-white) / 8%);
-    --input: --alpha(var(--color-white) / 11%);
+    --border: #2c2c30;
+    --input: #343438;
+    --ring: #0a84ff;
     --info-foreground: var(--color-blue-400);
     --guest-foreground: var(--color-fuchsia-300);
     --success-foreground: var(--color-emerald-400);
     --warning-foreground: var(--color-amber-400);
     --warning-surface: color-mix(in srgb, var(--warning) 16%, transparent);
-    --update-foreground: var(--color-blue-400);
-    --sidebar: var(--card);
-    --sidebar-control-surface: var(--muted);
-    --sidebar-row-hover: var(--accent);
-    --sidebar-row-active: var(--accent);
-    --sidebar-row-selected: var(--muted);
-    --sidebar-stage-fade: var(--card);
-    --terminal-cursor: rgb(180 203 255);
-    --terminal-selection-background: rgb(180 203 255 / 25%);
+    --update: #0a84ff;
+    --update-foreground: #64d2ff;
+    --sidebar: #111113;
+    --sidebar-foreground: #f5f5f7;
+    --sidebar-muted-foreground: #98989d;
+    --sidebar-control-surface: #1c1c1e;
+    --sidebar-row-hover: #1c1c20;
+    --sidebar-row-active: #26262b;
+    --sidebar-row-selected: #222226;
+    --sidebar-border: #242428;
+    --sidebar-stage-fade: var(--sidebar);
+    --code-background: #19191c;
+    --code-foreground: #f5f5f7;
+    --terminal-background: #141416;
+    --terminal-foreground: #f5f5f7;
+    --terminal-cursor: #0a84ff;
+    --terminal-selection-background: #233b5c;
   }
 }
 
-/* Keep both sidebar implementations (default and legacy) on the same quiet
-   zinc hierarchy: zinc-50 navigation, zinc-25 hover, and white selected/raised
-   surfaces. */
+/* Keep both sidebar implementations on the same Apple Frost & Space Titanium hierarchy. */
 [data-app-sidebar] {
-  --background: var(--color-zinc-25);
-  --foreground: var(--color-zinc-900);
-  --card: var(--color-white);
-  --card-foreground: var(--color-zinc-900);
-  --accent: var(--color-zinc-100);
-  --accent-foreground: var(--color-zinc-900);
-  --muted: var(--color-zinc-50);
-  --muted-foreground: var(--color-zinc-500);
-  --border: var(--color-zinc-200);
-  --input: var(--color-zinc-300);
-  --sidebar: var(--color-zinc-50);
-  --sidebar-foreground: var(--color-zinc-900);
-  --sidebar-muted-foreground: var(--color-zinc-500);
-  --sidebar-control-surface: var(--color-zinc-100);
-  --sidebar-row-hover: var(--color-zinc-25);
-  --sidebar-row-active: var(--color-white);
-  --sidebar-row-selected: var(--color-white);
-  --sidebar-border: var(--color-zinc-200);
-  --sidebar-stage-fade: var(--sidebar);
+  --border: var(--sidebar-border);
+
+  @variant light {
+    --accent: #e5e5ea;
+  }
 
   @variant dark {
-    --background: #000;
-    --foreground: #f1f3f7;
-    --card: #000;
-    --card-foreground: var(--foreground);
-    --accent: #191a1d;
-    --accent-foreground: #f7f9ff;
-    --muted: #0a0a0a;
-    --muted-foreground: #a3a3a3;
-    --border: rgb(255 255 255 / 8%);
-    --input: rgb(255 255 255 / 18%);
-    --sidebar: var(--card);
-    --sidebar-foreground: var(--foreground);
-    --sidebar-muted-foreground: var(--muted-foreground);
-    --sidebar-control-surface: var(--muted);
-    --sidebar-row-hover: color-mix(in srgb, var(--contrast-foreground) 8%, transparent);
-    --sidebar-row-active: color-mix(in srgb, var(--contrast-foreground) 11%, transparent);
-    --sidebar-row-selected: color-mix(in srgb, var(--contrast-foreground) 7%, transparent);
-    --sidebar-border: var(--border);
-    --sidebar-stage-fade: var(--card);
-    /* Row metadata sits a step below read titles (75% white). */
-    --secondary-label: #8f8f8f;
+    --card: var(--sidebar);
+    --muted: var(--sidebar-control-surface);
+    --secondary-label: #8e8e93;
   }
 }
 

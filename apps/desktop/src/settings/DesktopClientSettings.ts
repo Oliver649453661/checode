@@ -8,8 +8,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 
@@ -66,6 +67,7 @@ export class DesktopClientSettings extends Context.Service<
   DesktopClientSettings,
   {
     readonly get: Effect.Effect<Option.Option<ClientSettings>, DesktopClientSettingsReadError>;
+    readonly getCachedSync?: () => Option.Option<ClientSettings>;
     readonly set: (
       settings: ClientSettings,
     ) => Effect.Effect<void, DesktopClientSettingsWriteError>;
@@ -191,22 +193,46 @@ export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
+  const cacheMutex = yield* Semaphore.make(1);
+  const cacheRef = yield* Ref.make<Option.Option<ClientSettings>>(Option.none());
+  let syncCache: ClientSettings | undefined;
 
   return DesktopClientSettings.of({
-    get: readClientSettings(fileSystem, environment.clientSettingsPath).pipe(
-      Effect.withSpan("desktop.clientSettings.get"),
-    ),
+    get: cacheMutex
+      .withPermits(1)(
+        Effect.gen(function* () {
+          const cached = yield* Ref.get(cacheRef);
+          if (Option.isSome(cached)) {
+            return cached;
+          }
+          const loaded = yield* readClientSettings(fileSystem, environment.clientSettingsPath);
+          if (Option.isSome(loaded)) {
+            syncCache = loaded.value;
+            yield* Ref.set(cacheRef, loaded);
+          }
+          return loaded;
+        }),
+      )
+      .pipe(Effect.withSpan("desktop.clientSettings.get")),
+    getCachedSync: () => Option.fromNullishOr(syncCache),
     set: Effect.fn("desktop.clientSettings.set")(function (settings) {
-      return random.uuidV4().pipe(
-        Effect.map((uuid) => uuid.replace(/-/g, "")),
-        Effect.flatMap((suffix) =>
-          writeClientSettings({
-            fileSystem,
-            path,
-            settingsPath: environment.clientSettingsPath,
-            settings,
-            suffix,
-          }),
+      return cacheMutex.withPermits(1)(
+        random.uuidV4().pipe(
+          Effect.map((uuid) => uuid.replace(/-/g, "")),
+          Effect.flatMap((suffix) =>
+            writeClientSettings({
+              fileSystem,
+              path,
+              settingsPath: environment.clientSettingsPath,
+              settings,
+              suffix,
+            }),
+          ),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              syncCache = settings;
+            }).pipe(Effect.andThen(Ref.set(cacheRef, Option.some(settings)))),
+          ),
         ),
       );
     }),
@@ -220,9 +246,12 @@ export const layerTest = (initialSettings: Option.Option<ClientSettings> = Optio
     DesktopClientSettings,
     Effect.gen(function* () {
       const settingsRef = yield* Ref.make(initialSettings);
+      let syncCache = Option.getOrUndefined(initialSettings);
       return DesktopClientSettings.of({
         get: Ref.get(settingsRef),
+        getCachedSync: () => Option.fromNullishOr(syncCache),
         set: Effect.fn("DesktopClientSettings.set")(function (settings) {
+          syncCache = settings;
           return Ref.set(settingsRef, Option.some(settings));
         }),
       });

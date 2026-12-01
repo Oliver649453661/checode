@@ -351,6 +351,10 @@ export interface ChatComposerHandle {
     citation: AssistantCitation,
     sourceAnchor: AssistantCitationSourceAnchor,
   ) => boolean;
+  askInSideChat: (
+    citation: AssistantCitation,
+    sourceAnchor: AssistantCitationSourceAnchor,
+  ) => boolean;
   replyToResponse: (response: ResponseContextRecord) => boolean;
   openModelPicker: () => void;
   stepReasoningEffort: (direction: 1 | -1) => void;
@@ -3497,6 +3501,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           "cursor",
           { ensureLeadingBoundary: true, citationCommentAnchor: sourceAnchor },
         ),
+      askInSideChat: (citation) => {
+        const formatted = formatAssistantCitationForComposer(citation, citation.comment);
+        const current = promptRef.current;
+        if (/^\s*\/(?:side|btw)(?:\s|$)/i.test(current)) {
+          return insertComposerTextStable(`${formatted} `, "end", {
+            ensureLeadingBoundary: true,
+          });
+        }
+        if (current.trim().length === 0) {
+          return insertComposerTextStable(`/side ${formatted} `, "end");
+        }
+        if (!applyPromptReplacement(0, 0, "/side ")) {
+          return false;
+        }
+        return insertComposerTextStable(`${formatted} `, "end", {
+          ensureLeadingBoundary: true,
+        });
+      },
       replyToResponse: (response) => {
         // An open question owns the composer, and its answer would not carry the reply.
         if (pendingUserInputs.length > 0 || projectSelectionRequired) return false;

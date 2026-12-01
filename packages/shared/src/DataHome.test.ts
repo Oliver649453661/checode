@@ -10,8 +10,10 @@ import {
   expandCheHomePath,
   extractWindowsDriveLetter,
   resolveDataHome,
+  pruneCompileCacheDirectory,
   resolveDefaultCheBaseDir,
   resolveManagedProviderExecutable,
+  resolveWindowsServiceDir,
 } from "./DataHome.ts";
 import { parseCmdShimJsEntry, resolveCliLaunch } from "./SpawnCli.ts";
 
@@ -103,13 +105,24 @@ describe("DataHome & Zero-C-Drive routing", () => {
 
   it("resolves in-app managed CLI executables from <baseDir>/providers/setup.json", () => {
     const fakeBase = NodePath.join(sandboxRoot, "in-app-providers");
-    const verDir = NodePath.join(fakeBase, "providers", "bin", "opencode", "versions", "1.19.6", "package", "bin");
+    const verDir = NodePath.join(
+      fakeBase,
+      "providers",
+      "bin",
+      "opencode",
+      "versions",
+      "1.19.6",
+      "package",
+      "bin",
+    );
     NodeFS.mkdirSync(verDir, { recursive: true });
     const binFile = NodePath.join(verDir, "opencode");
     NodeFS.writeFileSync(binFile, "#!/bin/sh\n", "utf8");
     NodeFS.writeFileSync(
       NodePath.join(fakeBase, "providers", "setup.json"),
-      JSON.stringify({ opencode: { version: "1.19.6", sha256: "abc", installedAt: "2026-01-01T00:00:00Z" } }),
+      JSON.stringify({
+        opencode: { version: "1.19.6", sha256: "abc", installedAt: "2026-01-01T00:00:00Z" },
+      }),
       "utf8",
     );
     expect(resolveManagedProviderExecutable(fakeBase, "opencode")).toBe(binFile);
@@ -131,5 +144,59 @@ describe("DataHome & Zero-C-Drive routing", () => {
     expect(launch.shell).toBe(false);
     expect(launch.args[0]).toBe(cliJs);
     expect(launch.args[1]).toBe("--version");
+  });
+});
+
+describe("pruneCompileCacheDirectory & resolveWindowsServiceDir", () => {
+  it("prunes inactive compile-cache subdirectories older than 14 days while keeping active & recent dirs", () => {
+    const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "checode-cc-test-"));
+    try {
+      const staleDir = NodePath.join(tmp, "v22.0.0-stale");
+      const activeDir = NodePath.join(tmp, "v22.23.5-active");
+      const freshDir = NodePath.join(tmp, "v22.23.5-fresh");
+      for (const dir of [staleDir, activeDir, freshDir]) {
+        NodeFS.mkdirSync(dir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(dir, "cache.bin"), "x");
+      }
+      const nowMs = 1_769_300_000_000;
+      const twentyDaysAgoSec = (nowMs - 20 * 24 * 60 * 60 * 1_000) / 1_000;
+      const twoDaysAgoSec = (nowMs - 2 * 24 * 60 * 60 * 1_000) / 1_000;
+      NodeFS.utimesSync(NodePath.join(staleDir, "cache.bin"), twentyDaysAgoSec, twentyDaysAgoSec);
+      NodeFS.utimesSync(staleDir, twentyDaysAgoSec, twentyDaysAgoSec);
+      NodeFS.utimesSync(NodePath.join(activeDir, "cache.bin"), twentyDaysAgoSec, twentyDaysAgoSec);
+      NodeFS.utimesSync(activeDir, twentyDaysAgoSec, twentyDaysAgoSec);
+      NodeFS.utimesSync(NodePath.join(freshDir, "cache.bin"), twoDaysAgoSec, twoDaysAgoSec);
+      NodeFS.utimesSync(freshDir, twoDaysAgoSec, twoDaysAgoSec);
+
+      const removed = pruneCompileCacheDirectory({
+        cacheRoot: tmp,
+        activeDir,
+        runtimeKind: "node",
+        nowMs,
+      });
+      expect(removed).toBe(1);
+      expect(NodeFS.existsSync(staleDir)).toBe(false);
+      expect(NodeFS.existsSync(activeDir)).toBe(true);
+      expect(NodeFS.existsSync(freshDir)).toBe(true);
+      expect(NodeFS.readFileSync(NodePath.join(activeDir, ".checode-runtime"), "utf8")).toBe(
+        "node",
+      );
+    } finally {
+      NodeFS.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("places Windows service directory inside <baseDir>\\service when baseDir is configured", () => {
+    expect(
+      resolveWindowsServiceDir({
+        baseDir: "D:\\Checode",
+        localAppData: "C:\\Users\\dev\\AppData\\Local",
+      }),
+    ).toBe("D:\\Checode\\service");
+    expect(
+      resolveWindowsServiceDir({
+        localAppData: "C:\\Users\\dev\\AppData\\Local",
+      }),
+    ).toBe("C:\\Users\\dev\\AppData\\Local\\checode");
   });
 });

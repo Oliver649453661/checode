@@ -1,6 +1,7 @@
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -13,6 +14,7 @@ import * as Electron from "electron";
 import { msg } from "gt-i18n";
 
 import {
+  type ClientSettings,
   type DatabaseMigrationProgress,
   type DesktopSnapShotEvent,
   DEFAULT_CLIENT_SETTINGS,
@@ -49,6 +51,7 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
 import { m } from "../i18n/messages.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
 import { makeQuitShortcutHandler } from "./QuitHold.ts";
+import { makeWindowsCloseToTray } from "./WindowsCloseToTray.ts";
 import { copyContextMenuImage } from "./ContextMenuImage.ts";
 import { installMainWindowRemoteRequestHeaderPolicy } from "./RemoteRequestHeaders.ts";
 import { resolveSpellCheckerLanguages } from "./SpellCheckerLanguages.ts";
@@ -153,6 +156,7 @@ export class DesktopWindow extends Context.Service<
     readonly zoomMain: (direction: MainWindowZoomDirection) => Effect.Effect<void>;
     readonly runMainContentsCommand: (command: MainWindowContentsCommand) => Effect.Effect<void>;
     readonly syncAppearance: Effect.Effect<void>;
+    readonly onMainWindowHide?: (listener: (window: Electron.BrowserWindow) => void) => () => void;
   }
 >()("@cheche/desktop/window/DesktopWindow") {}
 
@@ -423,6 +427,27 @@ export const make = Effect.gen(function* () {
   );
   let flushMainWindowBounds: Effect.Effect<void> = Effect.void;
   let remoteRequestHeaderOwner: Electron.BrowserWindow | null = null;
+  let cachedClientSettings: ClientSettings = DEFAULT_CLIENT_SETTINGS;
+  const mainWindowHideListeners = new Set<(window: Electron.BrowserWindow) => void>();
+  const notifyMainWindowHide = (window: Electron.BrowserWindow) => {
+    for (const listener of mainWindowHideListeners) {
+      listener(window);
+    }
+  };
+  const readClientSettingsSynced = (): ClientSettings => {
+    const syncValue = clientSettings.getCachedSync?.();
+    if (syncValue !== undefined) {
+      if (Option.isSome(syncValue)) {
+        cachedClientSettings = syncValue.value;
+      }
+      return cachedClientSettings;
+    }
+    const syncExit = Effect.runSyncExitWith(context)(clientSettings.get);
+    if (Exit.isSuccess(syncExit) && Option.isSome(syncExit.value)) {
+      cachedClientSettings = syncExit.value.value;
+    }
+    return cachedClientSettings;
+  };
 
   const dismissConnectingSplash = Effect.gen(function* () {
     const splash = yield* Ref.getAndSet(splashWindowRef, Option.none());
@@ -464,7 +489,13 @@ export const make = Effect.gen(function* () {
     yield* previewManager.getBrowserSession();
     const applicationUrl = getDesktopUrl(environment.isDevelopment);
     const iconPaths = yield* assets.iconPaths;
+    const trayIconPath = yield* assets.resolveTrayIconPath ?? Effect.succeed(iconPaths.ico);
     const iconOption = getIconOption(iconPaths, environment.platform);
+    const initialClientSettings = yield* clientSettings.get.pipe(
+      Effect.map(Option.getOrElse(() => DEFAULT_CLIENT_SETTINGS)),
+      Effect.orElseSucceed(() => DEFAULT_CLIENT_SETTINGS),
+    );
+    cachedClientSettings = initialClientSettings;
     const shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
     const persistedSettings = yield* desktopSettings.get;
     const persistedBounds = persistedSettings.mainWindowBounds;
@@ -830,6 +861,15 @@ export const make = Effect.gen(function* () {
       }
     });
 
+    let firstRevealComplete = false;
+    let pendingQuitConcealed = false;
+    let quitHoldActive = false;
+    let hideNotified = false;
+    const notifyHiddenOnce = () => {
+      if (hideNotified) return;
+      hideNotified = true;
+      notifyMainWindowHide(window);
+    };
     const quitShortcutHandler = makeQuitShortcutHandler({
       platform: environment.platform,
       getMode: () =>
@@ -838,17 +878,25 @@ export const make = Effect.gen(function* () {
             clientSettings.get,
             Option.match({
               onNone: () => DEFAULT_CLIENT_SETTINGS.confirmQuit,
-              onSome: (settings) => settings.confirmQuit,
+              onSome: (settings) => {
+                cachedClientSettings = settings;
+                return settings.confirmQuit;
+              },
             }),
           ),
         ),
       notify: (hint) => {
-        if (!window.isDestroyed()) {
-          window.webContents.send(QUIT_SHORTCUT_CHANNEL, hint);
-        }
+        if (window.isDestroyed()) return;
+        quitHoldActive = hint.state === "down";
+        window.webContents.setBackgroundThrottling(!quitHoldActive && firstRevealComplete);
+        window.webContents.send(QUIT_SHORTCUT_CHANNEL, hint);
       },
       // Hold focus until shortcut release so remaining repeats cannot reach the next app.
-      concealWindow: () => concealPendingQuitWindow(window),
+      concealWindow: () => {
+        pendingQuitConcealed = true;
+        concealPendingQuitWindow(window);
+        notifyHiddenOnce();
+      },
       quit: () => {
         void runPromise(electronApp.quit);
       },
@@ -895,8 +943,35 @@ export const make = Effect.gen(function* () {
     window.on("move", scheduleBoundsPersist);
     window.on("maximize", scheduleBoundsPersist);
     window.on("unmaximize", scheduleBoundsPersist);
-    window.on("close", () => {
+    const closeToTray =
+      environment.platform === "win32"
+        ? makeWindowsCloseToTray(window, {
+            iconPath: Option.getOrUndefined(trayIconPath),
+            appName: environment.branding.baseName,
+            tooltip: environment.displayName,
+            isQuitting: () => Ref.getUnsafe(desktopState.quitting) || pendingQuitConcealed,
+            isEnabled: () => readClientSettingsSynced().windowsCloseToTray,
+            reveal: () => runFork(revealMain(window)),
+            onHide: notifyHiddenOnce,
+          })
+        : undefined;
+    window.on("show", () => {
+      pendingQuitConcealed = false;
+      hideNotified = false;
+      if (!window.isDestroyed() && firstRevealComplete && !quitHoldActive) {
+        window.webContents.setBackgroundThrottling(true);
+      }
+    });
+    window.on("hide", () => {
+      quitShortcutHandler.cancel();
+      notifyHiddenOnce();
+    });
+    window.on("blur", () => {
+      quitShortcutHandler.cancel();
+    });
+    window.on("close", (event) => {
       runFork(flushBoundsPersist);
+      closeToTray?.handleClose(event);
     });
 
     if (environment.platform === "darwin") {
@@ -1050,7 +1125,6 @@ export const make = Effect.gen(function* () {
       revealSubscribers.push((fire) => window.webContents.once("did-finish-load", fire));
     }
     let rendererReady = false;
-    let firstRevealComplete = false;
     const revealWhenReady = Effect.gen(function* () {
       if (
         !rendererReady ||
@@ -1061,7 +1135,7 @@ export const make = Effect.gen(function* () {
         return;
       firstRevealComplete = true;
       pendingMainReveals.delete(window);
-      window.webContents.setBackgroundThrottling(true);
+      window.webContents.setBackgroundThrottling(!quitHoldActive);
       if (persistedSettings.mainWindowMaximized) window.maximize();
       yield* electronWindow.reveal(window);
       yield* dismissConnectingSplash;
@@ -1093,6 +1167,7 @@ export const make = Effect.gen(function* () {
     }
 
     window.on("closed", () => {
+      closeToTray?.dispose();
       if (!backendHasStarted) mainClosedDuringStartup = true;
       clearDevelopmentLoadRetry();
       clearBoundsPersist();
@@ -1325,6 +1400,12 @@ export const make = Effect.gen(function* () {
         syncWindowAppearance(window, titleBarOverlay, shouldUseDarkColors, environment.platform),
       );
     }).pipe(Effect.withSpan("desktop.window.syncAppearance")),
+    onMainWindowHide: (listener) => {
+      mainWindowHideListeners.add(listener);
+      return () => {
+        mainWindowHideListeners.delete(listener);
+      };
+    },
   });
 });
 

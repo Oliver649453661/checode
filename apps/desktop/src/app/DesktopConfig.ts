@@ -57,7 +57,11 @@ export const DesktopConfig = Config.all({
   ),
   desktopLauncherPath: trimmedString("CHECODE_DESKTOP_LAUNCHER_PATH"),
   appImagePath: trimmedString("APPIMAGE"),
-  disableAutoUpdate: optionalBoolean("CHECODE_DISABLE_AUTO_UPDATE"),
+  disableAutoUpdate: Config.Boolean("CHECODE_DISABLE_AUTO_UPDATE").pipe(
+    Config.option,
+    Config.map(Option.getOrElse(() => true)),
+  ),
+  disableAutoUpdateExplicit: Config.Boolean("CHECODE_DISABLE_AUTO_UPDATE").pipe(Config.option),
   mockUpdates: optionalBoolean("CHECODE_DESKTOP_MOCK_UPDATES"),
   mockUpdateServerPort: Config.Port("CHECODE_DESKTOP_MOCK_UPDATE_SERVER_PORT").pipe(
     Config.withDefault(3000),

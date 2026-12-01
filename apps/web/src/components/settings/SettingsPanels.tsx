@@ -80,7 +80,7 @@ import {
 } from "../../modelSelection";
 import { useTextGenerationTargets } from "../../textGenerators";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
-import { isMacPlatform } from "../../lib/utils";
+import { isMacPlatform, isWindowsPlatform } from "../../lib/utils";
 import {
   useEnvironmentProviders,
   useEnvironments,
@@ -646,6 +646,9 @@ export function useSettingsRestore(onRestored?: () => void) {
       ? [gt("Delete confirmation")]
       : []),
     ...(settings.confirmQuit !== DEFAULT_UNIFIED_SETTINGS.confirmQuit ? [gt("Quit shortcut")] : []),
+    ...(settings.windowsCloseToTray !== DEFAULT_UNIFIED_SETTINGS.windowsCloseToTray
+      ? [gt("Close to system tray")]
+      : []),
     ...(isTextGenerationModelDirty ? [gt("Text generation model")] : []),
     ...(settings.threadTitleInstructions !== DEFAULT_UNIFIED_SETTINGS.threadTitleInstructions
       ? [gt("Thread title instructions")]
@@ -762,6 +765,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       confirmThreadDelete: DEFAULT_UNIFIED_SETTINGS.confirmThreadDelete,
       confirmThreadUnpin: DEFAULT_UNIFIED_SETTINGS.confirmThreadUnpin,
       confirmQuit: DEFAULT_UNIFIED_SETTINGS.confirmQuit,
+      windowsCloseToTray: DEFAULT_UNIFIED_SETTINGS.windowsCloseToTray,
       textGenerationModelSelection: DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection,
       threadTitleInstructions: DEFAULT_UNIFIED_SETTINGS.threadTitleInstructions,
       fontFamilySans: DEFAULT_UNIFIED_SETTINGS.fontFamilySans,
@@ -852,9 +856,7 @@ export function GeneralSettingsPanel() {
   const lastEnabledProjectGroupingMode = useRef<SidebarProjectGroupingMode>(
     readLastEnabledProjectGroupingMode(),
   );
-  const languageValue = SUPPORTED_LOCALES.includes(settings.language)
-    ? settings.language
-    : "en";
+  const languageValue = SUPPORTED_LOCALES.includes(settings.language) ? settings.language : "en";
 
   return (
     <SettingsPageContainer>
@@ -1130,6 +1132,38 @@ export function GeneralSettingsPanel() {
                   ))}
                 </SelectPopup>
               </Select>
+            }
+          />
+        ) : null}
+        {isElectron && typeof navigator !== "undefined" && isWindowsPlatform(navigator.platform) ? (
+          <SettingsRow
+            {...setting("windows-close-to-tray")}
+            description={
+              <T>
+                Minimize CheCode to the Windows notification area when clicking the window close
+                button. Use the tray menu or Quit shortcut to exit completely.
+              </T>
+            }
+            resetAction={
+              settings.windowsCloseToTray !== DEFAULT_UNIFIED_SETTINGS.windowsCloseToTray ? (
+                <SettingResetButton
+                  ariaLabel={gt("Reset close to system tray to default")}
+                  onClick={() =>
+                    updateSettings({
+                      windowsCloseToTray: DEFAULT_UNIFIED_SETTINGS.windowsCloseToTray,
+                    })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <Switch
+                checked={settings.windowsCloseToTray}
+                onCheckedChange={(checked) =>
+                  updateSettings({ windowsCloseToTray: Boolean(checked) })
+                }
+                aria-label={gt("Close to system tray")}
+              />
             }
           />
         ) : null}

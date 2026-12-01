@@ -434,18 +434,22 @@ function legacyThemeMode(theme: ThemePreference): ThemeAppearance | null {
 
 export function getStandardThemeColors(appearance: ThemeAppearance): ThemeColors {
   if (appearance === "dark") {
-    return (standardDarkThemeColors ??= decodeThemeColors({
-      ...Che_CODE_DARK_THEME_COLORS,
-      canvas: "#000000",
-    }));
+    return (standardDarkThemeColors ??= decodeThemeColors(Che_CODE_DARK_THEME_COLORS));
   }
   return (standardLightThemeColors ??= decodeThemeColors(Che_CODE_LIGHT_THEME_COLORS));
 }
 
-// index.css paints the light bubble a step darker than the shared palette mobile uses.
+const standardWebPaintedColors = (colors: ThemeColors): Partial<ThemeColors> => ({
+  canvas: colors.canvas,
+  surface: colors.surface,
+  surfaceRaised: colors.surfaceRaised,
+  messageSurface: colors.messageSurface,
+});
+
+// index.css paints the Apple Frost & Space Titanium surfaces directly for light and dark modes.
 const STANDARD_WEB_PAINTED_COLORS: Record<ThemeAppearance, Partial<ThemeColors>> = {
-  light: { messageSurface: "#ebebed" },
-  dark: { canvas: "#000000", messageSurface: "#1e1e1e" },
+  light: standardWebPaintedColors(Che_CODE_LIGHT_THEME_COLORS),
+  dark: standardWebPaintedColors(Che_CODE_DARK_THEME_COLORS),
 };
 
 /** The standard theme as index.css paints it, for solves that measure the page. */

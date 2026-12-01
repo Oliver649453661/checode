@@ -38,7 +38,10 @@ export async function resolveLatest(
     if (options?.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
       throw new LifecycleError("cancelled", "Download cancelled.");
     }
-    throw new LifecycleError("fetch", `Failed to reach release manifest for ${recipe.displayName}.`);
+    throw new LifecycleError(
+      "fetch",
+      `Failed to reach release manifest for ${recipe.displayName}.`,
+    );
   }
   if (!response.ok) {
     throw new LifecycleError("fetch", `Release manifest request failed (HTTP ${response.status}).`);
@@ -53,6 +56,15 @@ export async function resolveLatest(
   }
   if (!asset.url.startsWith("http:") && !asset.url.startsWith("https:")) {
     return { ...asset, url: `${base}${asset.url}` };
+  }
+  const NPM_OFFICIAL_ORIGIN = "https://registry.npmjs.org/";
+  if (
+    options?.baseUrlOverride !== undefined &&
+    recipe.releaseBase?.replace(/\/+$/, "") === "https://registry.npmjs.org" &&
+    asset.url.startsWith(NPM_OFFICIAL_ORIGIN)
+  ) {
+    const mirrorPrefix = `${options.baseUrlOverride.replace(/\/+$/, "")}/`;
+    return { ...asset, url: `${mirrorPrefix}${asset.url.slice(NPM_OFFICIAL_ORIGIN.length)}` };
   }
   return asset;
 }

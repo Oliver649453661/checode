@@ -1,5 +1,5 @@
 import type { ChatComposerProps } from "./ChatComposer";
-import type { PromptUltrathink } from "./TraitsPicker";
+import { getTraitsSectionVisibility, type PromptUltrathink } from "./TraitsPicker";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { type AppModelOption } from "../../modelSelection";
 import { useGT, useMessages } from "gt-react";
@@ -28,7 +28,9 @@ import {
   ComposerEffortColumn,
   ComposerPickerFooter,
   describeComposerEffort,
+  hasVisibleEffortColumnControls,
 } from "./ComposerModelEffort";
+import { ComposerEffortCapsule, resolveEffortCapsuleState } from "./ComposerEffortCapsule";
 import type { useComposerProviderModel } from "./useComposerProviderModel";
 import { resolveComposerControlsOwnership } from "./composerControlsOwnership";
 
@@ -164,7 +166,16 @@ export function ComposerControlsBar(props: {
     promptUltrathink,
     onPromptEdit,
   });
-  const effort = describeComposerEffort(traitsInput, props.effortDisplay, controlSize, m);
+  const visibility = traitsInput
+    ? getTraitsSectionVisibility({ ...traitsInput, resolve: m })
+    : null;
+  const capsuleState = !composerControlsCollapsed ? resolveEffortCapsuleState(visibility) : null;
+  const showInlineEffortCapsule = capsuleState !== null && traitsInput !== null;
+  const effort = describeComposerEffort(traitsInput, props.effortDisplay, controlSize, m, {
+    omitReasoning: showInlineEffortCapsule,
+    visibility,
+  });
+  const showEffortColumn = hasVisibleEffortColumnControls(visibility, showInlineEffortCapsule);
   const restingBlockDefs = showModeBlock
     ? [
         {
@@ -221,10 +232,25 @@ export function ComposerControlsBar(props: {
       )}
       triggerSuffix={effort.suffix}
       triggerDetail={effort.detail}
-      triggerShortcuts={
-        pickerOwnsModeShortcut ? "composer.effort composer.mode" : "composer.effort"
-      }
-      effortColumn={<ComposerEffortColumn traits={traitsInput} />}
+      {...(showInlineEffortCapsule
+        ? pickerOwnsModeShortcut
+          ? { triggerShortcuts: "composer.mode" }
+          : {}
+        : {
+            triggerShortcuts: pickerOwnsModeShortcut
+              ? "composer.effort composer.mode"
+              : "composer.effort",
+          })}
+      {...(showEffortColumn
+        ? {
+            effortColumn: (
+              <ComposerEffortColumn
+                traits={traitsInput}
+                {...(showInlineEffortCapsule ? { hideReasoning: true } : {})}
+              />
+            ),
+          }
+        : {})}
       footer={
         <ComposerPickerFooter
           traits={traitsInput}
@@ -266,6 +292,14 @@ export function ComposerControlsBar(props: {
   ) : (
     <>
       {composerModelPicker}
+      {showInlineEffortCapsule ? (
+        <ComposerEffortCapsule
+          traits={traitsInput}
+          state={capsuleState}
+          display={props.effortDisplay}
+          disabled={providerCatalogPending || isSendBusy}
+        />
+      ) : null}
 
       <>
         {restingBlockDefs.map((def, index) => {

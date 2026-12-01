@@ -318,8 +318,7 @@ export function resolveDefaultCheBaseDir(options: {
 }): string {
   const env = options.env ?? process.env;
   const platform = options.platform ?? defaultPlatform();
-  const joiner =
-    options.joinPath ?? (platform === "win32" ? NodePath.win32.join : NodePath.join);
+  const joiner = options.joinPath ?? (platform === "win32" ? NodePath.win32.join : NodePath.join);
 
   for (const key of ["CHECODE_DATA_HOME", "CHECODE_HOME", "CHE_HOME"] as const) {
     const configured = env[key]?.trim();
@@ -524,7 +523,9 @@ export function resolveManagedProviderExecutable(
     if (isRegularFile(direct)) return direct;
   }
   const targetNames = new Set(candidates.map((rel) => p.basename(rel).toLowerCase()));
-  const queue: Array<{ readonly dir: string; readonly depth: number }> = [{ dir: verRoot, depth: 0 }];
+  const queue: Array<{ readonly dir: string; readonly depth: number }> = [
+    { dir: verRoot, depth: 0 },
+  ];
   while (queue.length > 0) {
     const current = queue.shift()!;
     if (current.depth >= 6) continue;
@@ -592,14 +593,20 @@ export function discoverLocalProviderExecutable(
   if (platform === "win32") {
     if (cliId === "claude") {
       if (home) fallbacks.push(NodePath.win32.join(home, ".local", "bin", "claude.exe"));
-      if (localAppData) fallbacks.push(NodePath.win32.join(localAppData, "Programs", "claude", "claude.exe"));
+      if (localAppData)
+        fallbacks.push(NodePath.win32.join(localAppData, "Programs", "claude", "claude.exe"));
       if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "claude.cmd"));
     } else if (cliId === "codex") {
-      if (localAppData) fallbacks.push(NodePath.win32.join(localAppData, "OpenAI", "Codex", "bin", "codex.exe"));
+      if (localAppData)
+        fallbacks.push(NodePath.win32.join(localAppData, "OpenAI", "Codex", "bin", "codex.exe"));
       if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "codex.cmd"));
     } else if (cliId === "kiro") {
-      if (localAppData) fallbacks.push(NodePath.win32.join(localAppData, "Programs", "Kiro CLI", "bin", "kiro-cli.exe"));
-      if (programFiles) fallbacks.push(NodePath.win32.join(programFiles, "Kiro CLI", "bin", "kiro-cli.exe"));
+      if (localAppData)
+        fallbacks.push(
+          NodePath.win32.join(localAppData, "Programs", "Kiro CLI", "bin", "kiro-cli.exe"),
+        );
+      if (programFiles)
+        fallbacks.push(NodePath.win32.join(programFiles, "Kiro CLI", "bin", "kiro-cli.exe"));
       if (home) {
         fallbacks.push(NodePath.win32.join(home, ".kiro", "bin", "kiro-cli.exe"));
         fallbacks.push(NodePath.win32.join(home, ".local", "bin", "kiro-cli.exe"));
@@ -609,7 +616,8 @@ export function discoverLocalProviderExecutable(
         fallbacks.push(NodePath.win32.join(home, ".opencode", "bin", "opencode.exe"));
         fallbacks.push(NodePath.win32.join(home, "scoop", "shims", "opencode.exe"));
       }
-      if (localAppData) fallbacks.push(NodePath.win32.join(localAppData, "opencode", "bin", "opencode.exe"));
+      if (localAppData)
+        fallbacks.push(NodePath.win32.join(localAppData, "opencode", "bin", "opencode.exe"));
       if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "opencode.cmd"));
     } else if (cliId === "gemini") {
       if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "gemini.cmd"));
@@ -683,4 +691,86 @@ export function resolveEffectiveProviderBinary(input: {
     platform,
   });
   return offPathLocal ?? (expanded || input.defaultCommand);
+}
+
+const DEFAULT_COMPILE_CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1_000;
+const COMPILE_CACHE_RUNTIME_MARKER = ".checode-runtime";
+
+/**
+ * Removes inactive V8 compile-cache subdirectories older than `maxAgeMs` (default 14 days).
+ * Strictly best-effort: never throws on concurrent access or locked Windows handles.
+ */
+export function pruneCompileCacheDirectory(options: {
+  readonly cacheRoot: string;
+  readonly activeDir?: string | undefined;
+  readonly runtimeKind?: "node" | "electron" | undefined;
+  readonly nowMs?: number | undefined;
+  readonly maxAgeMs?: number | undefined;
+}): number {
+  let removed = 0;
+  try {
+    const p = pathModuleFor(options.cacheRoot);
+    const root = p.resolve(options.cacheRoot);
+    if (!NodeFS.existsSync(root)) return 0;
+    const activeResolved =
+      options.activeDir !== undefined ? p.resolve(options.activeDir) : undefined;
+    if (
+      activeResolved !== undefined &&
+      options.runtimeKind !== undefined &&
+      activeResolved.startsWith(root) &&
+      NodeFS.existsSync(activeResolved)
+    ) {
+      try {
+        NodeFS.writeFileSync(
+          p.join(activeResolved, COMPILE_CACHE_RUNTIME_MARKER),
+          options.runtimeKind,
+          "utf8",
+        );
+      } catch {}
+    }
+    const now = options.nowMs ?? Date.now();
+    const maxAge = options.maxAgeMs ?? DEFAULT_COMPILE_CACHE_MAX_AGE_MS;
+    for (const entry of NodeFS.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const full = p.join(root, entry.name);
+      if (activeResolved !== undefined && p.resolve(full) === activeResolved) continue;
+      try {
+        const stat = NodeFS.statSync(full);
+        let newestMtime = stat.mtimeMs;
+        for (const child of NodeFS.readdirSync(full)) {
+          const childStat = NodeFS.statSync(p.join(full, child));
+          if (childStat.mtimeMs > newestMtime) newestMtime = childStat.mtimeMs;
+        }
+        if (now - newestMtime > maxAge) {
+          NodeFS.rmSync(full, { recursive: true, force: true });
+          removed += 1;
+        }
+      } catch {}
+    }
+  } catch {}
+  return removed;
+}
+
+/**
+ * Resolves the Windows background service directory (`<baseDir>\service` when `baseDir` is known,
+ * falling back to `<localAppData>\checode` only when no `baseDir` is configured).
+ */
+export function resolveWindowsServiceDir(options: {
+  readonly baseDir?: string | undefined;
+  readonly homeDir?: string | undefined;
+  readonly localAppData?: string | undefined;
+}): string {
+  const configured = options.baseDir?.trim();
+  if (configured && configured.length > 0) {
+    return pathModuleFor(configured).join(configured, "service");
+  }
+  const localAppData = options.localAppData?.trim();
+  if (localAppData && localAppData.length > 0) {
+    return pathModuleFor(localAppData).join(localAppData, "checode");
+  }
+  const homeDir = options.homeDir?.trim();
+  if (homeDir && homeDir.length > 0) {
+    return pathModuleFor(homeDir).join(homeDir, "AppData", "Local", "checode");
+  }
+  return "checode";
 }

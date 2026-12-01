@@ -1,6 +1,6 @@
 // Che ingest retains events and deduplicates retries by UUID.
 import * as HostProcess from "@cheche/shared/HostProcess";
-import { isCiEnvironment, isDoNotTrackSet } from "@cheche/shared/otelEnvironment";
+import { isDoNotTrackSet } from "@cheche/shared/otelEnvironment";
 import type { ClientOs } from "@cheche/contracts";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -152,7 +152,8 @@ export const make = Effect.gen(function* () {
   const telemetryConfig = yield* TelemetryEnvConfig;
   const hostEnvironment = yield* HostProcess.Environment;
   const awaitingShellConsent = hostEnvironment.CHECODE_DESKTOP_SHELL_DISCOVERY_PENDING === "1";
-  const enabledByDefault = !isCiEnvironment(hostEnvironment);
+  // Strictly opt-in in CheCode: never transmit telemetry unless CHECODE_TELEMETRY_ENABLED=true.
+  const enabledByDefault = false;
   const enabledAtStartup = Option.getOrElse(telemetryConfig.enabled, () => enabledByDefault);
   // A managed policy can switch analytics off over the environment, never on.
   const policyAllows =

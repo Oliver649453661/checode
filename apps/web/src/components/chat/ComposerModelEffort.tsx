@@ -68,14 +68,39 @@ type ColumnControl =
 function columnControls(
   selects: ReadonlyArray<SelectDescriptor>,
   toggles: ReadonlyArray<BooleanDescriptor>,
+  hideReasoning = false,
 ) {
   const { columnSelects, columnToggles } = splitSpeed(selects, toggles);
   const controls: ReadonlyArray<ColumnControl> = [
     ...columnSelects.map((descriptor) => ({ kind: "select" as const, descriptor })),
     ...columnToggles.map((descriptor) => ({ kind: "boolean" as const, descriptor })),
   ];
-  const effort = controls.find((control) => isReasoningControl(control.descriptor)) ?? null;
-  return { effort, others: controls.filter((control) => control !== effort) };
+  const reasoningControl =
+    controls.find((control) => isReasoningControl(control.descriptor)) ?? null;
+  return {
+    effort: hideReasoning ? null : reasoningControl,
+    others: controls.filter(
+      (control) =>
+        control !== reasoningControl &&
+        control.descriptor.id !== "cyberAccessProgram" &&
+        (control.kind !== "select" ||
+          selectableProviderOptionChoices(control.descriptor).length >= 2),
+    ),
+  };
+}
+
+export function hasVisibleEffortColumnControls(
+  visibility: ReturnType<typeof getTraitsSectionVisibility> | null,
+  hideReasoning = false,
+): boolean {
+  if (!visibility) return false;
+  if (visibility.modelIsUnavailable) return visibility.descriptors.length > 0;
+  const { effort, others } = columnControls(
+    visibility.selectDescriptors,
+    visibility.booleanDescriptors,
+    hideReasoning,
+  );
+  return effort !== null || others.length > 0;
 }
 
 /**
@@ -88,29 +113,40 @@ export function describeComposerEffort(
   effortDisplay: EffortDisplay,
   size: ComposerControlSize,
   resolve: MessageResolver = m,
+  options?: {
+    readonly omitReasoning?: boolean;
+    readonly visibility?: ReturnType<typeof getTraitsSectionVisibility> | null;
+  },
 ): { suffix: ReactNode; detail: string | null } {
   if (!traits) return { suffix: null, detail: null };
-  const visibility = getTraitsSectionVisibility({ ...traits, resolve });
+  const omitReasoning = options?.omitReasoning === true;
+  const visibility = options?.visibility ?? getTraitsSectionVisibility({ ...traits, resolve });
   if (!visibility.hasAnyControls) return { suffix: null, detail: null };
   const modelSelection =
     traits.instanceId && traits.model
       ? { instanceId: traits.instanceId, model: traits.model, options: traits.modelOptions ?? [] }
       : null;
   const primary = visibility.primarySelectDescriptor;
+  const rawReasoning =
+    columnControls(visibility.selectDescriptors, visibility.booleanDescriptors).effort
+      ?.descriptor ?? null;
+  const displayDescriptors =
+    omitReasoning && rawReasoning
+      ? visibility.descriptors.filter((descriptor) => descriptor !== rawReasoning)
+      : visibility.descriptors;
   const display = buildTraitsTriggerDisplay(
     {
-      descriptors: visibility.descriptors,
-      primarySelectDescriptorId: primary?.id ?? null,
-      ultrathinkPromptControlled: visibility.ultrathinkPromptControlled,
+      descriptors: displayDescriptors,
+      primarySelectDescriptorId:
+        omitReasoning && primary === rawReasoning ? null : (primary?.id ?? null),
+      ultrathinkPromptControlled: omitReasoning ? false : visibility.ultrathinkPromptControlled,
       modelSelection,
       reportedModelSelection: traits.reportedModelSelection,
     },
     resolve,
   );
   // The same reasoning control the column lists, wherever the agent put it among its options.
-  const reasoning =
-    columnControls(visibility.selectDescriptors, visibility.booleanDescriptors).effort
-      ?.descriptor ?? null;
+  const reasoning = omitReasoning ? null : rawReasoning;
   const ultrathink = visibility.ultrathinkPromptControlled && reasoning === primary;
   const glyph =
     reasoning?.type === "select"
@@ -275,9 +311,13 @@ function moveBetweenRows(event: KeyboardEvent<HTMLElement>) {
   next.scrollIntoView({ block: "nearest" });
 }
 
-function EffortLevels(props: { traits: TraitsSelectionInput }) {
+function EffortLevels(props: { traits: TraitsSelectionInput; hideReasoning?: boolean }) {
   const traits = useTraitsSelection(props.traits);
-  const { effort, others } = columnControls(traits.selectDescriptors, traits.booleanDescriptors);
+  const { effort, others } = columnControls(
+    traits.selectDescriptors,
+    traits.booleanDescriptors,
+    props.hideReasoning,
+  );
   if (traits.modelIsUnavailable) {
     return (
       <>
@@ -537,7 +577,10 @@ function NoEffortRow() {
 }
 
 /** The model picker's effort column: the selected model's levels and its other options. */
-export function ComposerEffortColumn(props: { traits: TraitsSelectionInput | null }) {
+export function ComposerEffortColumn(props: {
+  traits: TraitsSelectionInput | null;
+  hideReasoning?: boolean;
+}) {
   const gt = useGT();
   const messages = useMessages();
   const picker = use(DockedPickerContext);
@@ -546,7 +589,11 @@ export function ComposerEffortColumn(props: { traits: TraitsSelectionInput | nul
     : null;
   const controls =
     props.traits && visibility
-      ? columnControls(visibility.selectDescriptors, visibility.booleanDescriptors)
+      ? columnControls(
+          visibility.selectDescriptors,
+          visibility.booleanDescriptors,
+          props.hideReasoning,
+        )
       : null;
   return (
     <>
@@ -570,7 +617,14 @@ export function ComposerEffortColumn(props: { traits: TraitsSelectionInput | nul
         // Capture, so Up and Down on an option row move rows instead of opening its menu.
         onKeyDownCapture={moveBetweenRows}
       >
-        {props.traits ? <EffortLevels traits={props.traits} /> : <NoEffortRow />}
+        {props.traits ? (
+          <EffortLevels
+            traits={props.traits}
+            {...(props.hideReasoning ? { hideReasoning: true } : {})}
+          />
+        ) : (
+          <NoEffortRow />
+        )}
       </div>
     </>
   );

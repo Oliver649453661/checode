@@ -15,7 +15,7 @@ import {
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { cn } from "../../lib/utils";
 import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
-import { CheWordmark } from "../CheWordmark";
+import { CheCodeAppIcon } from "../CheCodeAppIcon";
 import {
   resolveEnvironmentIdentificationPillLabel,
   resolveSidebarStageBackdropVariant,
@@ -187,17 +187,15 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
 
 function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
   return (
-    <span className="inline-flex min-w-0 items-baseline gap-1 text-sm font-medium tracking-tight">
-      {/* oxlint-disable-next-line checode/no-untranslated-copy -- brand wordmark */}
-      <CheWordmark aria-label="Che" className="h-[1cap] w-auto shrink-0" />
-      <span
-        className={cn(
-          "truncate [text-box:trim-both_cap_alphabetic] supports-[text-box:trim-both_cap_alphabetic]:py-1",
-          onBackdrop ? "text-white/70" : "text-muted-foreground",
-        )}
-      >
+    <span className="inline-flex min-w-0 items-center gap-2 text-sm font-semibold tracking-tight">
+      <CheCodeAppIcon className="size-5 shrink-0 shadow-2xs" />
+      <span className="truncate [text-box:trim-both_cap_alphabetic] supports-[text-box:trim-both_cap_alphabetic]:py-1">
         {/* oxlint-disable-next-line checode/no-untranslated-copy -- product wordmark */}
-        {"Code"}
+        {"Che"}
+        <span className={cn("font-medium", onBackdrop ? "text-white/75" : "text-muted-foreground")}>
+          {/* oxlint-disable-next-line checode/no-untranslated-copy -- product wordmark */}
+          {"Code"}
+        </span>
       </span>
     </span>
   );

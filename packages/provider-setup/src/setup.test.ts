@@ -119,54 +119,62 @@ NodeTest.describe("kiro & opencode & claude asset selection", () => {
     NodeAssert.equal(KIRO_RECIPE.binaryPathFor?.("linux"), "kirocli/bin/kiro-cli");
   });
 
-  NodeTest.it("resolves platform-scoped Claude, Codex, and OpenCode npm manifests with mirror override", async () => {
-    const rawDigest = Buffer.alloc(64, 0x42);
-    const sri = `sha512-${rawDigest.toString("base64")}`;
-    const urls: string[] = [];
-    const runtime = mockRuntime({
-      fetch: (async (input: string | URL | Request) => {
-        const url = String(input);
-        urls.push(url);
-        return new Response(
-          JSON.stringify({
-            "dist-tags": { latest: "2.1.333" },
-            versions: {
-              "2.1.333": {
-                dist: {
-                  tarball: "https://mirror.example/pkg-2.1.333.tgz",
-                  integrity: sri,
+  NodeTest.it(
+    "resolves platform-scoped Claude, Codex, and OpenCode npm manifests with mirror override",
+    async () => {
+      const rawDigest = Buffer.alloc(64, 0x42);
+      const sri = `sha512-${rawDigest.toString("base64")}`;
+      const urls: string[] = [];
+      const runtime = mockRuntime({
+        fetch: (async (input: string | URL | Request) => {
+          const url = String(input);
+          urls.push(url);
+          return new Response(
+            JSON.stringify({
+              "dist-tags": { latest: "2.1.333" },
+              versions: {
+                "2.1.333": {
+                  dist: {
+                    tarball:
+                      "https://registry.npmjs.org/@anthropic-ai/claude-code-win32-x64/-/pkg-2.1.333.tgz",
+                    integrity: sri,
+                  },
                 },
               },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }) as typeof fetch,
-    });
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }) as typeof fetch,
+      });
 
-    const claudeAsset = await resolveLatest(CLAUDE_RECIPE, runtime, {
-      baseUrlOverride: "https://mirror.example/npm/",
-      platform: "win32",
-      arch: "x64",
-    });
-    NodeAssert.equal(claudeAsset.version, "2.1.333");
-    NodeAssert.equal(claudeAsset.digest.value, rawDigest.toString("hex"));
-    NodeAssert.equal(urls[0], "https://mirror.example/npm/@anthropic-ai%2Fclaude-code-win32-x64");
+      const claudeAsset = await resolveLatest(CLAUDE_RECIPE, runtime, {
+        baseUrlOverride: "https://mirror.example/npm/",
+        platform: "win32",
+        arch: "x64",
+      });
+      NodeAssert.equal(claudeAsset.version, "2.1.333");
+      NodeAssert.equal(claudeAsset.digest.value, rawDigest.toString("hex"));
+      NodeAssert.equal(urls[0], "https://mirror.example/npm/@anthropic-ai%2Fclaude-code-win32-x64");
+      NodeAssert.equal(
+        claudeAsset.url,
+        "https://mirror.example/npm/@anthropic-ai/claude-code-win32-x64/-/pkg-2.1.333.tgz",
+      );
 
-    await resolveLatest(OPENCODE_RECIPE, runtime, {
-      baseUrlOverride: "https://mirror.example/npm/",
-      platform: "linux",
-      arch: "x64",
-    });
-    NodeAssert.equal(urls[1], "https://mirror.example/npm/opencode-linux-x64");
+      await resolveLatest(OPENCODE_RECIPE, runtime, {
+        baseUrlOverride: "https://mirror.example/npm/",
+        platform: "linux",
+        arch: "x64",
+      });
+      NodeAssert.equal(urls[1], "https://mirror.example/npm/opencode-linux-x64");
 
-    await resolveLatest(CODEX_RECIPE, runtime, {
-      baseUrlOverride: "https://mirror.example/npm/",
-      platform: "win32",
-      arch: "x64",
-    });
-    NodeAssert.equal(urls[2], "https://mirror.example/npm/@openai%2Fcodex-win32-x64");
-  });
+      await resolveLatest(CODEX_RECIPE, runtime, {
+        baseUrlOverride: "https://mirror.example/npm/",
+        platform: "win32",
+        arch: "x64",
+      });
+      NodeAssert.equal(urls[2], "https://mirror.example/npm/@openai%2Fcodex-win32-x64");
+    },
+  );
 });
 
 NodeTest.describe("cross-platform paths, install safety & launchCommand", () => {
@@ -224,28 +232,36 @@ NodeTest.describe("cross-platform paths, install safety & launchCommand", () => 
     );
   });
 
-  NodeTest.it("derives isolated profile dirs, redirects TMP/TEMP, and hashes real files", async () => {
-    const a = profileDirs("D:\\Checode\\providers", "kiro", "instance-1");
-    const b = profileDirs("D:\\Checode\\providers", "kiro", "instance-2");
-    NodeAssert.notEqual(a.home, b.home);
-    NodeAssert.ok(a.home.startsWith("D:\\Checode\\providers\\profiles\\kiro\\"));
-    const env = buildProfileEnv(KIRO_RECIPE, a, { TEMP: "C:\\Temp" });
-    NodeAssert.equal(env["TEMP"], a.tmp);
-    NodeAssert.equal(env["TMP"], a.tmp);
+  NodeTest.it(
+    "derives isolated profile dirs, redirects TMP/TEMP, and hashes real files",
+    async () => {
+      const a = profileDirs("D:\\Checode\\providers", "kiro", "instance-1");
+      const b = profileDirs("D:\\Checode\\providers", "kiro", "instance-2");
+      NodeAssert.notEqual(a.home, b.home);
+      NodeAssert.ok(a.home.startsWith("D:\\Checode\\providers\\profiles\\kiro\\"));
+      const env = buildProfileEnv(KIRO_RECIPE, a, { TEMP: "C:\\Temp" });
+      NodeAssert.equal(env["TEMP"], a.tmp);
+      NodeAssert.equal(env["TMP"], a.tmp);
 
-    const sampleFile = NodePath.join(TEST_ROOT, "sample.bin");
-    NodeFS.writeFileSync(sampleFile, "checode-test");
-    const realRt = createNodeRuntime();
-    const digest = await realRt.hashFile(sampleFile, "sha256");
-    NodeAssert.equal(digest.length, 64);
+      const sampleFile = NodePath.join(TEST_ROOT, "sample.bin");
+      NodeFS.writeFileSync(sampleFile, "checode-test");
+      const realRt = createNodeRuntime();
+      const digest = await realRt.hashFile(sampleFile, "sha256");
+      NodeAssert.equal(digest.length, 64);
 
-    const ver = await probeVersion(
-      KIRO_RECIPE,
-      { command: "kiro-cli", args: [] },
-      mockRuntime({
-        spawn: async () => ({ exitCode: 0, timedOut: false, stdout: "kiro-cli 1.9.2\n", stderr: "" }),
-      }),
-    );
-    NodeAssert.equal(ver, "1.9.2");
-  });
+      const ver = await probeVersion(
+        KIRO_RECIPE,
+        { command: "kiro-cli", args: [] },
+        mockRuntime({
+          spawn: async () => ({
+            exitCode: 0,
+            timedOut: false,
+            stdout: "kiro-cli 1.9.2\n",
+            stderr: "",
+          }),
+        }),
+      );
+      NodeAssert.equal(ver, "1.9.2");
+    },
+  );
 });

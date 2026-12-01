@@ -30,6 +30,7 @@ export class DesktopAssets extends Context.Service<
   DesktopAssets,
   {
     readonly iconPaths: Effect.Effect<DesktopIconPaths>;
+    readonly resolveTrayIconPath?: Effect.Effect<Option.Option<string>>;
     readonly resolveResourcePath: (
       fileName: string,
     ) => Effect.Effect<Option.Option<string>, DesktopAssetProbeError>;
@@ -119,8 +120,16 @@ const resolveIconPath = Effect.fn("desktop.assets.resolveIconPath")(function* (
   return yield* resolveResourcePath(`icon.${ext}`);
 });
 
+const isAsarInternalPath = (filePath: string): boolean =>
+  /[\\/]app\.asar(?:[\\/]|$)/i.test(filePath) && !/app\.asar\.unpacked/i.test(filePath);
+
+const sameBytes = (left: Uint8Array, right: Uint8Array): boolean =>
+  left.length === right.length && left.every((byte, index) => byte === right[index]);
+
 /** @public */
 export const make = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const context = yield* Effect.context<
     FileSystem.FileSystem | DesktopEnvironment.DesktopEnvironment
   >();
@@ -130,8 +139,30 @@ export const make = Effect.gen(function* () {
   );
   const iconPaths = { ico, icns, png } satisfies DesktopIconPaths;
 
+  const resolveTrayIconPath = Effect.gen(function* () {
+    if (Option.isNone(ico)) return Option.none<string>();
+    if (environment.platform !== "win32" || !isAsarInternalPath(ico.value)) {
+      return ico;
+    }
+    const extractedPath = environment.path.join(environment.stateDir, "tray-icon.ico");
+    const iconBytes = yield* fileSystem.readFile(ico.value);
+    const existing = yield* fileSystem.readFile(extractedPath).pipe(Effect.option);
+    if (Option.isNone(existing) || !sameBytes(existing.value, iconBytes)) {
+      yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+      yield* fileSystem.writeFile(extractedPath, iconBytes);
+    }
+    return Option.some(extractedPath);
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Could not prepare Windows tray icon", { error }).pipe(
+        Effect.as(Option.none<string>()),
+      ),
+    ),
+  );
+
   return DesktopAssets.of({
     iconPaths: Effect.succeed(iconPaths),
+    resolveTrayIconPath,
     resolveResourcePath: Effect.fn("desktop.assets.resolveResourcePath.scoped")(
       function* (fileName) {
         return yield* resolveResourcePath(fileName).pipe(Effect.provide(context));

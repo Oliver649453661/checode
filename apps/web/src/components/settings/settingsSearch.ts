@@ -974,6 +974,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     desktopOnly: true,
   },
   {
+    id: "windows-close-to-tray",
+    title: msg("Close to system tray"),
+    to: "/settings/general",
+    searchTerms: [msg("windows tray minimize hide background close button notification area")],
+    desktopOnly: true,
+  },
+  {
     id: "text-generation-model",
     title: msg("Text generation model"),
     to: "/settings/threads",

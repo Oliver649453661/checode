@@ -106,10 +106,13 @@ function ManagedCliInstallActions({
   async function removeRuntime() {
     if (
       await ensureLocalApi().dialogs.confirm(
-        gt("Remove managed {cli} runtime from {environment}? Account profiles and sign-ins are kept.", {
-          cli: cliLabel,
-          environment: environmentLabel,
-        }),
+        gt(
+          "Remove managed {cli} runtime from {environment}? Account profiles and sign-ins are kept.",
+          {
+            cli: cliLabel,
+            environment: environmentLabel,
+          },
+        ),
       )
     ) {
       await run(() => remove(target));
@@ -121,8 +124,23 @@ function ManagedCliInstallActions({
       title={cliLabel}
       description={
         state?.installDirectory ? (
-          <code className="select-text break-all">{state.installDirectory}</code>
-        ) : undefined
+          <div className="space-y-1">
+            <code className="select-text break-all">{state.installDirectory}</code>
+            {state.phase === "failed" || (!state.installedVersion && !usingExistingCli) ? (
+              <p className="text-muted-foreground">
+                <T>
+                  Supports custom mirrors via CHECODE_NPM_REGISTRY or NPM_CONFIG_REGISTRY for
+                  restricted networks.
+                </T>
+              </p>
+            ) : null}
+          </div>
+        ) : (
+          <T>
+            Supports custom mirrors via CHECODE_NPM_REGISTRY or NPM_CONFIG_REGISTRY for restricted
+            networks.
+          </T>
+        )
       }
       status={
         <span role="status" className="text-muted-foreground">
@@ -138,7 +156,10 @@ function ManagedCliInstallActions({
               disabled={busy}
               onClick={() => {
                 const opId = state.operationId;
-                if (opId) void run(() => cancel({ environmentId, input: { instanceId, operationId: opId } }));
+                if (opId)
+                  void run(() =>
+                    cancel({ environmentId, input: { instanceId, operationId: opId } }),
+                  );
               }}
             >
               <T>Cancel download</T>

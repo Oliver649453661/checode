@@ -5,9 +5,14 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
+import { resolveWindowsServiceDir } from "@cheche/shared/DataHome";
+import {
+  acquireServiceSelectionLock,
+  windowsTaskRegistrationLockPath,
+} from "./cloud/serviceSelectionLock.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./cloud/userManagerOom.ts";
 import { windowsSystem32Path } from "@cheche/shared/windowsSystem";
 import { isNoCopyOnWrite, markNoCopyOnWrite } from "./noCopyOnWrite.ts";
@@ -140,11 +145,44 @@ export interface ServiceUnit {
 
 const SCHTASKS = () => windowsSystem32Path(process.env, "schtasks.exe");
 
-const runSchtasks = (...args: ReadonlyArray<string>) =>
-  NodeUtil.promisify(NodeChildProcess.execFile)(SCHTASKS(), args, {
+const runSchtasks = async (...args: ReadonlyArray<string>) => {
+  const { stdout } = await NodeUtil.promisify(NodeChildProcess.execFile)(SCHTASKS(), args, {
+    encoding: "buffer",
     windowsHide: true,
     timeout: 30_000,
   });
+  return { stdout: decodeServiceUnit(stdout) };
+};
+
+type RunSchtasks = (...args: ReadonlyArray<string>) => Promise<{ readonly stdout: string }>;
+
+const taskRegistrationLock = (env: NodeJS.ProcessEnv, baseDir?: string) =>
+  windowsTaskRegistrationLockPath(
+    env.LOCALAPPDATA,
+    env.USERPROFILE || NodeOS.homedir(),
+    baseDir ?? env.CHECODE_DATA_HOME ?? env.CHECODE_HOME,
+  );
+
+async function withOwnedWindowsTask(
+  baseDir: string,
+  taskName: string,
+  lockPath: string,
+  schtasks: RunSchtasks,
+  operation: (xml: string) => Promise<unknown>,
+) {
+  const release = await acquireServiceSelectionLock(lockPath);
+  try {
+    const task = await schtasks("/Query", "/TN", taskName, "/XML");
+    const owner = serviceUnitBaseDirOf(task.stdout);
+    const canonical = (p: string) => NodeFSP.realpath(p).catch(() => NodePath.resolve(p));
+    if (owner !== undefined && (await canonical(owner)) !== (await canonical(baseDir))) {
+      throw new Error("The registered Windows task belongs to another CheCode home.");
+    }
+    await operation(task.stdout);
+  } finally {
+    release();
+  }
+}
 
 /**
  * Registering replaces the task, so one the CLI disabled to keep the service stopped is
@@ -153,22 +191,39 @@ const runSchtasks = (...args: ReadonlyArray<string>) =>
 export async function registerServiceTask(
   unitPath: string,
   taskName: string,
-  schtasks: (...args: ReadonlyArray<string>) => Promise<{ readonly stdout: string }> = runSchtasks,
+  schtasks: RunSchtasks = runSchtasks,
+  lockPath?: string,
 ): Promise<void> {
   const register = (xmlPath: string) => schtasks("/Create", "/XML", xmlPath, "/TN", taskName, "/F");
-  const registered = await schtasks("/Query", "/TN", taskName, "/XML");
-  if (!serviceTaskIsDisabled(registered.stdout)) {
-    await register(unitPath);
+  const unit = decodeServiceUnit(await NodeFSP.readFile(unitPath));
+  const baseDir = serviceUnitBaseDirOf(unit);
+  if (baseDir === undefined) {
+    const registered = await schtasks("/Query", "/TN", taskName, "/XML");
+    if (!serviceTaskIsDisabled(registered.stdout)) {
+      await register(unitPath);
+      return;
+    }
+    const disabledPath = `${unitPath}.${process.pid}.disabled`;
+    try {
+      await NodeFSP.writeFile(disabledPath, encodeServiceTask(disabledServiceTask(unit)));
+      await register(disabledPath);
+    } finally {
+      await NodeFSP.rm(disabledPath, { force: true });
+    }
     return;
   }
-  const disabledPath = `${unitPath}.${process.pid}.disabled`;
-  try {
-    const unit = decodeServiceUnit(await NodeFSP.readFile(unitPath));
-    await NodeFSP.writeFile(disabledPath, encodeServiceTask(disabledServiceTask(unit)));
-    await register(disabledPath);
-  } finally {
-    await NodeFSP.rm(disabledPath, { force: true });
-  }
+  const effectiveLock =
+    lockPath ?? NodePath.join(NodePath.dirname(unitPath), "checode-task.registration");
+  await withOwnedWindowsTask(baseDir, taskName, effectiveLock, schtasks, async (xml) => {
+    if (!serviceTaskIsDisabled(xml)) return register(unitPath);
+    const disabledPath = `${unitPath}.${process.pid}.disabled`;
+    try {
+      await NodeFSP.writeFile(disabledPath, encodeServiceTask(disabledServiceTask(unit)));
+      return await register(disabledPath);
+    } finally {
+      await NodeFSP.rm(disabledPath, { force: true });
+    }
+  });
 }
 
 // The manager's environment can differ from the one it gives services (environment.d).
@@ -202,11 +257,22 @@ async function serviceUnitFromEnvironment(
   const unitName = env[SERVICE_UNIT_ENV]?.trim();
   if (!unitName) return undefined;
   if (unitName.endsWith(".xml")) {
+    const configuredHome = env.CHECODE_DATA_HOME?.trim() || env.CHECODE_HOME?.trim();
     const localAppData = env.LOCALAPPDATA?.trim();
-    if (!localAppData) return undefined;
-    const path = NodePath.win32.join(localAppData, "checode", unitName);
+    if (!configuredHome && !localAppData) return undefined;
+    const serviceDir = resolveWindowsServiceDir({
+      baseDir: configuredHome,
+      homeDir: env.USERPROFILE ?? env.HOME,
+      localAppData,
+    });
+    const p = /^[A-Za-z]:[\\/]/.test(serviceDir) ? NodePath.win32 : NodePath;
+    const path = p.join(serviceDir, unitName);
     const taskName = serviceTaskName(env.USERDOMAIN ?? "", env.USERNAME ?? "");
-    return { path, reload: () => registerServiceTask(path, taskName) };
+    return {
+      path,
+      reload: () =>
+        registerServiceTask(path, taskName, runSchtasks, taskRegistrationLock(env, configuredHome)),
+    };
   }
   const home = env.HOME?.trim();
   if (!home) return undefined;
@@ -332,12 +398,11 @@ async function pathExists(target: string): Promise<boolean> {
   }
 }
 
-const MANAGED_SERVICE_ENV_NAMES = new Set([
-  "PATH",
-  "CHECODE_HOME",
-  "Che_BOOT_SERVICE_UNIT",
-  SERVICE_LAUNCHER_CONTEXT_ENV,
-]);
+const MANAGED_SERVICE_ENV_NAMES = new Set(
+  ["PATH", "CHECODE_HOME", "CHECODE_DATA_HOME", SERVICE_UNIT_ENV, SERVICE_LAUNCHER_CONTEXT_ENV].map(
+    (key) => key.toUpperCase(),
+  ),
+);
 
 export async function readServiceEnvironment(
   baseDir: string,
@@ -871,7 +936,8 @@ async function terminateChild(
 }
 
 /** Task Scheduler names are machine-wide, so each Windows account runs its own task. */
-export const serviceTaskName = (domain: string, userName: string) => `checode-${domain}-${userName}`;
+export const serviceTaskName = (domain: string, userName: string) =>
+  `checode-${domain}-${userName}`;
 
 export const serviceLauncherLockPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", SERVICE_LAUNCHER_LOCK_FILE);
@@ -1728,10 +1794,13 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     // lets the next repeating trigger start the service again.
     if (windows && options.serviceUnit !== undefined) {
       const taskName = serviceTaskName(process.env.USERDOMAIN ?? "", process.env.USERNAME ?? "");
-      NodeChildProcess.spawnSync(SCHTASKS(), ["/End", "/TN", taskName], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
+      await withOwnedWindowsTask(
+        baseDir,
+        taskName,
+        taskRegistrationLock(process.env, baseDir),
+        runSchtasks,
+        () => runSchtasks("/End", "/TN", taskName),
+      ).catch(() => undefined);
     }
     throw cause;
   } finally {

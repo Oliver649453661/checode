@@ -142,7 +142,7 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
           importedItem({
             role: "user",
             id: "long-single-token",
-            text: `${"🧪".repeat(20_000)}LATEST_SINGLE_TOKEN`,
+            text: `${"🧪".repeat(36_000)}LATEST_SINGLE_TOKEN`,
             ordinal: 2,
           }),
         ],
@@ -195,7 +195,7 @@ it.effect("caps the side chat context block without summarizing discarded parent
   Effect.gen(function* () {
     const parentThreadId = ThreadId.make("thread:side-chat-parent");
     let summarizedItems = 0;
-    const parentItems = Array.from({ length: 60 }, (_, index) => ({
+    const parentItems = Array.from({ length: 90 }, (_, index) => ({
       ...importedItem({
         role: index % 2 === 0 ? "user" : "assistant",
         id: `parent-${index}`,
@@ -225,8 +225,8 @@ it.effect("caps the side chat context block without summarizing discarded parent
 
     assert.include(context, "- Earlier items truncated.");
     assert.notInclude(context, "item-0 ");
-    assert.include(context, "- Assistant: item-59 ");
-    assert.isAtMost(context.length, 8_000);
+    assert.include(context, "- Assistant: item-89 ");
+    assert.isAtMost(context.length, 16_000);
     assert.isTrue(context.isWellFormed());
     assert.isTrue(
       context.endsWith(

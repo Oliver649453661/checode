@@ -130,17 +130,19 @@ function getSelectedTraits(
   const modelIsUnavailable =
     keepsUnavailableModelOptions(provider, model) &&
     resolveSelectableModel(provider, model, models) === null;
-  const descriptors = modelIsUnavailable
-    ? buildUnavailableModelOptionDescriptors(
-        includePlanAgent
-          ? modelOptions
-          : modelOptions?.filter((option) => option.id !== "agent" || option.value !== "plan"),
-        resolve,
-      )
-    : getProviderOptionDescriptors({
-        caps,
-        selections: modelOptions,
-      });
+  const descriptors = (
+    modelIsUnavailable
+      ? buildUnavailableModelOptionDescriptors(
+          includePlanAgent
+            ? modelOptions
+            : modelOptions?.filter((option) => option.id !== "agent" || option.value !== "plan"),
+          resolve,
+        )
+      : getProviderOptionDescriptors({
+          caps,
+          selections: modelOptions,
+        })
+  ).filter((descriptor) => descriptor.id !== "cyberAccessProgram");
   const selectDescriptors = descriptors.filter(
     (descriptor): descriptor is Extract<ProviderOptionDescriptor, { type: "select" }> =>
       descriptor.type === "select",
@@ -311,20 +313,23 @@ export interface TraitsMenuContentProps {
 export type TraitsSelectionInput = TraitsMenuContentProps & TraitsPersistence;
 
 /** The model's traits with their shown values, and writers that persist a change. */
-export function useTraitsSelection({
-  provider,
-  instanceId,
-  models,
-  model,
-  promptUltrathink,
-  onPromptEdit,
-  modelOptions,
-  reportedModelSelection,
-  allowPromptInjectedEffort = true,
-  includePlanAgent,
-  triggerClassName: _triggerClassName,
-  ...persistence
-}: TraitsSelectionInput) {
+export function useTraitsSelection(
+  {
+    provider,
+    instanceId,
+    models,
+    model,
+    promptUltrathink,
+    onPromptEdit,
+    modelOptions,
+    reportedModelSelection,
+    allowPromptInjectedEffort = true,
+    includePlanAgent,
+    triggerClassName: _triggerClassName,
+    ...persistence
+  }: TraitsSelectionInput,
+  visibility?: TraitsSectionVisibility,
+) {
   const modelSelection =
     instanceId && model ? { instanceId, model, options: modelOptions ?? [] } : null;
   const setProviderModelOptions = useComposerDraftStore((store) => store.setProviderModelOptions);
@@ -345,16 +350,18 @@ export function useTraitsSelection({
     });
     persistence.onDraftModelOptionsChange?.();
   };
-  const selected = getTraitsSectionVisibility({
-    provider,
-    models,
-    model,
-    promptUltrathink,
-    modelOptions,
-    allowPromptInjectedEffort,
-    includePlanAgent,
-    resolve,
-  });
+  const selected =
+    visibility ??
+    getTraitsSectionVisibility({
+      provider,
+      models,
+      model,
+      promptUltrathink,
+      modelOptions,
+      allowPromptInjectedEffort,
+      includePlanAgent,
+      resolve,
+    });
   return {
     ...selected,
     /** The option a select shows, where an Ultrathink prompt owns the primary select. */

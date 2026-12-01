@@ -6,6 +6,19 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import { resolveWindowsServiceDir } from "@cheche/shared/DataHome";
+
+/** Per-user lease path serializing Windows Task Scheduler registration across CheCode homes. */
+export function windowsTaskRegistrationLockPath(
+  localAppData?: string | undefined,
+  homeDir?: string | undefined,
+  baseDir?: string | undefined,
+): string {
+  const dir = resolveWindowsServiceDir({ baseDir, homeDir, localAppData });
+  const joiner = /^[A-Za-z]:[\\/]/.test(dir) || dir.startsWith("\\\\") ? NodePath.win32 : NodePath;
+  return joiner.join(dir, "checode-task.registration");
+}
+
 // Coarse boot time: a lease from an earlier boot is dead even when its PID is live again.
 const bootEpochSeconds = () => Math.round(Date.now() / 1000 - NodeOS.uptime());
 

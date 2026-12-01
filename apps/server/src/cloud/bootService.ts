@@ -1,4 +1,5 @@
 import { DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@cheche/contracts";
+import { resolveWindowsServiceDir } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
@@ -312,8 +313,22 @@ const defaultSystemdUnitDir = (path: Path.Path, homeDir: string, xdgConfigHome: 
     "user",
   );
 
-const scheduledTaskPath = (path: Path.Path, localAppData: string) =>
-  path.join(localAppData, "checode", BOOT_SERVICE_TASK_FILE);
+const scheduledTaskPath = (
+  path: Path.Path,
+  input: {
+    readonly baseDir?: string | undefined;
+    readonly homeDir?: string | undefined;
+    readonly localAppData?: string | undefined;
+  },
+) =>
+  path.join(
+    resolveWindowsServiceDir({
+      baseDir: input.baseDir,
+      homeDir: input.homeDir,
+      localAppData: input.localAppData,
+    }),
+    BOOT_SERVICE_TASK_FILE,
+  );
 
 const launchdPlistPath = (path: Path.Path, homeDir: string) =>
   path.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE);
@@ -486,11 +501,16 @@ const schtasksPath = (systemRoot: string) => `${systemRoot}\\System32\\schtasks.
 
 function schtasksManager(input: {
   readonly path: Path.Path;
+  readonly baseDir: string;
   readonly homeDir: string;
   readonly session: WindowsSession;
   readonly steps: WindowsTaskSteps;
 }): BootServiceManager {
-  const unitPath = scheduledTaskPath(input.path, input.session.localAppData);
+  const unitPath = scheduledTaskPath(input.path, {
+    baseDir: input.baseDir,
+    homeDir: input.homeDir,
+    localAppData: input.session.localAppData,
+  });
   const schtasks = schtasksPath(input.session.systemRoot);
   const task = ["/TN", input.session.taskName];
   const register = {
@@ -548,6 +568,7 @@ function schtasksManager(input: {
 
 function selectBootServiceManager(input: {
   readonly platform: NodeJS.Platform;
+  readonly baseDir: string;
   readonly homeDir: string;
   readonly xdgConfigHome: string;
   readonly systemdUnitDir: string | undefined;
@@ -560,7 +581,12 @@ function selectBootServiceManager(input: {
     return undefined;
   }
   if (input.platform === "win32" && input.windows !== undefined) {
-    return schtasksManager({ path: input.path, homeDir: input.homeDir, ...input.windows });
+    return schtasksManager({
+      path: input.path,
+      baseDir: input.baseDir,
+      homeDir: input.homeDir,
+      ...input.windows,
+    });
   }
   if (input.platform === "linux") {
     return systemdManager({
@@ -609,15 +635,23 @@ const readSystemdUnitDirectory = Effect.fn("cloud.boot_service.read_systemd_unit
 );
 
 /** Where this platform's service manager keeps the unit, whether or not one is installed. */
-export const bootServiceUnitPath = Effect.fn("cloud.boot_service.unit_path")(function* () {
+export const bootServiceUnitPath = Effect.fn("cloud.boot_service.unit_path")(function* (
+  baseDir?: string,
+) {
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
   const homeDir = yield* HostProcess.HomeDirectory;
   if (homeDir === "") return undefined;
   if (platform === "darwin") return launchdPlistPath(path, homeDir);
   if (platform === "win32") {
-    const localAppData = (yield* HostProcess.Environment).LOCALAPPDATA ?? "";
-    return localAppData === "" ? undefined : scheduledTaskPath(path, localAppData);
+    const env = yield* HostProcess.Environment;
+    const effectiveBase = baseDir ?? env.CHECODE_DATA_HOME ?? env.CHECODE_HOME;
+    if (!effectiveBase && !env.LOCALAPPDATA) return undefined;
+    return scheduledTaskPath(path, {
+      baseDir: effectiveBase,
+      homeDir,
+      localAppData: env.LOCALAPPDATA,
+    });
   }
   if (platform !== "linux") return undefined;
   const unitDir =
@@ -997,13 +1031,15 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   const resolveTarget = (systemdUnitDir: string | undefined) => {
     const manager = selectBootServiceManager({
       platform,
+      baseDir: input.baseDir,
       homeDir,
       xdgConfigHome,
       systemdUnitDir,
       uid,
       path,
       environmentPath,
-      ...(windowsSession.localAppData === "" || windowsSession.userId === "\\"
+      ...((windowsSession.localAppData === "" && input.baseDir.trim() === "") ||
+      windowsSession.userId === "\\"
         ? {}
         : {
             windows: {

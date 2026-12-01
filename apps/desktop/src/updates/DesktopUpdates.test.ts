@@ -1545,4 +1545,33 @@ describe("DesktopUpdates under a managed policy", () => {
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
+
+  it.effect(
+    "defaults auto-updates off when unset unless an enterprise policy or CHECODE_DISABLE_AUTO_UPDATE=false enables them",
+    () =>
+      Effect.gen(function* () {
+        const unmanaged = makeHarness({
+          policy: {
+            mode: "auto",
+            feedUrl: "https://updates.example.com/checode",
+            allowNightly: true,
+            message: null,
+          },
+          env: {
+            CHECODE_DISABLE_AUTO_UPDATE: undefined,
+            CHECODE_DESKTOP_MOCK_UPDATES: undefined,
+          },
+        });
+        const unmanagedState = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const updates = yield* DesktopUpdates.DesktopUpdates;
+            yield* updates.configure;
+            return yield* updates.getState;
+          }),
+        ).pipe(Effect.provide(Layer.merge(TestClock.layer(), unmanaged.layer)));
+        assert.isFalse(unmanagedState.enabled);
+        assert.equal(unmanagedState.status, "disabled");
+        assert.include(unmanagedState.message ?? "", "CHECODE_DISABLE_AUTO_UPDATE=false");
+      }),
+  );
 });
