@@ -111,7 +111,6 @@ const WHOLE_TEXT_NAMES = new Set([
 const PROPER_NOUNS = [
   "CheCode",
   "Cheche Connect",
-  "Cheche Chat",
   "GitHub",
   "GitLab",
   "Bitbucket",

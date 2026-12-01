@@ -1,6 +1,5 @@
 import type { DpopFailureReason } from "@cheche/contracts";
 import {
-  CheCHAT_PLAN_TUNNEL_LIMITS,
   type RelayEnvironmentStatusResponse,
   type RelayProtectedError,
 } from "@cheche/contracts/relay";
@@ -102,23 +101,12 @@ export function relayProtectedErrorText(error: RelayProtectedError): MarkedText 
             }),
           ];
     case "RelayEnvironmentLinkLimitExceededError":
-      return error.maxTunnels < CheCHAT_PLAN_TUNNEL_LIMITS.premier
-        ? [
-            msg(
-              "Relay refused the link: this account already has its maximum of {maxTunnels} managed tunnels. Unlink an environment, or link a paid Cheche Chat account in your Cheche Connect account settings on web or desktop. Pro raises the default limit to {pro} and Premier to {premier}.",
-              {
-                maxTunnels: error.maxTunnels,
-                pro: CheCHAT_PLAN_TUNNEL_LIMITS.pro,
-                premier: CheCHAT_PLAN_TUNNEL_LIMITS.premier,
-              },
-            ),
-          ]
-        : [
-            msg(
-              "Relay refused the link: this account already has its maximum of {maxTunnels} managed tunnels. Unlink an environment to free one up.",
-              { maxTunnels: error.maxTunnels },
-            ),
-          ];
+      return [
+        msg(
+          "Relay refused the link: this account already has its maximum of {maxTunnels} managed tunnels. Unlink an environment to free one up.",
+          { maxTunnels: error.maxTunnels },
+        ),
+      ];
     case "RelayAgentActivityPublishProofExpiredError":
       return [msg("Relay rejected an expired agent activity publish proof.")];
     case "RelayAgentActivityPublishProofInvalidError":

@@ -237,7 +237,7 @@ export const Che_CODE_DARK_THEME_COLORS: ThemeColors = {
 
 export const Che_CHAT_THEME: ThemeDefinition = {
   id: "che-chat",
-  label: "Cheche Chat",
+  label: "Rose",
   appearance: "light",
   colors: {
     canvas: "oklch(0.982446 0.010114 325.653)",

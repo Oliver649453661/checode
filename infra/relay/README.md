@@ -160,9 +160,9 @@ The `production` GitHub environment must define these Actions secrets:
 - `CLERK_SECRET_KEY`
 - `APNS_PRIVATE_KEY`
 - `FCM_SERVICE_ACCOUNT` when Android push is enabled
-- `CheCHAT_LINK_SECRET`, optional, shared with Cheche Chat's `CHECODE_LINK_SECRET`. Without it the
-  Cheche Chat account link is off. Local and preview stages can set `CheCHAT_URL` to point
-  at another Cheche Chat deployment; production uses `https://che.chat`.
+- `RELAY_DEFAULT_MANAGED_TUNNEL_LIMIT`, optional Action variable overriding the default managed
+  tunnel quota per account (`3` when unset). Operators can also set per-user caps in
+  `relay_managed_tunnel_limits`.
 
 The account-scoped repository credentials are consumed by Alchemy while provisioning relay stages; they
 are not bound into the relay Worker. The production deployment uses an Axiom personal access token,

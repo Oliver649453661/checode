@@ -16,7 +16,6 @@ import * as EnvironmentCredentials from "../environments/EnvironmentCredentials.
 import * as EnvironmentLinks from "../environments/EnvironmentLinks.ts";
 import * as ManagedEndpointProvider from "../environments/ManagedEndpointProvider.ts";
 import * as HookInbox from "../hooks/HookInbox.ts";
-import * as CheChatAccounts from "../chechat/CheChatAccounts.ts";
 import * as AccountDeletion from "./AccountDeletion.ts";
 
 const signingKey = new TextEncoder().encode("clerk-webhook-test-signing-key");
@@ -97,19 +96,6 @@ const layerAccountDeletionTest = (fakeDb: RelayDb.RelayDb["Service"], calls: Arr
         Layer.succeed(RelayDb.RelayDb, fakeDb),
         Layer.succeed(RelayDb.RelayTransactions, { withTransaction: (effect) => effect }),
         Layer.succeed(RelayConfiguration.RelayConfiguration, config),
-        Layer.mock(CheChatAccounts.CheChatAccounts, {
-          available: true,
-          getLink: () => Effect.succeed({} as never),
-          unlink: ({ userId }) =>
-            userId === "user_broken"
-              ? Effect.fail(
-                  new CheChatAccounts.CheChatRequestFailed({
-                    operation: "unlink",
-                    cause: new Error("unavailable"),
-                  }),
-                )
-              : Effect.sync(() => void calls.push(`unlink-chechat ${userId}`)),
-        }),
         Layer.mock(EnvironmentLinks.EnvironmentLinks, {
           getForUser: () => Effect.succeed(null),
         }),
@@ -203,7 +189,6 @@ describe("AccountDeletion", () => {
           "delete relay_mobile_devices user_1",
           "delete relay_delivery_attempts user_1",
           "delete relay_managed_tunnel_limits user_1",
-          "unlink-chechat user_1",
         ]);
 
         // A link with a new key committed after the identities were read: the pass rolls back
@@ -249,8 +234,16 @@ describe("AccountDeletion", () => {
       }),
       delete: (table: Table) => ({
         where: (condition: SQL | undefined) => {
+          const targetParams = params(condition);
+          if (
+            getTableName(table) === "relay_managed_tunnel_limits" &&
+            targetParams.includes("user_broken")
+          ) {
+            const failEffect = Effect.fail(new Error("simulated database write failure"));
+            return Object.assign(failEffect, { returning: () => failEffect });
+          }
           const done = Effect.sync(() => {
-            calls.push(`delete ${getTableName(table)} ${params(condition).join(",")}`);
+            calls.push(`delete ${getTableName(table)} ${targetParams.join(",")}`);
           });
           return Object.assign(done, { returning: () => Effect.as(done, []) });
         },

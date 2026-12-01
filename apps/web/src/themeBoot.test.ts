@@ -155,12 +155,12 @@ describe("index.html boot script", () => {
   }> = [
     { name: "no stored preference on a dark OS", storage: {}, prefersDark: true },
     {
-      name: "Cheche Chat follows a dark OS",
+      name: "Rose theme follows a dark OS",
       storage: { [THEME_STORAGE_KEY]: "che-chat", [THEME_FOLLOW_SYSTEM_STORAGE_KEY]: "true" },
       prefersDark: true,
     },
     {
-      name: "an explicit global dark mode applies to Cheche Chat",
+      name: "an explicit global dark mode applies to Rose theme",
       storage: {
         [THEME_STORAGE_KEY]: "che-chat",
         [THEME_APPEARANCE_MODE_STORAGE_KEY]: "dark",
@@ -194,7 +194,7 @@ describe("index.html boot script", () => {
       prefersDark: true,
     },
     {
-      name: "legacy che-chat-dark resolves to dark Cheche Chat",
+      name: "legacy che-chat-dark resolves to dark Rose theme",
       storage: { [THEME_STORAGE_KEY]: "che-chat-dark" },
       prefersDark: true,
     },

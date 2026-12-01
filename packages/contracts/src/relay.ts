@@ -964,33 +964,14 @@ export const RelayOkResponse = Schema.Struct({
 });
 export type RelayOkResponse = typeof RelayOkResponse.Type;
 
-export const RelayCheChatPlan = Schema.Literals(["free", "pro", "premier"]);
-export type RelayCheChatPlan = typeof RelayCheChatPlan.Type;
-
 export const DEFAULT_MANAGED_TUNNEL_LIMIT = 3;
 
-// A linked paid Cheche Chat plan raises the default managed tunnel cap.
-export const CheCHAT_PLAN_TUNNEL_LIMITS = { pro: 10, premier: 100 } as const;
-
-export const RelayCheChatLink = Schema.Struct({
-  email: Schema.String,
-  plan: RelayCheChatPlan,
-});
-export type RelayCheChatLink = typeof RelayCheChatLink.Type;
-
-export const RelayCheChatLinkResponse = Schema.Struct({
-  // False when this relay has no Cheche Chat secret, so clients hide the feature.
-  available: Schema.Boolean,
-  link: Schema.NullOr(RelayCheChatLink),
-  // A manual cap that replaces the plan's; Cheche Chat upgrades do not raise it.
+export const RelayTunnelQuotaResponse = Schema.Struct({
+  defaultMaxTunnels: Schema.Number,
+  // Per-account override from relay_managed_tunnel_limits when configured by the relay operator.
   maxTunnelsOverride: Schema.optionalKey(Schema.Number),
 });
-export type RelayCheChatLinkResponse = typeof RelayCheChatLinkResponse.Type;
-
-export const RelayCheChatLinkRequestResponse = Schema.Struct({
-  url: TrimmedNonEmptyString,
-});
-export type RelayCheChatLinkRequestResponse = typeof RelayCheChatLinkRequestResponse.Type;
+export type RelayTunnelQuotaResponse = typeof RelayTunnelQuotaResponse.Type;
 
 export const RelayPublishResponse = Schema.Struct({
   ok: Schema.Boolean,
@@ -1136,21 +1117,11 @@ const RelayClientGroup = HttpApiGroup.make("client")
         OpenApi.Description,
         "Deletes the provisioned Cloudflare tunnel while keeping the environment link and its hostname reservation, so a later link re-provisions the tunnel under the same URL. Environments call this when they shut down; Cloudflare bills per provisioned tunnel, so idle tunnels should not outlive their environment.",
       ),
-    HttpApiEndpoint.get("getCheChatLink", "/v1/client/chechat-link", {
+    HttpApiEndpoint.get("getTunnelQuota", "/v1/client/tunnel-quota", {
       headers: RelayBearerRequestHeaders,
-      success: RelayCheChatLinkResponse,
+      success: RelayTunnelQuotaResponse,
       error: RelayAuthAndInternalErrors,
-    }).annotate(OpenApi.Summary, "Get the linked Cheche Chat account"),
-    HttpApiEndpoint.post("createCheChatLinkRequest", "/v1/client/chechat-link-requests", {
-      headers: RelayBearerRequestHeaders,
-      success: RelayCheChatLinkRequestResponse,
-      error: RelayAuthAndInternalErrors,
-    }).annotate(OpenApi.Summary, "Start linking a Cheche Chat account"),
-    HttpApiEndpoint.delete("unlinkCheChat", "/v1/client/chechat-link", {
-      headers: RelayBearerRequestHeaders,
-      success: RelayOkResponse,
-      error: RelayAuthAndInternalErrors,
-    }).annotate(OpenApi.Summary, "Unlink the Cheche Chat account"),
+    }).annotate(OpenApi.Summary, "Get the account's managed tunnel quota"),
   )
   .annotate(OpenApi.Description, "Cloud-user environment links and registered devices.")
   .middleware(RelayClientAuth);

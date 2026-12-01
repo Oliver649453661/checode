@@ -578,7 +578,7 @@ function CloudLinkSwitch({
   );
 }
 
-/** Tunnel meter, plus the upgrade prompt after the relay refuses a tunnel at the cap. */
+/** Tunnel meter, plus the management prompt after the relay refuses a tunnel at the cap. */
 function CheConnectTunnelUsage({ tunnelLimit }: { readonly tunnelLimit: number | null }) {
   const usage = useManagedTunnelUsage();
   const accountPage = useCheConnectAccountPage();
@@ -602,11 +602,7 @@ function CheConnectTunnelUsage({ tunnelLimit }: { readonly tunnelLimit: number |
         limit={usage.limit}
         action={
           // At the cap the alert below carries the same actions.
-          !openAccountPage || showLimitAlert ? null : usage.upgrade ? (
-            <InlineButton onClick={() => openAccountPage("che-chat")}>
-              <T>Get more tunnels</T>
-            </InlineButton>
-          ) : usage.used >= usage.limit ? (
+          !openAccountPage || showLimitAlert ? null : usage.used >= usage.limit ? (
             <InlineButton onClick={() => openAccountPage("che-connect")}>
               <T>Manage tunnels</T>
             </InlineButton>
@@ -623,8 +619,6 @@ function CheConnectTunnelUsage({ tunnelLimit }: { readonly tunnelLimit: number |
           {meter}
           {showLimitAlert ? (
             <TunnelLimitAlert
-              upgrade={usage.upgrade}
-              onLinkCheChat={openAccountPage ? () => openAccountPage("che-chat") : null}
               onManageTunnels={openAccountPage ? () => openAccountPage("che-connect") : null}
             />
           ) : null}
@@ -807,7 +801,9 @@ function ConfiguredCloudLinkRow({
                     "Sign in to make this environment available to your other devices through Cheche Connect.",
                   )
                 : linkRevoked
-                  ? gt("This environment was removed from Cheche Connect. Turn it on to link it again.")
+                  ? gt(
+                      "This environment was removed from Cheche Connect. Turn it on to link it again.",
+                    )
                   : managedTunnelActive
                     ? reachability?.status === "unreachable"
                       ? gt("Cheche Connect is on, but other devices cannot reach this environment.")
@@ -862,7 +858,9 @@ function ConfiguredCloudLinkRow({
           description={
             signedOut
               ? gt("Sign in to send activity to mobile notifications and Live Activities.")
-              : gt("Send activity to mobile notifications and Live Activities without Cheche Connect.")
+              : gt(
+                  "Send activity to mobile notifications and Live Activities without Cheche Connect.",
+                )
           }
           managed={connectDenial}
           control={

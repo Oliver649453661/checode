@@ -78,7 +78,6 @@ import * as ManagedTunnelLimits from "../environments/ManagedTunnelLimits.ts";
 import * as ManagedEndpointAllocations from "../environments/ManagedEndpointAllocations.ts";
 import * as EnvironmentPublishSignatures from "../environments/EnvironmentPublishSignatures.ts";
 import * as MobileRegistrations from "../agentActivity/MobileRegistrations.ts";
-import * as CheChatAccounts from "../chechat/CheChatAccounts.ts";
 import { withSpanAttributes } from "../observability.ts";
 import { isRelayHookPath, redactRelayHookUrl } from "../hooks/HookForwarder.ts";
 import * as RelayDb from "../db.ts";
@@ -814,7 +813,6 @@ export const layerClientApi = HttpApiBuilder.group(
     const links = yield* EnvironmentLinks.EnvironmentLinks;
     const managedEndpointProvider = yield* ManagedEndpointProvider.ManagedEndpointProvider;
     const devices = yield* Devices.Devices;
-    const cheChat = yield* CheChatAccounts.CheChatAccounts;
     const tunnelLimits = yield* ManagedTunnelLimits.ManagedTunnelLimits;
     return handlers
       .handle(
@@ -988,46 +986,13 @@ export const layerClientApi = HttpApiBuilder.group(
         }, mapRelayCommonApiErrors("not_authorized")),
       )
       .handle(
-        "getCheChatLink",
-        Effect.fn("relay.api.client.getCheChatLink")(function* () {
+        "getTunnelQuota",
+        Effect.fn("relay.api.client.getTunnelQuota")(function* () {
           yield* appendRelayCredentialResponseHeaders;
           const { userId } = yield* RelayClientPrincipal;
-          const link = cheChat.available
-            ? yield* cheChat
-                .getLink({ userId })
-                .pipe(Effect.catch(() => relayInternalErrorResponse("upstream_unavailable")))
-            : null;
-          const maxTunnelsOverride = yield* tunnelLimits
-            .getOverride({ userId })
+          return yield* tunnelLimits
+            .getQuota({ userId })
             .pipe(Effect.catch(() => relayInternalErrorResponse("internal_error")));
-          return {
-            available: cheChat.available,
-            link,
-            ...(maxTunnelsOverride === null ? {} : { maxTunnelsOverride }),
-          };
-        }, mapRelayCommonApiErrors("not_authorized")),
-      )
-      .handle(
-        "createCheChatLinkRequest",
-        Effect.fn("relay.api.client.createCheChatLinkRequest")(function* () {
-          const { userId } = yield* RelayClientPrincipal;
-          const url = yield* cheChat.createLinkUrl({ userId }).pipe(
-            Effect.catchTags({
-              CheChatNotConfigured: () => relayInternalErrorResponse("internal_error"),
-              ClerkUserLookupFailed: () => relayInternalErrorResponse("upstream_unavailable"),
-            }),
-          );
-          return { url };
-        }, mapRelayCommonApiErrors("not_authorized")),
-      )
-      .handle(
-        "unlinkCheChat",
-        Effect.fn("relay.api.client.unlinkCheChat")(function* () {
-          const { userId } = yield* RelayClientPrincipal;
-          yield* cheChat
-            .unlink({ userId })
-            .pipe(Effect.catch(() => relayInternalErrorResponse("upstream_unavailable")));
-          return { ok: true };
         }, mapRelayCommonApiErrors("not_authorized")),
       );
   }),

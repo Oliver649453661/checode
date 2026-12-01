@@ -22,8 +22,7 @@ import {
   RelayMobileRegistrationScope,
   type RelayOkResponse,
   type RelayPublicClientId,
-  type RelayCheChatLinkRequestResponse,
-  type RelayCheChatLinkResponse,
+  type RelayTunnelQuotaResponse,
   RelayRegisterDeviceEndpoint,
   RelayAgentActivitySnapshotEndpoint,
   RelayRegisterLiveActivityEndpoint,
@@ -105,9 +104,7 @@ export const ManagedRelayRequestAction = Schema.Literals([
   "unregister relay mobile device",
   "register relay live activity",
   "read relay agent activity snapshot",
-  "read linked Cheche Chat account",
-  "start Cheche Chat linking",
-  "unlink Cheche Chat account",
+  "read relay tunnel quota",
 ]);
 export type ManagedRelayRequestAction = typeof ManagedRelayRequestAction.Type;
 
@@ -124,9 +121,7 @@ export const ManagedRelayRequestActivity = Schema.Literals([
   "Relay mobile device unregistration",
   "Relay Live Activity registration",
   "Relay agent activity snapshot",
-  "Relay Cheche Chat link lookup",
-  "Relay Cheche Chat link request",
-  "Relay Cheche Chat unlinking",
+  "Relay tunnel quota lookup",
 ]);
 export type ManagedRelayRequestActivity = typeof ManagedRelayRequestActivity.Type;
 
@@ -143,9 +138,7 @@ const REQUEST_TIMED_OUT_TEXT: Record<ManagedRelayRequestActivity, string> = {
   "Relay mobile device unregistration": msg("Relay mobile device unregistration timed out."),
   "Relay Live Activity registration": msg("Relay Live Activity registration timed out."),
   "Relay agent activity snapshot": msg("Relay agent activity snapshot timed out."),
-  "Relay Cheche Chat link lookup": msg("Relay Cheche Chat link lookup timed out."),
-  "Relay Cheche Chat link request": msg("Relay Cheche Chat link request timed out."),
-  "Relay Cheche Chat unlinking": msg("Relay Cheche Chat unlinking timed out."),
+  "Relay tunnel quota lookup": msg("Relay tunnel quota lookup timed out."),
 };
 
 export class ManagedRelayRequestTimeoutError extends Schema.TaggedError<ManagedRelayRequestTimeoutError>()(
@@ -232,17 +225,9 @@ const REQUEST_FAILED_TEXT: Record<
     failed: msg("Could not read relay agent activity snapshot."),
     failedWithDetail: msg("Could not read relay agent activity snapshot:"),
   },
-  "read linked Cheche Chat account": {
-    failed: msg("Could not read linked Cheche Chat account."),
-    failedWithDetail: msg("Could not read linked Cheche Chat account:"),
-  },
-  "start Cheche Chat linking": {
-    failed: msg("Could not start Cheche Chat linking."),
-    failedWithDetail: msg("Could not start Cheche Chat linking:"),
-  },
-  "unlink Cheche Chat account": {
-    failed: msg("Could not unlink Cheche Chat account."),
-    failedWithDetail: msg("Could not unlink Cheche Chat account:"),
+  "read relay tunnel quota": {
+    failed: msg("Could not read relay tunnel quota."),
+    failedWithDetail: msg("Could not read relay tunnel quota:"),
   },
 };
 
@@ -397,15 +382,9 @@ export class ManagedRelayClient extends Context.Service<
       readonly clerkToken: string;
       readonly environmentId: RelayClientEnvironmentRecord["environmentId"];
     }) => Effect.Effect<RelayOkResponse, ManagedRelayClientError>;
-    readonly getCheChatLink: (input: {
+    readonly getTunnelQuota: (input: {
       readonly clerkToken: string;
-    }) => Effect.Effect<RelayCheChatLinkResponse, ManagedRelayClientError>;
-    readonly createCheChatLinkRequest: (input: {
-      readonly clerkToken: string;
-    }) => Effect.Effect<RelayCheChatLinkRequestResponse, ManagedRelayClientError>;
-    readonly unlinkCheChat: (input: {
-      readonly clerkToken: string;
-    }) => Effect.Effect<RelayOkResponse, ManagedRelayClientError>;
+    }) => Effect.Effect<RelayTunnelQuotaResponse, ManagedRelayClientError>;
     readonly getEnvironmentStatus: (input: {
       readonly clerkToken: string;
       readonly scopes: ReadonlyArray<RelayDpopAccessTokenScope>;
@@ -558,9 +537,7 @@ function disabledManagedRelayClient(relayUrl: string): ManagedRelayClient["Servi
     ),
     linkEnvironment: unavailable("clientRuntime.managedRelay.linkEnvironment"),
     unlinkEnvironment: unavailable("clientRuntime.managedRelay.unlinkEnvironment"),
-    getCheChatLink: unavailable("clientRuntime.managedRelay.getCheChatLink"),
-    createCheChatLinkRequest: unavailable("clientRuntime.managedRelay.createCheChatLinkRequest"),
-    unlinkCheChat: unavailable("clientRuntime.managedRelay.unlinkCheChat"),
+    getTunnelQuota: unavailable("clientRuntime.managedRelay.getTunnelQuota"),
     getEnvironmentStatus: unavailable("clientRuntime.managedRelay.getEnvironmentStatus"),
     connectEnvironment: unavailable("clientRuntime.managedRelay.connectEnvironment"),
     registerDevice: unavailable("clientRuntime.managedRelay.registerDevice"),
@@ -926,40 +903,16 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
       Effect.withSpan("clientRuntime.managedRelay.unlinkEnvironment"),
       withRelayClientTracing,
     ),
-    getCheChatLink: Effect.fnUntraced(
+    getTunnelQuota: Effect.fnUntraced(
       function* (input) {
         return yield* client.client
-          .getCheChatLink({ headers: bearerHeaders(input.clerkToken) })
+          .getTunnelQuota({ headers: bearerHeaders(input.clerkToken) })
           .pipe(
-            Effect.mapError(relayRequestError("read linked Cheche Chat account")),
-            timeoutRelayRequest("Relay Cheche Chat link lookup"),
+            Effect.mapError(relayRequestError("read relay tunnel quota")),
+            timeoutRelayRequest("Relay tunnel quota lookup"),
           );
       },
-      Effect.withSpan("clientRuntime.managedRelay.getCheChatLink"),
-      withRelayClientTracing,
-    ),
-    createCheChatLinkRequest: Effect.fnUntraced(
-      function* (input) {
-        return yield* client.client
-          .createCheChatLinkRequest({ headers: bearerHeaders(input.clerkToken) })
-          .pipe(
-            Effect.mapError(relayRequestError("start Cheche Chat linking")),
-            timeoutRelayRequest("Relay Cheche Chat link request"),
-          );
-      },
-      Effect.withSpan("clientRuntime.managedRelay.createCheChatLinkRequest"),
-      withRelayClientTracing,
-    ),
-    unlinkCheChat: Effect.fnUntraced(
-      function* (input) {
-        return yield* client.client
-          .unlinkCheChat({ headers: bearerHeaders(input.clerkToken) })
-          .pipe(
-            Effect.mapError(relayRequestError("unlink Cheche Chat account")),
-            timeoutRelayRequest("Relay Cheche Chat unlinking"),
-          );
-      },
-      Effect.withSpan("clientRuntime.managedRelay.unlinkCheChat"),
+      Effect.withSpan("clientRuntime.managedRelay.getTunnelQuota"),
       withRelayClientTracing,
     ),
     getEnvironmentStatus: Effect.fnUntraced(

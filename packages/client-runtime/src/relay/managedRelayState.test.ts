@@ -67,9 +67,7 @@ function createClient(overrides?: Partial<ManagedRelay.ManagedRelayClient["Servi
     createEnvironmentLinkChallenge: () => Effect.die("unused"),
     linkEnvironment: () => Effect.die("unused"),
     unlinkEnvironment: () => Effect.die("unused"),
-    getCheChatLink: () => Effect.die("unused"),
-    createCheChatLinkRequest: () => Effect.die("unused"),
-    unlinkCheChat: () => Effect.die("unused"),
+    getTunnelQuota: () => Effect.succeed({ defaultMaxTunnels: 3 }),
     getEnvironmentStatus: () =>
       Effect.succeed({
         environmentId: environment.environmentId,

@@ -2051,9 +2051,7 @@ describe("EnvironmentSupervisor", () => {
         createEnvironmentLinkChallenge: unused,
         linkEnvironment: unused,
         unlinkEnvironment: unused,
-        getCheChatLink: unused,
-        createCheChatLinkRequest: unused,
-        unlinkCheChat: unused,
+        getTunnelQuota: unused,
         getEnvironmentStatus: unused,
         connectEnvironment: Effect.fn("TestConnectionHttp.connectEnvironment")(function* () {
           yield* Ref.update(bootstrapCalls, (count) => count + 1);

@@ -17,8 +17,8 @@ import {
 import { relayFailureReason } from "../../cloud/relayFailureReason";
 import { relayEnvironmentDiscovery } from "../../state/relay";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { CheCHAT_SUBSCRIPTION_URL, TunnelUsageMeter, tunnelUpgradeCopy } from "../cloud/TunnelUsage";
-import { Button, InlineButton } from "../ui/button";
+import { TunnelUsageMeter } from "../cloud/TunnelUsage";
+import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty";
 import { toastManager } from "../ui/toast";
@@ -30,7 +30,6 @@ import {
 } from "./ClerkUserProfilePage";
 import { m, type MessageResolver } from "../../i18n/messages";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
-import { useCheChatLink } from "./useCheChatLink";
 
 function linkedAtLabel(
   value: string,
@@ -107,8 +106,9 @@ function CheConnectEnvironmentRow(props: {
               </p>
               <p className="mt-4 max-w-xl text-xs leading-4.5 text-muted-foreground">
                 <T>
-                  Cheche Connect access will be revoked, any managed tunnel will be removed, and a host
-                  space will become available. Local connections on your devices are not changed.
+                  Cheche Connect access will be revoked, any managed tunnel will be removed, and a
+                  host space will become available. Local connections on your devices are not
+                  changed.
                 </T>
               </p>
               <div className="mt-4 flex justify-end gap-2">
@@ -139,49 +139,10 @@ function CheConnectEnvironmentRow(props: {
 
 function CheConnectTunnelUsage() {
   const usage = useManagedTunnelUsage();
-  const cheChat = useCheChatLink();
-  const gt = useGT();
-  const m = useMessages();
   if (usage.used === null || usage.limit === null) return null;
   return (
     <div className="border-t py-4">
       <TunnelUsageMeter used={usage.used} limit={usage.limit} />
-      {usage.upgrade ? (
-        <p className="mt-2 text-xs leading-4.5 text-muted-foreground">
-          {usage.upgrade === "link" && cheChat.linkUrl ? (
-            <T>
-              Confirm on{" "}
-              <a
-                className="underline"
-                href={cheChat.linkUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                che.chat
-              </a>
-              , then select Refresh.
-            </T>
-          ) : (
-            <>
-              {tunnelUpgradeCopy(usage.upgrade, m)}{" "}
-              {usage.upgrade === "link" ? (
-                <InlineButton disabled={cheChat.pending !== null} onClick={() => void cheChat.link()}>
-                  {cheChat.pending === "link" ? gt("Opening…") : gt("Link Cheche Chat")}
-                </InlineButton>
-              ) : (
-                <a
-                  className="underline"
-                  href={CheCHAT_SUBSCRIPTION_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <T>Upgrade on Cheche Chat</T>
-                </a>
-              )}
-            </>
-          )}
-        </p>
-      ) : null}
     </div>
   );
 }

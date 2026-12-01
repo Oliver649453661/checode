@@ -10,11 +10,11 @@ import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { ne } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { DEFAULT_MANAGED_TUNNEL_LIMIT, type RelayCheChatPlan } from "@cheche/contracts/relay";
+import { DEFAULT_MANAGED_TUNNEL_LIMIT } from "@cheche/contracts/relay";
 
+import * as RelayConfiguration from "../Config.ts";
 import * as RelayDb from "../db.ts";
 import { relayManagedEndpointAllocations } from "../persistence/schema.ts";
-import * as CheChatAccounts from "../chechat/CheChatAccounts.ts";
 import * as ManagedTunnelLimits from "./ManagedTunnelLimits.ts";
 
 const BACKFILL_MIGRATION = "20261028062605_backfill_withdrawn_tunnel_allocations";
@@ -82,27 +82,17 @@ function makeFakeDb(input: FakeDbInput) {
   } as unknown as RelayDb.RelayDb["Service"];
 }
 
-const cheChatLayer = (plan: RelayCheChatPlan | "lookup-fails", lookups?: Array<string>) =>
-  Layer.mock(CheChatAccounts.CheChatAccounts, {
-    available: true,
-    getLink: ({ userId }) => {
-      lookups?.push(userId);
-      return plan === "lookup-fails"
-        ? Effect.fail(
-            new CheChatAccounts.CheChatRequestFailed({
-              operation: "get-link",
-              cause: new Error("down"),
-            }),
-          )
-        : Effect.succeed({ email: "theo@example.com", plan });
-    },
-  });
+const configLayer = (defaultManagedTunnelLimit?: number) =>
+  defaultManagedTunnelLimit === undefined
+    ? Layer.empty
+    : RelayConfiguration.layer({
+        defaultManagedTunnelLimit,
+      } as unknown as RelayConfiguration.RelayConfiguration["Service"]);
 
 const reserve = (
   input: Omit<FakeDbInput, "otherSlots"> & {
     readonly activeTunnels: number;
-    readonly plan: RelayCheChatPlan | "lookup-fails";
-    readonly lookups?: Array<string>;
+    readonly defaultManagedTunnelLimit?: number;
   },
 ) =>
   Effect.gen(function* () {
@@ -117,15 +107,17 @@ const reserve = (
             makeFakeDb({ ...input, otherSlots: () => input.activeTunnels }),
           ),
         ),
-        Layer.provide(cheChatLayer(input.plan, input.lookups)),
+        Layer.provide(configLayer(input.defaultManagedTunnelLimit)),
       ),
     ),
   );
 
-const getOverride = (override?: number) =>
+const getQuota = (
+  input: { readonly override?: number; readonly defaultManagedTunnelLimit?: number } = {},
+) =>
   Effect.gen(function* () {
     const limits = yield* ManagedTunnelLimits.ManagedTunnelLimits;
-    return yield* limits.getOverride({ userId: "user-1" });
+    return yield* limits.getQuota({ userId: "user-1" });
   }).pipe(
     Effect.provide(
       ManagedTunnelLimits.layer.pipe(
@@ -134,11 +126,11 @@ const getOverride = (override?: number) =>
             RelayDb.RelayDb,
             makeFakeDb({
               otherSlots: () => 0,
-              ...(override === undefined ? {} : { override }),
+              ...(input.override === undefined ? {} : { override: input.override }),
             }),
           ),
         ),
-        Layer.provide(cheChatLayer("free")),
+        Layer.provide(configLayer(input.defaultManagedTunnelLimit)),
       ),
     ),
   );
@@ -175,7 +167,6 @@ describe("ManagedTunnelLimits", () => {
           Layer.provide(
             Layer.succeed(RelayDb.RelayDb, makeFakeDb({ otherSlots: () => reserved.length })),
           ),
-          Layer.provide(cheChatLayer("free")),
         ),
       ),
     );
@@ -370,56 +361,55 @@ describe("ManagedTunnelLimits", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("does not ask Cheche Chat while the account is under its cap", () =>
+  it.effect("enforces the default cap and respects RELAY_DEFAULT_MANAGED_TUNNEL_LIMIT", () =>
     Effect.gen(function* () {
-      const lookups: Array<string> = [];
-      yield* reserve({ activeTunnels: 2, plan: "free", lookups });
-      expect(lookups).toEqual([]);
-    }),
-  );
+      yield* reserve({ activeTunnels: DEFAULT_MANAGED_TUNNEL_LIMIT - 1 });
+      const defaultError = yield* Effect.flip(
+        reserve({ activeTunnels: DEFAULT_MANAGED_TUNNEL_LIMIT }),
+      );
+      expect(defaultError).toMatchObject({
+        _tag: "ManagedTunnelLimitExceeded",
+        maxTunnels: DEFAULT_MANAGED_TUNNEL_LIMIT,
+      });
 
-  it.effect("raises the cap to the linked Cheche Chat plan's limit", () =>
-    Effect.gen(function* () {
-      for (const [plan, limit] of [
-        ["pro", 10],
-        ["premier", 100],
-      ] as const) {
-        yield* reserve({ activeTunnels: limit - 1, plan });
-        const error = yield* Effect.flip(reserve({ activeTunnels: limit, plan }));
-        expect(error).toMatchObject({ _tag: "ManagedTunnelLimitExceeded", maxTunnels: limit });
+      for (const configuredCap of [10, 50] as const) {
+        yield* reserve({
+          activeTunnels: configuredCap - 1,
+          defaultManagedTunnelLimit: configuredCap,
+        });
+        const error = yield* Effect.flip(
+          reserve({ activeTunnels: configuredCap, defaultManagedTunnelLimit: configuredCap }),
+        );
+        expect(error).toMatchObject({
+          _tag: "ManagedTunnelLimitExceeded",
+          maxTunnels: configuredCap,
+        });
+        expect(yield* getQuota({ defaultManagedTunnelLimit: configuredCap })).toEqual({
+          defaultMaxTunnels: configuredCap,
+        });
       }
     }),
   );
 
-  it.effect("keeps the default cap for free plans and failed lookups", () =>
+  it.effect("treats a manual per-account override as the exact cap", () =>
     Effect.gen(function* () {
-      for (const plan of ["free", "lookup-fails"] as const) {
-        const error = yield* Effect.flip(reserve({ activeTunnels: 3, plan }));
-        expect(error).toMatchObject({ _tag: "ManagedTunnelLimitExceeded", maxTunnels: 3 });
-      }
-    }),
-  );
-
-  it.effect("treats a manual override as the exact cap", () =>
-    Effect.gen(function* () {
-      const lookups: Array<string> = [];
       for (const override of [1, 200]) {
         const error = yield* Effect.flip(
-          reserve({ override, activeTunnels: override, plan: "premier", lookups }),
+          reserve({ override, activeTunnels: override, defaultManagedTunnelLimit: 25 }),
         );
         expect(error).toMatchObject({ _tag: "ManagedTunnelLimitExceeded", maxTunnels: override });
-        expect(yield* getOverride(override)).toBe(override);
+        expect(yield* getQuota({ override, defaultManagedTunnelLimit: 25 })).toEqual({
+          defaultMaxTunnels: 25,
+          maxTunnelsOverride: override,
+        });
       }
-      expect(yield* getOverride()).toBeNull();
-      expect(lookups).toEqual([]);
+      expect(yield* getQuota()).toEqual({ defaultMaxTunnels: DEFAULT_MANAGED_TUNNEL_LIMIT });
     }),
   );
 
-  it.effect("lets an environment holding a slot relink without asking Cheche Chat", () =>
+  it.effect("lets an environment already holding a counted slot relink when above the cap", () =>
     Effect.gen(function* () {
-      const lookups: Array<string> = [];
-      yield* reserve({ activeTunnels: 10, plan: "lookup-fails", ownSlot: true, lookups });
-      expect(lookups).toEqual([]);
+      yield* reserve({ activeTunnels: 10, ownSlot: true });
     }),
   );
 });

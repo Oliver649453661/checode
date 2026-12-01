@@ -1,10 +1,7 @@
-import { CheCHAT_PLAN_TUNNEL_LIMITS } from "@cheche/contracts/relay";
 import { TriangleAlertIcon } from "lucide-react";
-import { msg, T, useGT } from "gt-react";
+import { T, useGT } from "gt-react";
 import type { ReactNode } from "react";
 
-import type { ManagedTunnelUpgrade } from "../../cloud/managedRelayState";
-import { m, type MessageResolver } from "../../i18n/messages";
 import { cn } from "../../lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
@@ -12,34 +9,6 @@ import { Skeleton } from "../ui/skeleton";
 
 // Above this, one slot per tunnel is too thin to read, so the bar fills instead.
 const MAX_SEGMENTS = 10;
-
-export const CheCHAT_SUBSCRIPTION_URL = "https://che.chat/settings/subscription";
-
-/** Components pass `useMessages()` so the copy follows a language switch. */
-export function tunnelUpgradeCopy(
-  upgrade: Exclude<ManagedTunnelUpgrade, null>,
-  resolve: MessageResolver = m,
-): string {
-  const { pro, premier } = CheCHAT_PLAN_TUNNEL_LIMITS;
-  switch (upgrade) {
-    case "link":
-      return resolve(
-        msg("Link Cheche Chat Pro for up to {pro} tunnels, or Premier for up to {premier}.", {
-          pro,
-          premier,
-        }),
-      );
-    case "pro":
-      return resolve(
-        msg("Upgrade to Cheche Chat Pro for up to {pro} tunnels, or Premier for up to {premier}.", {
-          pro,
-          premier,
-        }),
-      );
-    case "premier":
-      return resolve(msg("Upgrade to Cheche Chat Premier for up to {premier} tunnels.", { premier }));
-  }
-}
 
 /** Holds the meter's height while usage loads, so the rows below it stay put. */
 export function TunnelUsageMeterSkeleton() {
@@ -95,7 +64,7 @@ export function TunnelUsageMeter({
           <span className="flex-1 overflow-hidden rounded-full bg-muted">
             <span
               className={cn("block h-full rounded-full", fill)}
-              style={{ width: `${Math.min(100, (used / limit) * 100)}%` }}
+              style={{ width: `${Math.min(100, limit <= 0 ? 100 : (used / limit) * 100)}%` }}
             />
           </span>
         )}
@@ -106,44 +75,24 @@ export function TunnelUsageMeter({
 
 /** Shown when the relay refuses a new tunnel because the account is at its cap. */
 export function TunnelLimitAlert({
-  upgrade,
-  onLinkCheChat,
   onManageTunnels,
 }: {
-  readonly upgrade: ManagedTunnelUpgrade;
-  readonly onLinkCheChat: (() => void) | null;
   readonly onManageTunnels: (() => void) | null;
 }) {
   const gt = useGT();
-  const action =
-    upgrade === "link" && onLinkCheChat ? (
-      <Button size="sm" onClick={onLinkCheChat}>
-        <T>Link Cheche Chat</T>
-      </Button>
-    ) : upgrade === "pro" || upgrade === "premier" ? (
-      <Button
-        size="sm"
-        render={<a href={CheCHAT_SUBSCRIPTION_URL} target="_blank" rel="noopener noreferrer" />}
-      >
-        <T>Upgrade on Cheche Chat</T>
-      </Button>
-    ) : onManageTunnels ? (
-      <Button size="sm" variant="outline" onClick={onManageTunnels}>
-        <T>Manage tunnels</T>
-      </Button>
-    ) : null;
+  const action = onManageTunnels ? (
+    <Button size="sm" variant="outline" onClick={onManageTunnels}>
+      <T>Manage tunnels</T>
+    </Button>
+  ) : null;
   return (
     <Alert variant="warning">
       <TriangleAlertIcon />
       <AlertTitle>
-        <T>You&apos;re out of tunnels (they cost us money).</T>
+        <T>Managed tunnel limit reached</T>
       </AlertTitle>
       <AlertDescription>
-        {upgrade === "link"
-          ? gt("Switch to Tailscale or get more tunnels by linking your Cheche Chat sub (sorry!)")
-          : upgrade
-            ? gt("Switch to Tailscale or get more tunnels by upgrading your Cheche Chat sub (sorry!)")
-            : gt("Switch to Tailscale or deregister an environment you no longer use (sorry!)")}
+        {gt("Switch to Tailscale or deregister an environment you no longer use (sorry!)")}
       </AlertDescription>
       {action ? <AlertAction>{action}</AlertAction> : null}
     </Alert>

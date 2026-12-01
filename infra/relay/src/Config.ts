@@ -40,18 +40,21 @@ export const legacyTunnelGraceMinutesConfig = Config.option(
   ),
 );
 
+const RELAY_DEFAULT_MANAGED_TUNNEL_LIMIT = "RELAY_DEFAULT_MANAGED_TUNNEL_LIMIT";
+
+export const defaultManagedTunnelLimitConfig = Config.option(
+  Config.schema(
+    Schema.NumberFromString.pipe(Schema.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0))),
+    RELAY_DEFAULT_MANAGED_TUNNEL_LIMIT,
+  ),
+);
+
 export interface ApnsCredentials {
   readonly teamId: string;
   readonly keyId: string;
   readonly privateKey: Redacted.Redacted<string>;
   readonly bundleId: string;
   readonly environment: ApnsEnvironment;
-}
-
-export interface CheChatSettings {
-  readonly baseUrl: string;
-  // Shared with Cheche Chat: signs link tokens and authenticates relay calls.
-  readonly linkSecret: Redacted.Redacted<string>;
 }
 
 export class RelayConfiguration extends Context.Service<
@@ -73,7 +76,7 @@ export class RelayConfiguration extends Context.Service<
     readonly managedEndpointCleanupMode?: ManagedEndpointCleanupMode;
     readonly legacyManagedEndpointCleanupMode?: ManagedEndpointCleanupMode;
     readonly legacyTunnelGraceMinutes?: number;
-    readonly cheChat?: CheChatSettings;
+    readonly defaultManagedTunnelLimit?: number;
   }
 >()("checode-relay/Config/RelayConfiguration") {}
 

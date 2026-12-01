@@ -52,12 +52,9 @@ Deployment and Clerk configuration live in the [Connect setup runbook](../operat
 - Idle tunnel reclamation deletes only tunnels whose host has registered recovery (and never
   unallocated orphans) so hosts that cannot self-heal are left alone.
 
-## Cheche Chat plan cap link
+## Self-hosted managed tunnel quotas
 
-Cheche Chat uses WorkOS rather than Clerk, so accounts link by user consent via a shared secret. Cheche Chat
-owns the link and plan state; the relay stores no copy and queries Cheche Chat only when an account hits
-its default cap for a new environment, failing closed to the default cap without disrupting existing
-slots.
+Each self-hosted relay enforces a deterministic per-account managed tunnel quota (`RELAY_DEFAULT_MANAGED_TUNNEL_LIMIT`, defaulting to `3`, or an explicit per-user row in `relay_managed_tunnel_limits`) under a PostgreSQL `pg_advisory_xact_lock` transaction. Environments that already hold a counted slot can relink idempotently without external SaaS plan lookups.
 
 ## OAuth traps
 

@@ -636,7 +636,6 @@
   "95415031a0ab40f5": "中继无法关联环境（{reason}）。",
   "cf6c0a128ca2424d": "中继无法预配托管端点（{reason}）。失败阶段：{stage}。",
   "b3ba3316beb56b56": "中继无法配置托管端点（{reason}）。",
-  "afa72b5613503a54": "中继拒绝了关联：此账户的托管隧道已达上限 {maxTunnels} 个。请取消关联一个环境，或在网页版或桌面版的 Cheche Connect 账户设置中关联付费 Cheche Chat 账户。Pro 会将默认上限提高到 {pro} 个，Premier 提高到 {premier} 个。",
   "3fa8dd65853cde4a": "中继拒绝了关联：此账户的托管隧道已达上限 {maxTunnels} 个。请取消关联一个环境以腾出名额。",
   "5860595dfbdb353d": "中继拒绝了已过期的智能体活动发布证明。",
   "a9c2a00bd53a7ad6": "中继拒绝了智能体活动发布证明（{reason}）。",
@@ -657,9 +656,7 @@
   "7147a8d6ea393093": "中继注销移动设备超时。",
   "936e50d45c51c355": "中继注册实时活动超时。",
   "37aced7201e3dfd5": "中继获取智能体活动快照超时。",
-  "bd03866b3bc66328": "中继查询 Cheche Chat 关联超时。",
-  "3087279f2b3def57": "中继请求 Cheche Chat 关联超时。",
-  "f379278747a342b4": "中继取消 Cheche Chat 关联超时。",
+  "0ef56467de067d8e": "中继查询隧道配额超时。",
   "1b131f4a1e385e63": "中继 URL 必须是安全的绝对 HTTPS 源地址。",
   "b78ffb07a78ccdaa": "无法通过中继交换 DPoP 访问 token。",
   "dcb4e4eac85cd701": "无法交换中继 DPoP 访问 token：",
@@ -685,12 +682,8 @@
   "39580b186af968a2": "无法注册中继实时活动：",
   "eca3f17b9bacc81d": "无法通过中继获取智能体活动快照。",
   "b807e9d8a69b58e7": "无法读取中继智能体活动快照：",
-  "5e15a64e1360508c": "无法读取已关联的 Cheche Chat 账户。",
-  "93801805974faf53": "无法读取已关联的 Cheche Chat 账户：",
-  "217fdb62a9068973": "无法通过中继请求 Cheche Chat 关联。",
-  "85c2942fcc347a3e": "无法开始关联 Cheche Chat：",
-  "3a88e8a6f547c2d0": "无法通过中继取消 Cheche Chat 关联。",
-  "4f630db6c25dea31": "无法取消关联 Cheche Chat 账户：",
+  "0c6caf0d89d9f2b6": "无法读取中继隧道配额。",
+  "40b8568ce918f215": "无法读取中继隧道配额：",
   "60f753a10ca45e3b": "中继授予了意外的 DPoP 访问 token 权限范围。",
   "db175ac741d0a3c8": "无法创建中继 token 的 DPoP 证明。",
   "f8a02d02a4ccb3a2": "无法创建中继请求的 DPoP 证明。",
@@ -698,8 +691,6 @@
   "f68662211be295e1": "获取 Cheche Connect 登录 token 超时。",
   "5194f87633f34462": "Cheche Connect 登录 token 不可用。",
   "17dda4ac431bc2e1": "请先登录 Cheche Connect，再注销环境。",
-  "9773d8352ec49c64": "请先登录 Cheche Connect，再关联 Cheche Chat。",
-  "57ab3c41edc60dc9": "请先登录 Cheche Connect，再取消关联 Cheche Chat。",
   "ce0fae4961228386": "请先登录 Cheche Connect，再加载中继数据。",
   "dc5894203cc675c3": "无法加载 Cheche Connect 数据。",
   "815d11d0059f89b0": "此连接需要 {scope} 权限。",
@@ -5235,66 +5226,6 @@
   "91688a74a7e860d1": "无法从这条回复分叉。",
   "831fba9edc1a8f8c": "分叉已创建，但会话数据没有同步到此客户端。请重新连接，然后从侧边栏打开。",
   "8e1c73b331981bf5": "这个提供方无法查看用量限制",
-  "426f65f6053b6a07": "关联付费 Cheche Chat 账户可获得更多 Cheche Connect 隧道：Pro 最多 {pro} 条，Premier 最多 {premier} 条。",
-  "fa83ec856513632c": "未关联",
-  "aeeddb88aebda552": "你需要在 che.chat 上确认关联。",
-  "beee4f20216dd965": "正在取消关联…",
-  "ce63a11bca54e095": "取消关联",
-  "33816562fde5450a": "正在打开…",
-  "0efb51a33eaae634": "关联 Cheche Chat",
-  "7a61689a0b789db0": [
-    "Premier · 最多 ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " 个隧道"
-  ],
-  "f4d3d5ef2caf8006": [
-    "Pro · 最多 ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " 个隧道。",
-    " ",
-    {
-      "t": "a",
-      "i": 2,
-      "c": "在 Cheche Chat 上升级"
-    },
-    " ",
-    "到 Premier 可获得 ",
-    {
-      "i": 3,
-      "k": "_gt_value_3",
-      "v": "v"
-    },
-    " 个。"
-  ],
-  "4c136a36ee5bb617": [
-    {
-      "t": "a",
-      "i": 1,
-      "c": "在 Cheche Chat 上升级"
-    },
-    " ",
-    "以获得更多隧道"
-  ],
-  "972e49f140ddf8a1": "无法加载 Cheche Chat 关联",
-  "a25f21fd9e813f5b": "此 Cheche Connect 服务器不支持关联 Cheche Chat。",
-  "1ab5e691db8d6ea0": [
-    "请在",
-    " ",
-    {
-      "t": "a",
-      "i": 1,
-      "c": "che.chat"
-    },
-    " 上确认，然后选择“刷新”。"
-  ],
   "3647d568e852c86d": "移动客户端",
   "645dcd0124f046d1": "重试 Cheche Connect",
   "98c0fcac8c756d88": "登录 Cheche Connect",
@@ -5322,7 +5253,6 @@
     "”将从此账户中移除。"
   ],
   "5841f2a33e0d3262": "将撤销 Cheche Connect 访问权限、移除托管隧道，并释放一个主机名额。你设备上的本地连接不受影响。",
-  "89e405a21358a262": "在 Cheche Chat 升级",
   "e3b6a72ae016f7f6": "无法加载 Cheche Connect 环境",
   "6e9c36110fff2893": "正在加载环境…",
   "dcdd242323170f79": "没有 Cheche Connect 环境",
@@ -5379,8 +5309,6 @@
     "。"
   ],
   "3bd17825c03a079e": "从此设备移除",
-  "4ca5cd9620f5034e": "无法开始关联",
-  "5d555033baf4bbed": "无法取消关联 Cheche Chat",
   "873de007dfe01768": "已添加 Cheche Connect 线路",
   "97e57975f9afd3b5": "已添加环境",
   "da154660b2f82ac2": "当其他线路无法访问时，{environment} 会改用 Cheche Connect。",
@@ -5451,17 +5379,11 @@
     "。"
   ],
   "f042fc0f38af7e57": "下载并安装",
-  "4a5673c913f1b5c1": "关联 Cheche Chat Pro 最多可用 {pro} 条隧道，Premier 最多 {premier} 条。",
-  "d99e0b4c4024e5c9": "升级到 Cheche Chat Pro 最多可用 {pro} 条隧道，Premier 最多 {premier} 条。",
-  "fad14804d634dd08": "升级到 Cheche Chat Premier 最多可用 {premier} 条隧道。",
   "c514527399c1187f": "已使用 {used}/{limit} 条隧道",
   "fa2ac2f608535637": "已使用的 Cheche Connect 隧道",
-  "0c27f29f8ab66bd5": "可以改用 Tailscale，或关联你的 Cheche Chat 订阅来获取更多隧道（抱歉！）",
-  "1e66f4447ef13f7d": "可以改用 Tailscale，或升级你的 Cheche Chat 订阅来获取更多隧道（抱歉！）",
   "897c43fea0cdd373": "可以改用 Tailscale，或注销一个不再使用的环境（抱歉！）",
-  "cb961c62927bf4e3": "关联 Cheche Chat",
   "15d0b952ce2b6cf7": "管理隧道",
-  "2851d4a61427a90d": "你的隧道已用完（隧道需要我们付费）。",
+  "e44d3d7574d8fe4d": "托管隧道数量已达上限",
   "c752acb0b7088295": "已连接",
   "a097631b7acab9d8": "等待批准…",
   "aabd9632196ee7e5": "正在重新连接…",
@@ -10123,7 +10045,6 @@
   "579a261154e2db62": "复制 MCP URL",
   "4a1e6124e121d54f": "复制追踪 ID",
   "ffd3cdd328e21c9d": "复制",
-  "8693499e957364d1": "获取更多隧道",
   "903d91cbbe864b52": "没有已保存的远程环境",
   "c6ecee717dfa118b": "日",
   "47ef4ce689384c76": "一",

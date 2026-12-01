@@ -1,11 +1,10 @@
 import { useAuth, useClerk } from "@clerk/react";
-import { MessageSquareIcon, ServerIcon, SmartphoneIcon } from "lucide-react";
+import { ServerIcon, SmartphoneIcon } from "lucide-react";
 import { msg, useMessages } from "gt-react";
 import { type ReactNode, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { MobileClientsUserProfilePage } from "./MobileClientsUserProfilePage";
-import { CheChatUserProfilePage } from "./CheChatUserProfilePage";
 import { CheConnectUserProfilePage } from "./CheConnectUserProfilePage";
 
 export const Che_CONNECT_ACCOUNT_PAGES = [
@@ -20,12 +19,6 @@ export const Che_CONNECT_ACCOUNT_PAGES = [
     url: "che-connect",
     icon: <ServerIcon className="size-4" />,
     content: <CheConnectUserProfilePage />,
-  },
-  {
-    label: "Cheche Chat",
-    url: "che-chat",
-    icon: <MessageSquareIcon className="size-4" />,
-    content: <CheChatUserProfilePage />,
   },
 ] as const;
 

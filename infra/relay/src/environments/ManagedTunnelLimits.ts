@@ -4,17 +4,21 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlError from "effect/sql/SqlError";
-import { DEFAULT_MANAGED_TUNNEL_LIMIT, CheCHAT_PLAN_TUNNEL_LIMITS } from "@cheche/contracts/relay";
+import {
+  DEFAULT_MANAGED_TUNNEL_LIMIT,
+  type RelayTunnelQuotaResponse,
+} from "@cheche/contracts/relay";
 
+import * as RelayConfiguration from "../Config.ts";
 import * as RelayDb from "../db.ts";
 import {
   relayEnvironmentLinks,
   relayManagedEndpointAllocations,
   relayManagedTunnelLimits,
 } from "../persistence/schema.ts";
-import * as CheChatAccounts from "../chechat/CheChatAccounts.ts";
 
 // Reserve-to-tunnel takes two Cloudflare calls capped at 8 seconds each; a reservation older than this was abandoned.
 const MANAGED_TUNNEL_PENDING_WINDOW_MINUTES = 15;
@@ -106,29 +110,18 @@ export class ManagedTunnelLimits extends Context.Service<
       input: { readonly userId: string; readonly environmentId: string },
       reserve: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | ManagedTunnelLimitExceeded | ManagedTunnelLimitPersistenceError, R>;
-    /** The user's manual cap, which replaces the default and any Cheche Chat plan cap. */
-    readonly getOverride: (input: {
+    /** Returns the relay's default cap and any per-account override stored in `relay_managed_tunnel_limits`. */
+    readonly getQuota: (input: {
       readonly userId: string;
-    }) => Effect.Effect<number | null, ManagedTunnelLimitPersistenceError>;
+    }) => Effect.Effect<RelayTunnelQuotaResponse, ManagedTunnelLimitPersistenceError>;
   }
 >()("checode-relay/environments/ManagedTunnelLimits") {}
 
 const make = Effect.gen(function* () {
   const db = yield* RelayDb.RelayDb;
-  const cheChat = yield* CheChatAccounts.CheChatAccounts;
-
-  // Asked only at the cap, so most links never call Cheche Chat. Any failure keeps the lower cap.
-  const cheChatTunnelLimit = (userId: string) =>
-    cheChat.getLink({ userId }).pipe(
-      Effect.map((link) =>
-        link && link.plan !== "free" ? CheCHAT_PLAN_TUNNEL_LIMITS[link.plan] : 0,
-      ),
-      Effect.catch((error) =>
-        Effect.logWarning("Cheche Chat plan check failed", { userId, error: error.message }).pipe(
-          Effect.as(0),
-        ),
-      ),
-    );
+  const maybeConfig = yield* Effect.serviceOption(RelayConfiguration.RelayConfiguration);
+  const defaultMaxTunnels =
+    Option.getOrUndefined(maybeConfig)?.defaultManagedTunnelLimit ?? DEFAULT_MANAGED_TUNNEL_LIMIT;
 
   const loadOverride = (userId: string) =>
     db
@@ -145,8 +138,12 @@ const make = Effect.gen(function* () {
       );
 
   return ManagedTunnelLimits.of({
-    getOverride: Effect.fn("relay.managed_tunnel_limits.get_override")(function* (input) {
-      return yield* loadOverride(input.userId);
+    getQuota: Effect.fn("relay.managed_tunnel_limits.get_quota")(function* (input) {
+      const override = yield* loadOverride(input.userId);
+      return {
+        defaultMaxTunnels,
+        ...(override === null ? {} : { maxTunnelsOverride: override }),
+      };
     }),
     withCapacity: Effect.fn("relay.managed_tunnel_limits.with_capacity")(function* <A, E, R>(
       input: { readonly userId: string; readonly environmentId: string },
@@ -170,7 +167,7 @@ const make = Effect.gen(function* () {
           );
 
         const override = yield* loadOverride(input.userId);
-        const baseMaxTunnels = override ?? DEFAULT_MANAGED_TUNNEL_LIMIT;
+        const maxTunnels = override ?? defaultMaxTunnels;
 
         const pendingCutoff = DateTime.formatIso(
           DateTime.subtract(yield* DateTime.now, {
@@ -194,27 +191,17 @@ const make = Effect.gen(function* () {
               ),
             );
         const activeTunnels = yield* countSlots(ne);
-        if (activeTunnels < baseMaxTunnels) return yield* reserve;
+        if (activeTunnels < maxTunnels) return yield* reserve;
 
-        // An environment that already holds a counted slot relinks without asking Cheche Chat,
-        // so a downgrade or a Cheche Chat outage only blocks new environments.
+        // An environment that already holds a counted slot relinks even if the cap was lowered.
         if ((yield* countSlots(eq)) > 0) return yield* reserve;
 
-        // A manual override is the exact cap; a Cheche Chat plan raises only the default.
-        // Runs under the user lock, bounded by the Cheche Chat request timeout.
-        const maxTunnels =
-          cheChat.available && override === null
-            ? Math.max(baseMaxTunnels, yield* cheChatTunnelLimit(input.userId))
-            : baseMaxTunnels;
-        if (activeTunnels >= maxTunnels) {
-          return yield* new ManagedTunnelLimitExceeded({
-            userId: input.userId,
-            environmentId: input.environmentId,
-            maxTunnels,
-            activeTunnels,
-          });
-        }
-        return yield* reserve;
+        return yield* new ManagedTunnelLimitExceeded({
+          userId: input.userId,
+          environmentId: input.environmentId,
+          maxTunnels,
+          activeTunnels,
+        });
       });
 
       // Statements inside map their own SqlErrors, so any left here come from opening or committing the transaction.

@@ -69,7 +69,6 @@ import * as EnvironmentPublishSignatures from "./environments/EnvironmentPublish
 import * as ManagedEndpointProvider from "./environments/ManagedEndpointProvider.ts";
 import * as ManagedEndpointReaper from "./environments/ManagedEndpointReaper.ts";
 import * as ManagedTunnelLimits from "./environments/ManagedTunnelLimits.ts";
-import * as CheChatAccounts from "./chechat/CheChatAccounts.ts";
 import * as MobileRegistrations from "./agentActivity/MobileRegistrations.ts";
 import * as HookForwarder from "./hooks/HookForwarder.ts";
 import * as ManagedTunnelBinding from "./environments/ManagedTunnelBinding.ts";
@@ -174,14 +173,8 @@ export const layer = Api.make(
         (value) => Redacted.value(value).trim().length > 0,
       ),
     );
-    const cheChatLinkSecret = Option.getOrUndefined(
-      Option.filter(
-        yield* Config.option(Config.Redacted("CheCHAT_LINK_SECRET")),
-        (value) => Redacted.value(value).trim().length > 0,
-      ),
-    );
-    const cheChatBaseUrl = yield* Config.String("CheCHAT_URL").pipe(
-      Config.withDefault("https://che.chat"),
+    const defaultManagedTunnelLimit = Option.getOrUndefined(
+      yield* RelayConfiguration.defaultManagedTunnelLimitConfig,
     );
 
     const cloudMintPrivateKey = yield* cloudMintKeyPair.privateKey;
@@ -254,9 +247,7 @@ export const layer = Api.make(
         managedEndpointCleanupMode,
         legacyManagedEndpointCleanupMode,
         ...(legacyTunnelGraceMinutes === undefined ? {} : { legacyTunnelGraceMinutes }),
-        ...(cheChatLinkSecret
-          ? { cheChat: { baseUrl: cheChatBaseUrl, linkSecret: cheChatLinkSecret } }
-          : {}),
+        ...(defaultManagedTunnelLimit === undefined ? {} : { defaultManagedTunnelLimit }),
       });
     });
 
@@ -351,7 +342,7 @@ export const layer = Api.make(
           ManagedTunnelLimits.layer,
         ),
       ),
-      Layer.provideMerge(Layer.mergeAll(LiveActivities.layer, CheChatAccounts.layer)),
+      Layer.provideMerge(LiveActivities.layer),
       Layer.provideMerge(DeliveryAttempts.layer),
       Layer.provideMerge(RelayTokens.layer.pipe(Layer.provideMerge(CloudMintSigner.layer))),
       Layer.provideMerge(

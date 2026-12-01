@@ -192,9 +192,7 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
     createEnvironmentLinkChallenge: unexpected,
     linkEnvironment: unexpected,
     unlinkEnvironment: unexpected,
-    getCheChatLink: unexpected,
-    createCheChatLinkRequest: unexpected,
-    unlinkCheChat: unexpected,
+    getTunnelQuota: unexpected,
     getEnvironmentStatus: unexpected,
     connectEnvironment: (request) =>
       Effect.gen(function* () {

@@ -50,7 +50,7 @@ export interface ManagedRelaySnapshotState<A> {
 }
 
 export interface ManagedRelayQueryEvent {
-  readonly operation: "environments" | "devices" | "chechat-link";
+  readonly operation: "environments" | "devices" | "tunnel-quota";
   readonly stage: "clerk-token" | "relay-request";
   readonly phase: "start" | "success" | "failure";
   readonly accountId: string;
@@ -203,20 +203,19 @@ function readSessionClerkToken(
   );
 }
 
-const SIGN_IN_BEFORE = {
-  deregister: msg("Sign in to Cheche Connect before deregistering an environment."),
-  "link-chechat": msg("Sign in to Cheche Connect before linking Cheche Chat."),
-  "unlink-chechat": msg("Sign in to Cheche Connect before unlinking Cheche Chat."),
-};
+const SIGN_IN_BEFORE_DEREGISTER = msg(
+  "Sign in to Cheche Connect before deregistering an environment.",
+);
 
 function requireSessionClerkToken(
   registry: AtomRegistry.AtomRegistry,
   accountId: string,
-  action: "deregister" | "link-chechat" | "unlink-chechat",
 ): Effect.Effect<string, ManagedRelaySessionError> {
   const session = registry.get(managedRelaySessionAtom);
   if (!session || session.accountId !== accountId) {
-    return Effect.fail(new ManagedRelaySessionError(translatableMessage(SIGN_IN_BEFORE[action])));
+    return Effect.fail(
+      new ManagedRelaySessionError(translatableMessage(SIGN_IN_BEFORE_DEREGISTER)),
+    );
   }
   return readSessionClerkToken(session);
 }
@@ -227,27 +226,10 @@ export const deregisterManagedRelayEnvironment = Effect.fn(
   registry: AtomRegistry.AtomRegistry,
   input: { readonly accountId: string; readonly environmentId: EnvironmentId },
 ) {
-  const clerkToken = yield* requireSessionClerkToken(registry, input.accountId, "deregister");
+  const clerkToken = yield* requireSessionClerkToken(registry, input.accountId);
   const relay = yield* ManagedRelay.ManagedRelayClient;
   yield* relay.unlinkEnvironment({ clerkToken, environmentId: input.environmentId });
 });
-
-/** Returns the Cheche Chat page URL where the signed-in user confirms the link. */
-export const createManagedRelayCheChatLinkRequest = Effect.fn(
-  "clientRuntime.managedRelaySession.createCheChatLinkRequest",
-)(function* (registry: AtomRegistry.AtomRegistry, input: { readonly accountId: string }) {
-  const clerkToken = yield* requireSessionClerkToken(registry, input.accountId, "link-chechat");
-  const relay = yield* ManagedRelay.ManagedRelayClient;
-  return (yield* relay.createCheChatLinkRequest({ clerkToken })).url;
-});
-
-export const unlinkManagedRelayCheChat = Effect.fn("clientRuntime.managedRelaySession.unlinkCheChat")(
-  function* (registry: AtomRegistry.AtomRegistry, input: { readonly accountId: string }) {
-    const clerkToken = yield* requireSessionClerkToken(registry, input.accountId, "unlink-chechat");
-    const relay = yield* ManagedRelay.ManagedRelayClient;
-    yield* relay.unlinkCheChat({ clerkToken });
-  },
-);
 
 function requireClerkToken(
   get: Atom.AtomContext,
@@ -387,11 +369,11 @@ export function createManagedRelayQueryManager(
       ),
   );
 
-  const cheChatLinkAtom = Atom.family((accountId: string) =>
+  const tunnelQuotaAtom = Atom.family((accountId: string) =>
     runtime
       .atom((get) =>
         Effect.gen(function* () {
-          const base = { operation: "chechat-link" as const, accountId };
+          const base = { operation: "tunnel-quota" as const, accountId };
           const clerkToken = yield* observe(
             { ...base, stage: "clerk-token" },
             requireClerkToken(get, accountId),
@@ -399,29 +381,29 @@ export function createManagedRelayQueryManager(
           const relay = yield* ManagedRelay.ManagedRelayClient;
           return yield* observe(
             { ...base, stage: "relay-request" },
-            relay.getCheChatLink({ clerkToken }),
+            relay.getTunnelQuota({ clerkToken }),
           );
         }),
       )
       .pipe(
         Atom.swr({ staleTime, revalidateOnMount: true }),
         Atom.setIdleTTL(idleTtl),
-        Atom.withLabel(`managed-relay:chechat-link:${accountId}`),
+        Atom.withLabel(`managed-relay:tunnel-quota:${accountId}`),
       ),
   );
 
   return {
     environmentsAtom,
     devicesAtom,
-    cheChatLinkAtom,
+    tunnelQuotaAtom,
     refreshEnvironments(registry: AtomRegistry.AtomRegistry, accountId: string): void {
       registry.refresh(environmentsAtom(accountId));
     },
     refreshDevices(registry: AtomRegistry.AtomRegistry, accountId: string): void {
       registry.refresh(devicesAtom(accountId));
     },
-    refreshCheChatLink(registry: AtomRegistry.AtomRegistry, accountId: string): void {
-      registry.refresh(cheChatLinkAtom(accountId));
+    refreshTunnelQuota(registry: AtomRegistry.AtomRegistry, accountId: string): void {
+      registry.refresh(tunnelQuotaAtom(accountId));
     },
   };
 }

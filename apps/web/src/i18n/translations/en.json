@@ -636,7 +636,6 @@
   "95415031a0ab40f5": "Relay could not link the environment ({reason}).",
   "cf6c0a128ca2424d": "Relay cannot provision the managed endpoint ({reason}). Failed stage: {stage}.",
   "b3ba3316beb56b56": "Relay cannot provision the managed endpoint ({reason}).",
-  "afa72b5613503a54": "Relay refused the link: this account already has its maximum of {maxTunnels} managed tunnels. Unlink an environment, or link a paid Cheche Chat account in your Cheche Connect account settings on web or desktop. Pro raises the default limit to {pro} and Premier to {premier}.",
   "3fa8dd65853cde4a": "Relay refused the link: this account already has its maximum of {maxTunnels} managed tunnels. Unlink an environment to free one up.",
   "5860595dfbdb353d": "Relay rejected an expired agent activity publish proof.",
   "a9c2a00bd53a7ad6": "Relay rejected the agent activity publish proof ({reason}).",
@@ -657,9 +656,7 @@
   "7147a8d6ea393093": "Relay mobile device unregistration timed out.",
   "936e50d45c51c355": "Relay Live Activity registration timed out.",
   "37aced7201e3dfd5": "Relay agent activity snapshot timed out.",
-  "bd03866b3bc66328": "Relay Cheche Chat link lookup timed out.",
-  "3087279f2b3def57": "Relay Cheche Chat link request timed out.",
-  "f379278747a342b4": "Relay Cheche Chat unlinking timed out.",
+  "0ef56467de067d8e": "Relay tunnel quota lookup timed out.",
   "1b131f4a1e385e63": "Relay URL must be a secure absolute HTTPS origin.",
   "b78ffb07a78ccdaa": "Could not exchange relay DPoP access token.",
   "dcb4e4eac85cd701": "Could not exchange relay DPoP access token:",
@@ -685,12 +682,8 @@
   "39580b186af968a2": "Could not register relay live activity:",
   "eca3f17b9bacc81d": "Could not read relay agent activity snapshot.",
   "b807e9d8a69b58e7": "Could not read relay agent activity snapshot:",
-  "5e15a64e1360508c": "Could not read linked Cheche Chat account.",
-  "93801805974faf53": "Could not read linked Cheche Chat account:",
-  "217fdb62a9068973": "Could not start Cheche Chat linking.",
-  "85c2942fcc347a3e": "Could not start Cheche Chat linking:",
-  "3a88e8a6f547c2d0": "Could not unlink Cheche Chat account.",
-  "4f630db6c25dea31": "Could not unlink Cheche Chat account:",
+  "0c6caf0d89d9f2b6": "Could not read relay tunnel quota.",
+  "40b8568ce918f215": "Could not read relay tunnel quota:",
   "60f753a10ca45e3b": "Relay granted unexpected DPoP access token scopes.",
   "db175ac741d0a3c8": "Could not create relay token DPoP proof.",
   "f8a02d02a4ccb3a2": "Could not create relay request DPoP proof.",
@@ -698,8 +691,6 @@
   "f68662211be295e1": "Timed out obtaining the Cheche Connect session token.",
   "5194f87633f34462": "The Cheche Connect session token is unavailable.",
   "17dda4ac431bc2e1": "Sign in to Cheche Connect before deregistering an environment.",
-  "9773d8352ec49c64": "Sign in to Cheche Connect before linking Cheche Chat.",
-  "57ab3c41edc60dc9": "Sign in to Cheche Connect before unlinking Cheche Chat.",
   "ce0fae4961228386": "Sign in to Cheche Connect before loading relay data.",
   "dc5894203cc675c3": "Could not load Cheche Connect data.",
   "815d11d0059f89b0": "This connection requires {scope}.",
@@ -5231,66 +5222,6 @@
   "91688a74a7e860d1": "Failed to fork this response.",
   "831fba9edc1a8f8c": "The fork was created, but its thread data did not reach this client. Reconnect and try opening it from the sidebar.",
   "8e1c73b331981bf5": "Usage limits are unavailable for this provider",
-  "426f65f6053b6a07": "Link a paid Cheche Chat account for more Cheche Connect tunnels: up to {pro} with Pro, {premier} with Premier.",
-  "fa83ec856513632c": "Not linked",
-  "aeeddb88aebda552": "You confirm the link on che.chat.",
-  "beee4f20216dd965": "Unlinking…",
-  "ce63a11bca54e095": "Unlink",
-  "33816562fde5450a": "Opening…",
-  "0efb51a33eaae634": "Link Cheche Chat",
-  "7a61689a0b789db0": [
-    "Premier · up to ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " tunnels"
-  ],
-  "f4d3d5ef2caf8006": [
-    "Pro · up to ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " tunnels.",
-    " ",
-    {
-      "t": "a",
-      "i": 2,
-      "c": "Upgrade on Cheche Chat"
-    },
-    " ",
-    "to Premier for ",
-    {
-      "i": 3,
-      "k": "_gt_value_3",
-      "v": "v"
-    },
-    "."
-  ],
-  "4c136a36ee5bb617": [
-    {
-      "t": "a",
-      "i": 1,
-      "c": "Upgrade on Cheche Chat"
-    },
-    " ",
-    "for more tunnels"
-  ],
-  "972e49f140ddf8a1": "Could not load Cheche Chat link",
-  "a25f21fd9e813f5b": "This Cheche Connect server does not support Cheche Chat linking.",
-  "1ab5e691db8d6ea0": [
-    "Confirm on",
-    " ",
-    {
-      "t": "a",
-      "i": 1,
-      "c": "che.chat"
-    },
-    ", then select Refresh."
-  ],
   "3647d568e852c86d": "Mobile clients",
   "645dcd0124f046d1": "Retry Cheche Connect",
   "98c0fcac8c756d88": "Sign in to Cheche Connect",
@@ -5318,7 +5249,6 @@
     "” will be removed from this account."
   ],
   "5841f2a33e0d3262": "Cheche Connect access will be revoked, any managed tunnel will be removed, and a host space will become available. Local connections on your devices are not changed.",
-  "89e405a21358a262": "Upgrade on Cheche Chat",
   "e3b6a72ae016f7f6": "Could not load Cheche Connect environments",
   "6e9c36110fff2893": "Loading environments…",
   "dcdd242323170f79": "No Cheche Connect environments",
@@ -5375,8 +5305,6 @@
     "."
   ],
   "3bd17825c03a079e": "Remove from this device",
-  "4ca5cd9620f5034e": "Could not start linking",
-  "5d555033baf4bbed": "Could not unlink Cheche Chat",
   "873de007dfe01768": "Cheche Connect route added",
   "97e57975f9afd3b5": "Environment added",
   "da154660b2f82ac2": "{environment} falls back to Cheche Connect when its other routes are unreachable.",
@@ -5447,17 +5375,11 @@
     " locally."
   ],
   "f042fc0f38af7e57": "Download and install",
-  "4a5673c913f1b5c1": "Link Cheche Chat Pro for up to {pro} tunnels, or Premier for up to {premier}.",
-  "d99e0b4c4024e5c9": "Upgrade to Cheche Chat Pro for up to {pro} tunnels, or Premier for up to {premier}.",
-  "fad14804d634dd08": "Upgrade to Cheche Chat Premier for up to {premier} tunnels.",
   "c514527399c1187f": "{used} of {limit} tunnels in use",
   "fa2ac2f608535637": "Cheche Connect tunnels in use",
-  "0c27f29f8ab66bd5": "Switch to Tailscale or get more tunnels by linking your Cheche Chat sub (sorry!)",
-  "1e66f4447ef13f7d": "Switch to Tailscale or get more tunnels by upgrading your Cheche Chat sub (sorry!)",
   "897c43fea0cdd373": "Switch to Tailscale or deregister an environment you no longer use (sorry!)",
-  "cb961c62927bf4e3": "Link Cheche Chat",
   "15d0b952ce2b6cf7": "Manage tunnels",
-  "2851d4a61427a90d": "You're out of tunnels (they cost us money).",
+  "e44d3d7574d8fe4d": "Managed tunnel limit reached",
   "c752acb0b7088295": "Connected",
   "a097631b7acab9d8": "Waiting for approval…",
   "aabd9632196ee7e5": "Reconnecting…",
@@ -10116,7 +10038,6 @@
   "579a261154e2db62": "Copy MCP URL",
   "4a1e6124e121d54f": "Copy trace ID",
   "ffd3cdd328e21c9d": "Copy",
-  "8693499e957364d1": "Get more tunnels",
   "903d91cbbe864b52": "No saved remote environments",
   "c6ecee717dfa118b": "Su",
   "47ef4ce689384c76": "Mo",
