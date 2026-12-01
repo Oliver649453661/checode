@@ -5,7 +5,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { useGT } from "gt-react-native";
 import { useLanguagePreference } from "../../i18n/I18nProvider";
-import { SYSTEM_LANGUAGE, nativeLanguageName } from "@cheche/client-runtime/locales";
+import { nativeLanguageName } from "@cheche/client-runtime/locales";
 import { SUPPORTED_LOCALES } from "../../i18n/locales";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -39,9 +39,10 @@ export function SettingsLanguageRouteScreen() {
   const savePreferences = useAtomCommand(saveMobilePreferences);
   const preferencesReady = AsyncResult.isSuccess(preferencesResult) && !preferencesResult.waiting;
   const language = useLanguagePreference();
-  const options = [
-        ...SUPPORTED_LOCALES.map((locale) => ({ language: locale, label: nativeLanguageName(locale) })),
-  ];
+  const options = SUPPORTED_LOCALES.map((locale) => ({
+    language: locale,
+    label: nativeLanguageName(locale),
+  }));
 
   return (
     <SettingsScreen title={gt("Language")}>

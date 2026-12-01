@@ -155,12 +155,12 @@ function GuestLinksRow() {
       managed={settings.guestSharingEnabled ? undefined : connectDenial}
       description={
         <T>
-          Share a thread with a guest who watches it live in a browser and sends messages you
-          approve. Needs Cheche Connect: sign in and link this machine in{" "}
+          Share a thread live with a guest who sends messages you approve.
+          Needs Cheche Connect in{" "}
           <Link to="/settings/access" className="underline underline-offset-2">
             Sharing & access
           </Link>
-          . Turning it off stops every guest link.
+          . Turning off stops all guest links.
         </T>
       }
       control={

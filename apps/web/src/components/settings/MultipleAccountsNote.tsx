@@ -21,7 +21,12 @@ export function MultipleAccountsNote({
 }) {
   const meta = PROVIDER_NAMES.get(driver);
   if (!meta) return null;
-  const profileDir = `~/.che/accounts/${meta.dirKey}/${instanceId || "account-2"}`;
+  const accountSlot = instanceId || "account-2";
+  const isWindowsClient =
+    typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  const profileDir = isWindowsClient
+    ? `<DataDrive>:\\Checode\\accounts\\${meta.dirKey}\\${accountSlot}`
+    : `~/.che/accounts/${meta.dirKey}/${accountSlot}`;
   return (
     <Alert variant="info" role="note">
       <LayersIcon aria-hidden />
@@ -29,7 +34,7 @@ export function MultipleAccountsNote({
         <p>
           <T>
             Multi-account isolation enabled: this <Var>{meta.name}</Var> account uses an
-            independent profile directory (<code className="select-text">{profileDir}</code>) so
+            independent profile directory (<code className="select-text"><Var>{profileDir}</Var></code>) so
             multiple accounts can stay signed in simultaneously and switch mid-thread.
           </T>
         </p>

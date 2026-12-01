@@ -68,7 +68,7 @@ function useSampleContent() {
     titleClassName: "text-base font-che-medium text-foreground",
     project: {
       title: "checode",
-      projectIcon: { kind: "monogram", text: "Che", color: "blue" },
+      projectIcon: { kind: "monogram", text: "CHE", color: "blue" },
       workspaceRoot: null,
       faviconPath: null,
     },

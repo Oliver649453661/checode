@@ -90,7 +90,26 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       environment,
       yield* HostProcess.Environment,
     );
-    const processEnv = withInAppProviderEnvironment(host.paths.baseDir, mergedEnv);
+    const resolveLiveKiro = () => {
+      const env = withInAppProviderEnvironment(host.paths.baseDir, mergedEnv);
+      return {
+        env,
+        config: {
+          ...config,
+          enabled,
+          binaryPath: resolveEffectiveProviderBinary({
+            configuredPath: config.binaryPath,
+            defaultCommand: "kiro-cli",
+            cliId: "kiro",
+            baseDir: host.paths.baseDir,
+            env,
+            homeDirectory,
+            platform,
+          }),
+        } satisfies KiroSettings,
+      };
+    };
+    const initialLive = resolveLiveKiro();
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -102,20 +121,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
-    const effectiveConfig = {
-      ...config,
-      enabled,
-      binaryPath: resolveEffectiveProviderBinary({
-        configuredPath: config.binaryPath,
-        defaultCommand: "kiro-cli",
-        cliId: "kiro",
-        baseDir: host.paths.baseDir,
-        env: processEnv,
-        homeDirectory,
-        platform,
-      }),
-    } satisfies KiroSettings;
-    const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
+    const snapshotSettings = yield* makeProviderSnapshotSettingsSource(initialLive.config);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<KiroSettings>>({
       resolveMaintenance: () => Effect.succeed(MAINTENANCE),
       getSettings: snapshotSettings.getSettings,
@@ -123,7 +129,10 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       initialSnapshot: (settings) =>
         buildInitialKiroProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
-      checkProvider: checkKiroProviderStatus(effectiveConfig, processEnv).pipe(
+      checkProvider: Effect.suspend(() => {
+        const live = resolveLiveKiro();
+        return checkKiroProviderStatus(live.config, live.env);
+      }).pipe(
         Effect.map(stampIdentity),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(SecureRandom.SecureRandom, crypto),
@@ -149,7 +158,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
         accentColor,
         environment,
         enabled,
-        config: effectiveConfig,
+        config,
       })
       .pipe(
         Effect.mapError(

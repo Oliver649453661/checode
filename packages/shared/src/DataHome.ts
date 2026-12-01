@@ -462,20 +462,20 @@ export function withInAppProviderEnvironment(
   baseDir: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
+  if (!baseDir.trim()) return baseEnv;
   const next = { ...applyDataHomeTempEnvironment(baseDir, baseEnv) };
   const shimsDir = managedProviderShimsDir(baseDir);
   try {
-    if (NodeFS.statSync(shimsDir).isDirectory()) {
-      const isWinPath = /^[A-Za-z]:[\\/]/.test(baseDir);
-      const sep = isWinPath ? ";" : ":";
-      const pathKey = Object.keys(next).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
-      const existing = next[pathKey] ?? "";
-      const parts = existing.split(sep).filter((entry) => entry.length > 0);
-      if (!parts.includes(shimsDir)) {
-        next[pathKey] = [shimsDir, ...parts].join(sep);
-      }
-    }
+    NodeFS.mkdirSync(shimsDir, { recursive: true });
   } catch {}
+  const isWinPath = /^[A-Za-z]:[\\/]/.test(baseDir) || baseDir.startsWith("\\\\");
+  const sep = isWinPath ? ";" : ":";
+  const pathKey = Object.keys(next).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+  const existing = next[pathKey] ?? "";
+  const parts = existing.split(sep).filter((entry) => entry.length > 0);
+  if (!parts.includes(shimsDir)) {
+    next[pathKey] = [shimsDir, ...parts].join(sep);
+  }
   return next;
 }
 

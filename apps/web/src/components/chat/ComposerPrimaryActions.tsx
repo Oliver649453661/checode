@@ -1,6 +1,7 @@
 import {
   memo,
   useEffect,
+  useRef,
   useState,
   type MouseEventHandler,
   type PointerEventHandler,
@@ -25,6 +26,7 @@ import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { SendInkBurst, type SendInkBurstHandle } from "./SendInkBurst";
 import {
   alternateComposerDispatchAction,
   resolveComposerDispatchMode,
@@ -264,6 +266,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
 }: ComposerPrimaryActionsProps) {
   const gt = useGT();
   const m = useMessages();
+  const inkBurstRef = useRef<SendInkBurstHandle>(null);
   const [stopPhase, setStopPhase] = useStopPhase({ runId, canInterrupt, canOperateThread });
   const pointerFocusProps = preserveComposerFocusOnPointerDown
     ? { onPointerDown: preventPointerFocus }
@@ -451,8 +454,12 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           event.preventDefault();
           return;
         }
-        if (showResume) onResume?.();
-        else onSubmitMessage?.(event);
+        if (showResume) {
+          onResume?.();
+        } else {
+          inkBurstRef.current?.burst();
+          onSubmitMessage?.(event);
+        }
       }}
       disabled={
         isBusyOrHeld ||
@@ -498,11 +505,17 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       <TooltipPopup>{submitTooltip}</TooltipPopup>
     </Tooltip>
   );
+  const submitWithBurst = (
+    <span className="relative inline-flex shrink-0 items-center justify-center">
+      {submit}
+      <SendInkBurst ref={inkBurstRef} />
+    </span>
+  );
   if (compactTokens === null || hideCompactToggle) {
     return withStopButton(
       <>
         {children}
-        {submit}
+        {submitWithBurst}
       </>,
     );
   }
@@ -545,7 +558,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         <span className="text-muted-foreground">{compactTokens}</span>
       </SharedTooltipTrigger>
       {children}
-      <span className="relative inline-flex shrink-0 items-center justify-center">{submit}<SendInkBurst ref={inkBurstRef} /></span>
+      {submitWithBurst}
     </div>,
   );
 });

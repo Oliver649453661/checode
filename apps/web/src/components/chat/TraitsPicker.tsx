@@ -196,6 +196,8 @@ function getSelectedTraits(
   };
 }
 
+export type TraitsSectionVisibility = ReturnType<typeof getTraitsSectionVisibility>;
+
 export function getTraitsSectionVisibility(input: {
   provider: ProviderDriverKind;
   models: ReadonlyArray<ServerProviderModel>;

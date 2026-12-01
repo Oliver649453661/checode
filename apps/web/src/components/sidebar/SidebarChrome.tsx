@@ -188,6 +188,7 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
 function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
   return (
     <span className="inline-flex min-w-0 items-baseline gap-1 text-sm font-medium tracking-tight">
+      {/* oxlint-disable-next-line checode/no-untranslated-copy -- brand wordmark */}
       <CheWordmark aria-label="Che" className="h-[1cap] w-auto shrink-0" />
       <span
         className={cn(

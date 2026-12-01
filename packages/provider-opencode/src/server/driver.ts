@@ -305,10 +305,8 @@ export const OpenCodeDriver: ProviderDriver<
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
-    const effectiveConfig = {
-      ...config,
-      enabled,
-      binaryPath: resolveEffectiveProviderBinary({
+    const resolveLiveBinary = () =>
+      resolveEffectiveProviderBinary({
         configuredPath: config.binaryPath,
         defaultCommand: "opencode",
         cliId: "opencode",
@@ -316,10 +314,16 @@ export const OpenCodeDriver: ProviderDriver<
         env: processEnv,
         homeDirectory,
         platform,
-      }),
+      });
+    const effectiveConfig = {
+      ...config,
+      enabled,
+      get binaryPath() {
+        return resolveLiveBinary();
+      },
       // The instance registry has already read a referenced password from its secret provider.
       serverPassword: settingsSecretLiteral(config.serverPassword),
-    } satisfies OpenCodeSettings;
+    };
     const probeRuntime = (probeEnv: NodeJS.ProcessEnv) =>
       probeOpenCodeRuntime(effectiveConfig, probeEnv).pipe(
         Effect.provideService(HttpClient.HttpClient, httpClient),

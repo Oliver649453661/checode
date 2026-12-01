@@ -3861,7 +3861,7 @@ export default function ChatView(props: ChatViewProps) {
                           <div className="mt-4 flex justify-center">
                             <DraftHeroQuickPrompts
                               draftId={draftId}
-                              onFocusComposer={scheduleComposerFocus}
+                              onFocusComposer={scheduleComposerFocusStable}
                             />
                           </div>
                         ) : null}

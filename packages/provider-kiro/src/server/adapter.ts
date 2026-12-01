@@ -1,3 +1,7 @@
+import {
+  resolveEffectiveProviderBinary,
+  withInAppProviderEnvironment,
+} from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@cheche/shared/nodeRuntime";
 import {
@@ -39,7 +43,7 @@ import type * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
 import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import type * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@cheche/provider-core/server/ProviderEventLoggers";
-import type * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
+import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
 import {
   KIRO_AGENT_CONFIG_ID,
   KIRO_AUTOPILOT_CONFIG_ID,
@@ -619,14 +623,34 @@ export const makeKiroAdapterV2Driver = (
   defaultConfig: (): KiroSettings => DEFAULT_KIRO_SETTINGS,
   create: Effect.fn("KiroAdapterV2Driver.create")(
     function* (input: ProviderAdapterDriverCreateInput<KiroSettings>) {
+      const host = yield* ProviderHost.ProviderHost;
       const hostEnvironment = yield* HostProcess.Environment;
+      const homeDirectory = yield* HostProcess.HomeDirectory;
+      const platform = yield* HostProcess.Platform;
+      const mergedEnv = yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment);
+      const baseEnv = withInAppProviderEnvironment(host.paths.baseDir, mergedEnv);
       const selfInvocation = yield* resolveSelfInvocation();
       const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
       const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
+      const liveSettings: KiroSettings = {
+        ...input.config,
+        enabled: input.enabled,
+        get binaryPath() {
+          return resolveEffectiveProviderBinary({
+            configuredPath: input.config.binaryPath,
+            defaultCommand: "kiro-cli",
+            cliId: "kiro",
+            baseDir: host.paths.baseDir,
+            env: baseEnv,
+            homeDirectory,
+            platform,
+          });
+        },
+      };
       return yield* makeKiroAdapterV2({
         instanceId: input.instanceId,
-        settings: { ...input.config, enabled: input.enabled },
-        environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
+        settings: liveSettings,
+        environment: baseEnv,
         selfInvocation,
         defaultModel,
         nativeLogging: (threadId) =>

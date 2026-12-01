@@ -75,7 +75,8 @@ function ManagedCliInstallActions({
   const active =
     state?.phase === "downloading" || state?.phase === "extracting" || state?.phase === "verifying";
   const usingExistingCli =
-    !state?.installedVersion && Boolean(provider?.installed && !provider.statusCheckPending);
+    !state?.installedVersion &&
+    Boolean(state?.source === "local" || (provider?.installed && provider.version !== null));
 
   const status =
     query.error ??

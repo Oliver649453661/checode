@@ -1,4 +1,4 @@
-/* oxlint-disable shadcn/no-raw-colors, shadcn/no-arbitrary-values -- CheCode locked 2A brand icon artwork requires exact original V4 coordinates and color stops */
+/* oxlint-disable shadcn/no-raw-colors -- CheCode locked 2A brand icon artwork requires exact original V4 coordinates and color stops */
 import { useId } from "react";
 
 import { cn } from "../lib/utils";

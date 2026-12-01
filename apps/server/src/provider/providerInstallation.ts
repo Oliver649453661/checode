@@ -81,7 +81,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     recipeControllers.set(driver, created);
     return created;
   });
-  let accountCheckOperation: string | undefined;
+  const watchedOperations = new Set<string>();
 
   const readEntries = Effect.fn("ProviderInstallation.readEntries")(function* (
     instanceId: ProviderInstanceId,
@@ -191,12 +191,13 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
   const start = Effect.fn("ProviderInstallation.start")(function* (input: ProviderSetupInput) {
     const { installation, driver } = yield* requireInstance(input.instanceId, "install", true);
     const started = yield* installation.start.pipe(Effect.mapError(failure(input.instanceId)));
-    if (started.operationId !== null && accountCheckOperation !== started.operationId) {
-      accountCheckOperation = started.operationId;
+    const opId = started.operationId;
+    if (opId !== null && !watchedOperations.has(opId)) {
+      watchedOperations.add(opId);
       yield* installation.changes.pipe(
         Stream.filter(
           (state) =>
-            state.operationId !== started.operationId ||
+            state.operationId !== opId ||
             state.phase === "succeeded" ||
             state.phase === "failed" ||
             state.phase === "cancelled",
@@ -204,12 +205,13 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
         Stream.runHead,
         Effect.flatMap((result) =>
           Option.isSome(result) &&
-          result.value.operationId === started.operationId &&
+          result.value.operationId === opId &&
           result.value.phase === "succeeded"
             ? refreshManagedDriverInstances(input.instanceId, driver)
             : Effect.void,
         ),
         Effect.ignore({ log: true }),
+        Effect.ensuring(Effect.sync(() => watchedOperations.delete(opId))),
         Effect.forkIn(scope),
       );
     }

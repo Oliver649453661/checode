@@ -1440,10 +1440,10 @@ function ProviderInstanceRow({
             key={`${environmentId}:${instanceId}:managed-cli`}
             cliLabel={
               driver === "claudeAgent"
-                ? "Claude Code CLI"
+                ? gt("Claude Code CLI")
                 : driver === "kiro"
-                  ? "Kiro CLI"
-                  : "OpenCode CLI"
+                  ? gt("Kiro CLI")
+                  : gt("OpenCode CLI")
             }
             environmentId={environmentId}
             environmentLabel={environmentLabel}

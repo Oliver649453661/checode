@@ -87,8 +87,8 @@ export const ComposerEffortCapsule = memo(function ComposerEffortCapsule(props: 
   display: EffortDisplay;
   disabled?: boolean;
 }) {
-  const { descriptor, choices, visibility } = props.state;
-  const traits = useTraitsSelection(props.traits, visibility);
+  const { descriptor, choices } = props.state;
+  const traits = useTraitsSelection(props.traits);
   const appearance = useRenderedAppearance();
   const [dragState, setDragState] = useState<{ pointerId: number; ratio: number } | null>(null);
 
