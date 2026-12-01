@@ -414,6 +414,7 @@ jobs:
         run: |
           set -euo pipefail
           output="$(npx alchemy state read CheCodeRelay/prod/output --backend cloudflare --log-level error --no-input | sed -n '/^{/,$p')"
+          test -n "$output" || { echo "Relay stack output is missing JSON" >&2; exit 1; }
           field() {
             jq -er --arg key "$1" '.[$key] | if type == "object" then .__redacted__ else . end | select(. != null and . != "")' <<<"$output" \
               || { echo "Relay stack output is missing $1" >&2; exit 1; }

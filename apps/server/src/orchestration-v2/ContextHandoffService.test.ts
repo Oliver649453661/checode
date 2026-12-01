@@ -677,5 +677,70 @@ it.layer(layerTest)(
           assert.isTrue(providerHandoff.summaryText.isWellFormed());
         }),
     );
+
+    it.effect(
+      "dynamically expands per-item budget for sparse large code blocks and slices oversized newest items instead of dropping to empty",
+      () =>
+        Effect.gen(function* () {
+          const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+          const now = DateTime.makeUnsafe("2026-01-03T00:00:00.000Z");
+          const sourceThreadId = ThreadId.make("thread:sparse-src");
+          const targetThreadId = ThreadId.make("thread:sparse-dst");
+
+          // 1. Two items where the assistant reply has ~5,500 chars (> old fixed 1,600 cap, well within 16k)
+          const largeCodeBlock = [
+            "完整事务状态机代码：",
+            "```ts",
+            ...Array.from(
+              { length: 95 },
+              (_, idx) => `export const step_${idx} = "state_transition_${idx}";`,
+            ),
+            "export const FINAL_TAIL_SENTINEL = true;",
+            "```",
+          ].join("\n");
+
+          const sparseFork = yield* service.prepareForkDelta({
+            sourceThreadId,
+            targetThreadId,
+            targetRunId: RunId.make("run:sparse-merge"),
+            transferId: ContextTransferId.make("transfer:sparse"),
+            fromProviderThreadIds: [ProviderThreadId.make("pt:1")],
+            toProviderThreadId: ProviderThreadId.make("pt:2"),
+            fromProviderInstanceId: ProviderInstanceId.make("claude"),
+            toProviderInstanceId: ProviderInstanceId.make("codex"),
+            coveredRunOrdinals: { from: 1, to: 1 },
+            deltaItems: [
+              importedItem({
+                role: "user",
+                id: "sparse-goal",
+                text: "请输出完整状态机实现",
+                ordinal: 1,
+              }),
+              importedItem({
+                role: "assistant",
+                id: "sparse-code",
+                text: largeCodeBlock,
+                ordinal: 2,
+              }),
+            ],
+            createdAt: now,
+          });
+          assert.isAtMost(sparseFork.summaryText.length, 16_000);
+          assert.include(sparseFork.summaryText, "FINAL_TAIL_SENTINEL = true;");
+
+          // 2. Oversized 24k raw digest entry in makeSideChatContext is sliced cleanly and marked truncated (never dropped to empty)
+          const hugeRawDigest = `- Assistant: \`\`\`ts\n${"const payload = 42;\n".repeat(1_300)}\`\`\``;
+          const sideChat = ContextHandoffService.makeSideChatContext({
+            parentThreadId: sourceThreadId,
+            digest: [hugeRawDigest],
+          });
+          assert.isAtMost(sideChat.length, 16_000);
+          assert.include(sideChat, "Main thread activity since this side chat's starting point:");
+          assert.include(sideChat, "- Earlier items truncated.");
+          assert.include(sideChat, "const payload = 42;");
+          assert.equal((sideChat.match(/```/g) ?? []).length % 2, 0);
+          assert.isTrue(sideChat.isWellFormed());
+        }),
+    );
   },
 );

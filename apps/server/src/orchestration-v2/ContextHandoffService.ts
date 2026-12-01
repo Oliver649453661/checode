@@ -121,7 +121,10 @@ function sliceWellFormedPrefix(text: string, maxUnits: number): string {
  */
 function formatStructuredDeltaText(text: string, maxLength = 1_600): string {
   const normalizedNewlines = text.replace(/\r\n?/g, "\n").trim();
-  if (normalizedNewlines.length === 0) return "";
+  if (normalizedNewlines.length === 0 || maxLength <= 0) return "";
+  if (maxLength <= 4) {
+    return sliceWellFormedPrefix(normalizedNewlines, maxLength);
+  }
 
   const hasStructuredBlocks =
     normalizedNewlines.includes("```") ||
@@ -155,12 +158,44 @@ function formatStructuredDeltaText(text: string, maxLength = 1_600): string {
   }
 
   const reserve = 12;
-  let prefix = sliceWellFormedPrefix(formatted, Math.max(1, maxLength - reserve));
+  if (maxLength <= reserve + 4) {
+    return `${sliceWellFormedPrefix(formatted, Math.max(1, maxLength - 3))}...`;
+  }
+  const prefix = sliceWellFormedPrefix(formatted, Math.max(1, maxLength - reserve));
   const fenceCount = (prefix.match(/```/g) ?? []).length;
   if (fenceCount % 2 === 1) {
     return `${prefix.trimEnd()}\n...\n\`\`\``;
   }
   return `${prefix.trimEnd()}...`;
+}
+
+/**
+ * Scales the per-item summary cap dynamically based on total available characters and item count:
+ * - Few items (e.g. 1-4 large code blocks or diffs) receive up to 12,000 chars each instead of
+ *   truncating at 1,600 chars while 85% of the 16k budget sits unused.
+ * - Large histories naturally step back down to the 1,600-char floor so recent turns stay diverse.
+ */
+function computeDynamicItemCharBudget(availableChars: number, itemCount: number): number {
+  if (itemCount <= 0) return 1_600;
+  const share = Math.floor(availableChars / itemCount);
+  return Math.max(1_600, Math.min(12_000, share));
+}
+
+/**
+ * Ensures an oversized newest line (e.g. a 25k raw digest string or a single massive code block)
+ * is sliced cleanly to fit `maxChars` rather than being dropped to empty.
+ */
+function fitOversizedNewestLine(line: string, maxChars: number): string | null {
+  if (maxChars < 24) return null;
+  const prefixMatch = /^(- [A-Za-z0-9 ()_-]+:\s*)/.exec(line);
+  const bulletPrefix = prefixMatch?.[1] ?? "- ";
+  const body = prefixMatch ? line.slice(bulletPrefix.length) : line;
+  const bodyBudget = maxChars - bulletPrefix.length;
+  if (bodyBudget < 8) return null;
+  const formattedBody = formatStructuredDeltaText(body, bodyBudget);
+  if (formattedBody.length === 0) return null;
+  const combined = `${bulletPrefix}${formattedBody}`;
+  return combined.length <= maxChars ? combined : sliceWellFormedPrefix(combined, maxChars);
 }
 
 export function visibleDeltaRunOrdinals(
@@ -276,14 +311,15 @@ export const readForkHistoryItems = Effect.fn(
   return [...(yield* readInheritedHandoffItems(projectionStore, source.thread)), ...own.items];
 });
 
-function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
+function summarizeDeltaItem(item: OrchestrationV2TurnItem, itemCharBudget = 1_600): string | null {
+  const secondaryBudget = Math.max(800, Math.floor(itemCharBudget * 0.75));
   switch (item.type) {
     case "user_message":
-      return `- User: ${formatStructuredDeltaText(item.text)}`;
+      return `- User: ${formatStructuredDeltaText(item.text, itemCharBudget)}`;
     case "assistant_message":
-      return `- Assistant: ${formatStructuredDeltaText(item.text)}`;
+      return `- Assistant: ${formatStructuredDeltaText(item.text, itemCharBudget)}`;
     case "proposed_plan":
-      return `- Proposed plan: ${formatStructuredDeltaText(item.markdown, 2_000)}`;
+      return `- Proposed plan: ${formatStructuredDeltaText(item.markdown, Math.max(2_000, itemCharBudget))}`;
     case "command_execution": {
       const statusSuffix =
         item.exitCode !== undefined && item.exitCode !== 0
@@ -291,19 +327,19 @@ function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
           : item.outputIndicatesFailure
             ? " (failed)"
             : "";
-      return `- Command${statusSuffix}: ${formatStructuredDeltaText(item.input, 800)}`;
+      return `- Command${statusSuffix}: ${formatStructuredDeltaText(item.input, secondaryBudget)}`;
     }
     case "file_change":
       return `- File change: ${formatStructuredDeltaText(
         item.changes?.length ? item.changes.map((change) => change.path).join(", ") : item.fileName,
-        800,
+        secondaryBudget,
       )}`;
     case "error":
-      return `- Error (${item.failure.class}): ${formatStructuredDeltaText(item.failure.message, 800)}`;
+      return `- Error (${item.failure.class}): ${formatStructuredDeltaText(item.failure.message, secondaryBudget)}`;
     case "checkpoint":
       return `- Checkpoint: ${item.files.length} files`;
     case "handoff":
-      return `- Handoff: ${formatStructuredDeltaText(item.summary ?? item.strategy, 800)}`;
+      return `- Handoff: ${formatStructuredDeltaText(item.summary ?? item.strategy, secondaryBudget)}`;
     default:
       return null;
   }
@@ -339,11 +375,22 @@ function makeForkDeltaSummary(input: {
   const anchorReserve = anchorLine !== null ? anchorLine.length + 1 : 0;
   let remaining =
     FORK_DELTA_SUMMARY_MAX_CHARS - [...headerLines, truncated].join("\n").length - anchorReserve;
+  const itemCharBudget = computeDynamicItemCharBudget(remaining, input.deltaItems.length);
 
   for (let index = input.deltaItems.length - 1; index >= 0; index--) {
-    const line = summarizeDeltaItem(input.deltaItems[index]!);
+    const line = summarizeDeltaItem(input.deltaItems[index]!, itemCharBudget);
     if (line === null) continue;
     if (line.length + 1 > remaining) {
+      if (kept.length === 0) {
+        const fitted = fitOversizedNewestLine(line, remaining - 1);
+        if (fitted !== null) {
+          if (index === firstUserIndex) {
+            includedFirstUser = true;
+          }
+          kept.unshift(fitted);
+          remaining -= fitted.length + 1;
+        }
+      }
       omitted = true;
       break;
     }
@@ -383,11 +430,20 @@ export function makeSideChatContext(input: {
   // The cap covers the whole block, so the fixed lines are reserved before any digest line.
   let remaining =
     SIDE_CHAT_CONTEXT_MAX_CHARS - [framing, "", header, truncated, "", footer].join("\n").length;
+  const itemCharBudget = computeDynamicItemCharBudget(remaining, input.digest.length);
+
   for (let index = input.digest.length - 1; index >= 0; index--) {
     const item = input.digest[index]!;
-    const line = typeof item === "string" ? item : summarizeDeltaItem(item);
+    const line = typeof item === "string" ? item : summarizeDeltaItem(item, itemCharBudget);
     if (line === null) continue;
     if (line.length + 1 > remaining) {
+      if (kept.length === 0) {
+        const fitted = fitOversizedNewestLine(line, remaining - 1);
+        if (fitted !== null) {
+          kept.unshift(fitted);
+          remaining -= fitted.length + 1;
+        }
+      }
       omitted = true;
       break;
     }
@@ -396,7 +452,9 @@ export function makeSideChatContext(input: {
   }
   return [
     framing,
-    ...(kept.length === 0 ? [] : ["", header, ...(omitted ? [truncated] : []), ...kept]),
+    ...(kept.length === 0 && !omitted
+      ? []
+      : ["", header, ...(omitted ? [truncated] : []), ...kept]),
     "",
     footer,
   ].join("\n");

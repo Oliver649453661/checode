@@ -22,7 +22,7 @@ NodeTest.describe("audit-independence", () => {
   });
 
   NodeTest.it(
-    "flags Tier-1 forbidden paths, Tier-1 SaaS tokens, Tier-2 brand leaks, and Tier-3 integrity regressions",
+    "flags case-insensitive Tier-1/Tier-2 tokens, unallowlisted deps files, and Tier-3 SHA-256 tampering",
     () => {
       const fixture = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "checode-audit-test-"));
       try {
@@ -40,9 +40,15 @@ NodeTest.describe("audit-independence", () => {
         writeFixtureFile(
           fixture,
           "apps/web/src/leak.ts",
-          'export const url = "https://clerk.t3.codes";\n',
+          'export const envName = "t3code_api_token"; export const saas = "chechat";\n',
         );
-        writeFixtureFile(fixture, "docs/user/brand.md", "Welcome to T3 Code!\n");
+        writeFixtureFile(fixture, "docs/user/brand.md", "Forked from pingdotgg / t3 code!\n");
+        writeFixtureFile(fixture, "apps/web/deps/rogue-package-1.0.0.tgz", Buffer.from("rogue"));
+        writeFixtureFile(
+          fixture,
+          "apps/mobile/deps/sneaky.ts",
+          'export const hidden = "t3code";\n',
+        );
 
         const tracked = [
           "LICENSE",
@@ -50,6 +56,8 @@ NodeTest.describe("audit-independence", () => {
           ".task-cache.json",
           "apps/web/src/leak.ts",
           "docs/user/brand.md",
+          "apps/web/deps/rogue-package-1.0.0.tgz",
+          "apps/mobile/deps/sneaky.ts",
         ];
         const findings = auditRepository(fixture, tracked);
         const tiers = new Set(findings.map((item) => item.tier));
@@ -58,6 +66,14 @@ NodeTest.describe("audit-independence", () => {
         NodeAssert.ok(tiers.has("tier1-token"));
         NodeAssert.ok(tiers.has("tier2-brand"));
         NodeAssert.ok(tiers.has("tier3-integrity"));
+        NodeAssert.ok(
+          findings.some((item) => item.file === "apps/web/deps/rogue-package-1.0.0.tgz"),
+        );
+        NodeAssert.ok(
+          findings.some(
+            (item) => item.file === "apps/mobile/deps/sneaky.ts" && item.tier === "tier2-brand",
+          ),
+        );
       } finally {
         NodeFS.rmSync(fixture, { recursive: true, force: true });
       }
