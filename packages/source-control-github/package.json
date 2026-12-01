@@ -1,6 +1,8 @@
 {
   "name": "@cheche/source-control-github",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     "./shared/definition": {
@@ -18,21 +20,19 @@
     "generate": "graphqlgen"
   },
   "dependencies": {
-    "@effect/platform-node": "catalog:",
     "@cheche/contracts": "workspace:*",
     "@cheche/provider-core": "workspace:*",
     "@cheche/shared": "workspace:*",
     "@cheche/source-control-core": "workspace:*",
+    "@effect/platform-node": "catalog:",
     "effect": "catalog:",
     "yaml": "catalog:"
   },
   "devDependencies": {
+    "@cheche/source-control-testing": "workspace:*",
     "@effect/graphql-generator": "catalog:",
     "@effect/vitest": "catalog:",
-    "@cheche/source-control-testing": "workspace:*",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

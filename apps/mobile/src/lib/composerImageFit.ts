@@ -3,10 +3,7 @@ import {
   downscalableImageMimeType,
   fitImageAttachmentSize,
 } from "@cheche/client-runtime/image-attachment-size";
-import {
-  IMAGE_DIMENSIONS_HEADER_BYTES,
-  readImageDimensions,
-} from "@cheche/shared/imageDimensions";
+import { IMAGE_DIMENSIONS_HEADER_BYTES, readImageDimensions } from "@cheche/shared/imageDimensions";
 import { estimateBase64ByteSize } from "./base64";
 
 const PHOTO_JPEG_QUALITY = 0.85;

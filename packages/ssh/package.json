@@ -1,6 +1,8 @@
 {
   "name": "@cheche/ssh",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     "./auth": {
@@ -38,7 +40,5 @@
     "@effect/vitest": "catalog:",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

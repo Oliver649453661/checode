@@ -1,6 +1,8 @@
 {
   "name": "@cheche/oxlint-plugin-checode",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "scripts": {
     "typecheck": "effect-tsgo tsrs --noEmit",
@@ -14,7 +16,5 @@
     "@effect/platform-node": "catalog:",
     "@effect/vitest": "catalog:",
     "vite-plus": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

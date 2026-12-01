@@ -10,7 +10,10 @@ const hostPlatform = (): NodeJS.Platform => NodeOS.platform();
 export async function discoverAgent(options: {
   name: string;
   kind: ExecutableKind;
-  homeBin: (env: NodeJS.ProcessEnv, platform?: NodeJS.Platform) => string | readonly string[] | undefined;
+  homeBin: (
+    env: NodeJS.ProcessEnv,
+    platform?: NodeJS.Platform,
+  ) => string | readonly string[] | undefined;
   env: NodeJS.ProcessEnv;
   runtime: LifecycleRuntime;
   platform?: NodeJS.Platform | undefined;

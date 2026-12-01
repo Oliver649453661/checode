@@ -2,6 +2,8 @@
   "name": "@cheche/mobile-source-text",
   "version": "0.0.0",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "files": [
     "ios",
     "src",
@@ -31,7 +33,5 @@
     "outputDir": {
       "ios": "ios/generated"
     }
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

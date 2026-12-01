@@ -1622,7 +1622,10 @@ describe("AcpRegistryAdapterV2", () => {
       const expectedAgyStdio = [
         {
           ...agyStdio[0],
-          env: [...agyStdio[0]!.env, { name: "Che_ACP_MCP_TOOL_EXPOSURE", value: "deferred-proxy" }],
+          env: [
+            ...agyStdio[0]!.env,
+            { name: "Che_ACP_MCP_TOOL_EXPOSURE", value: "deferred-proxy" },
+          ],
         },
       ];
       assert.deepEqual(

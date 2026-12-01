@@ -2,10 +2,10 @@
   "name": "@cheche/mobile-highlights-native",
   "version": "0.0.0",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "types": "./src/CheHighlights.nitro.ts",
   "peerDependencies": {
     "react-native-nitro-modules": "*"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

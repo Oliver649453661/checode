@@ -1,6 +1,8 @@
 {
   "name": "checode-relay",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "scripts": {
     "deploy": "alchemy deploy",
@@ -16,15 +18,15 @@
     "@alchemy.run/cloudflare": "catalog:",
     "@alchemy.run/drizzle": "catalog:",
     "@alchemy.run/planetscale": "catalog:",
+    "@cheche/client-runtime": "workspace:*",
+    "@cheche/contracts": "workspace:*",
+    "@cheche/shared": "workspace:*",
     "@clerk/backend": "catalog:",
     "@distilled.cloud/cloudflare": "catalog:",
     "@effect/sql-pg": "catalog:",
     "@effect/sql-sqlite-do": "catalog:",
     "@noble/curves": "catalog:",
     "@noble/hashes": "catalog:",
-    "@cheche/client-runtime": "workspace:*",
-    "@cheche/contracts": "workspace:*",
-    "@cheche/shared": "workspace:*",
     "alchemy": "catalog:",
     "drizzle-orm": "1.0.0-rc.5",
     "effect": "catalog:"
@@ -39,7 +41,5 @@
     "drizzle-kit": "1.0.0-rc.5",
     "vite": "catalog:",
     "vite-plus": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

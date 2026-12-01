@@ -78,7 +78,8 @@ async function download(url, file) {
 async function install(dir, key) {
   const archive = `che-${version}-${key}.${process.platform === "win32" ? "zip" : "tar.gz"}`;
   const base = (
-    process.env.CHECODE_RELEASE_BASE_URL || "https://github.com/Oliver649453661/checode/releases/download"
+    process.env.CHECODE_RELEASE_BASE_URL ||
+    "https://github.com/Oliver649453661/checode/releases/download"
   ).replace(/\/+$/, "");
   const sums = await (await get(`${base}/v${version}/SHA256SUMS`)).text();
   const expected = /^([0-9a-f]{64})\s+\*?(.+)$/im;

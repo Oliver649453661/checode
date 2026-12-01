@@ -159,10 +159,14 @@ describe("newTaskFilteredProject", () => {
 
 describe("resolveEnvironmentProjectMatch", () => {
   it("follows the same repository onto the target machine", () => {
-    const selected = makeProject("checode", "mac", { repositoryKey: "github.com/Oliver649453661/checode" });
+    const selected = makeProject("checode", "mac", {
+      repositoryKey: "github.com/Oliver649453661/checode",
+    });
     const target = [
       makeProject("other", "server", { repositoryKey: "github.com/cheche/other" }),
-      makeProject("checode-clone", "server", { repositoryKey: "github.com/Oliver649453661/checode" }),
+      makeProject("checode-clone", "server", {
+        repositoryKey: "github.com/Oliver649453661/checode",
+      }),
     ];
     expect(resolveEnvironmentProjectMatch(target, selected)).toBe(target[1]);
     expect(isSameRepository(target[1]!, selected)).toBe(true);

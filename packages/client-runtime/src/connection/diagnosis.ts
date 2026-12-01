@@ -217,7 +217,9 @@ function steps(
     case "not_linked":
       return [
         resolve(
-          msg("Check that this device is signed in to the same Cheche Connect account as the host."),
+          msg(
+            "Check that this device is signed in to the same Cheche Connect account as the host.",
+          ),
         ),
         resolve(
           msg("On {host}, open Settings > Sharing & access and turn Cheche Connect on.", { host }),

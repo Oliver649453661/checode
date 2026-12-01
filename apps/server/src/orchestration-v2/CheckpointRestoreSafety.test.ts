@@ -331,7 +331,9 @@ it.effect.each([
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const worktreePath = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-restore-child-" });
+    const worktreePath = yield* fileSystem.makeTempDirectoryScoped({
+      prefix: "che-restore-child-",
+    });
     const parentId = ThreadId.make("restore-parent");
     const childId = ThreadId.make("restore-child");
     const ancestorId = ThreadId.make("restore-ancestor");

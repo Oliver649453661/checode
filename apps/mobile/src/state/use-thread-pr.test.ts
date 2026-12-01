@@ -76,7 +76,11 @@ describe("resolveThreadPrSource compatibility", () => {
     number: 1,
     url: "https://github.com/Oliver649453661/checode/pull/1",
   };
-  const branchRef = { ...legacyRef, number: 2, url: "https://github.com/Oliver649453661/checode/pull/2" };
+  const branchRef = {
+    ...legacyRef,
+    number: 2,
+    url: "https://github.com/Oliver649453661/checode/pull/2",
+  };
 
   it("polls the stored reference before the server config loads", () => {
     expect(
@@ -144,7 +148,11 @@ describe("knownPullRequestSummary", () => {
       updatedAt: "2026-09-09T00:00:00.000Z",
     };
     const lookup = (host: string, number: number, summaries = [listed]) =>
-      knownPullRequestSummary({ host, repository: "Oliver649453661/checode", number }, threads, summaries);
+      knownPullRequestSummary(
+        { host, repository: "Oliver649453661/checode", number },
+        threads,
+        summaries,
+      );
 
     expect(lookup("github.com", 7, [])?.title).toBe("Change 7");
     expect(lookup("github.com", 7)?.title).toBe("Listed title");

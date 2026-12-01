@@ -4704,7 +4704,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           model: turnInput.modelSelection.model,
           runtimePolicy: turnInput.runtimePolicy,
         }),
-        cheOrchestrationSystemPrompt(mcpAvailable, mcpSession?.capabilities?.has("device") === true),
+        cheOrchestrationSystemPrompt(
+          mcpAvailable,
+          mcpSession?.capabilities?.has("device") === true,
+        ),
         mcpAvailable
           ? "To wait for a background shell you started (tests, a build), call `che_background_wait` with its shell ID before you end your turn. Do not mark work you leave running, or PRs."
           : undefined,

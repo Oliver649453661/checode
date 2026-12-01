@@ -1,6 +1,8 @@
 {
   "name": "@cheche/provider-cursor",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     "./client": {
@@ -53,21 +55,19 @@
     "test": "vp test run --config ../../vite.config.ts --dir ."
   },
   "dependencies": {
-    "@cursor/sdk": "1.5.2",
     "@cheche/contracts": "workspace:*",
     "@cheche/provider-core": "workspace:*",
     "@cheche/shared": "workspace:*",
+    "@cursor/sdk": "1.5.2",
     "effect": "catalog:",
     "jsonc-parser": "3.3.1",
     "yaml": "catalog:"
   },
   "devDependencies": {
+    "@cheche/provider-testing": "workspace:*",
     "@effect/platform-node": "catalog:",
     "@effect/vitest": "catalog:",
-    "@cheche/provider-testing": "workspace:*",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

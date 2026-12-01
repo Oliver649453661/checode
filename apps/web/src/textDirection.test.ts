@@ -88,7 +88,11 @@ describe("markdownProseDirection", () => {
       "שלום, הנה השגיאה:\n```\nError: cannot find module react dom client",
       "rtl",
     ],
-    ["Hebrew around a URL", "ראה https://github.com/Oliver649453661/checode/pull/24050 לפני", "rtl"],
+    [
+      "Hebrew around a URL",
+      "ראה https://github.com/Oliver649453661/checode/pull/24050 לפני",
+      "rtl",
+    ],
     ["Hebrew after an uppercase URL scheme", "HTTP://example.org שלום", "rtl"],
     ["Hebrew immediately after an angle autolink", "<https://example.org>שלום", "rtl"],
     ["English around inline code", "Should I edit `useMemo` or keep it?", "ltr"],

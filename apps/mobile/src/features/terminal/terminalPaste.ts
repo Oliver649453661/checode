@@ -1,8 +1,4 @@
-import {
-  chunkTerminalWrite,
-  terminalWritePhase,
-  type TerminalWriteInput,
-} from "@cheche/contracts";
+import { chunkTerminalWrite, terminalWritePhase, type TerminalWriteInput } from "@cheche/contracts";
 
 import { encodeTerminalPaste } from "./terminalInput";
 

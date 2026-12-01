@@ -1,6 +1,8 @@
 {
   "name": "@cheche/issue-tracker-linear",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     "./shared/issueUrl": {
@@ -27,7 +29,5 @@
     "@effect/vitest": "catalog:",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

@@ -1,6 +1,8 @@
 {
   "name": "@cheche/provider-testing",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     "./fakeCli": {
@@ -29,17 +31,15 @@
     "typecheck": "effect-tsgo tsrs --noEmit"
   },
   "dependencies": {
-    "@effect/platform-node": "catalog:",
     "@cheche/contracts": "workspace:*",
     "@cheche/provider-core": "workspace:*",
     "@cheche/shared": "workspace:*",
+    "@effect/platform-node": "catalog:",
     "effect": "catalog:"
   },
   "devDependencies": {
     "@effect/vitest": "catalog:",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

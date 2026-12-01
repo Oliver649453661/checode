@@ -3070,7 +3070,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
             );
             if (options.baseDir !== undefined) {
               if (platform === "win32") {
-                Object.assign(terminalEnv, applyDataHomeTempEnvironment(options.baseDir, terminalEnv));
+                Object.assign(
+                  terminalEnv,
+                  applyDataHomeTempEnvironment(options.baseDir, terminalEnv),
+                );
               }
             }
             if (options.managedProviderShimsDir !== undefined) {

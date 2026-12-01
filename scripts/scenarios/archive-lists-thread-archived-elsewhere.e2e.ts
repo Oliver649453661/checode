@@ -97,7 +97,11 @@ test(
     try {
       await runPromise(settings.apply);
       const project = await che.project("demo");
-      const thread = await che.thread({ project, title: "Archived elsewhere", messages: ["first"] });
+      const thread = await che.thread({
+        project,
+        title: "Archived elsewhere",
+        messages: ["first"],
+      });
       await che.open("/settings/archived");
       await expect(screen.getByText("No archived threads")).toBeVisible();
 

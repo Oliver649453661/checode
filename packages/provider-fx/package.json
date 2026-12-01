@@ -1,6 +1,8 @@
 {
   "name": "@cheche/provider-fx",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     "./client": {
@@ -32,13 +34,11 @@
     "effect": "catalog:"
   },
   "devDependencies": {
+    "@cheche/provider-testing": "workspace:*",
     "@effect/platform-node": "catalog:",
     "@effect/vitest": "catalog:",
-    "@cheche/provider-testing": "workspace:*",
     "@types/node": "catalog:",
     "effect-acp": "workspace:*",
     "vite-plus": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

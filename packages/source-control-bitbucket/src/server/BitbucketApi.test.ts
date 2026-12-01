@@ -311,7 +311,10 @@ it.effect.each([false, true])(
       response: () =>
         Response.json({
           ...bitbucketPullRequest,
-          source: { ...bitbucketPullRequest.source, repository: { full_name: "Oliver649453661/checode" } },
+          source: {
+            ...bitbucketPullRequest.source,
+            repository: { full_name: "Oliver649453661/checode" },
+          },
         }),
     });
     return Effect.gen(function* () {
@@ -479,7 +482,10 @@ it.effect("prefers an explicit repository and uses context when the repository i
       remoteName: "origin",
       remoteUrl: "alice+ci@bitbucket.org:another/context.git",
     };
-    for (const repository of ["Oliver649453661/checode", "https://bitbucket.org/Oliver649453661/checode.git"]) {
+    for (const repository of [
+      "Oliver649453661/checode",
+      "https://bitbucket.org/Oliver649453661/checode.git",
+    ]) {
       yield* bitbucket.getRepositoryCloneUrls({ cwd: "/repo", context, repository });
     }
     yield* bitbucket.getDefaultBranch({ cwd: "/repo", context });

@@ -1,8 +1,4 @@
-import type {
-  EnvironmentId,
-  IssueTrackerConnectionList,
-  ScopedThreadRef,
-} from "@cheche/contracts";
+import type { EnvironmentId, IssueTrackerConnectionList, ScopedThreadRef } from "@cheche/contracts";
 import { resolveIssueLinkTarget } from "@cheche/client-runtime/issue-links";
 import { useNavigate } from "@tanstack/react-router";
 import type { MouseEvent } from "react";

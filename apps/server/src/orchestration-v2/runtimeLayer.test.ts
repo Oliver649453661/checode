@@ -4295,7 +4295,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       );
       // A branch that moved on to a new pull request does not drag the old one along.
       assert.deepEqual(
-        yield* linkedNumbers("repository-pr-same", { repository: "Oliver649453661/checode", number: 2 }),
+        yield* linkedNumbers("repository-pr-same", {
+          repository: "Oliver649453661/checode",
+          number: 2,
+        }),
         ["Oliver649453661/checode#2"],
       );
     }),
@@ -4335,7 +4338,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const linked = yield* orchestrator.getThreadShell(threadId);
       assert.deepEqual(
         linked?.pullRequests?.map(({ host, repository, number }) => ({ host, repository, number })),
-        [1, 2].map((number) => ({ host: "github.com", repository: "Oliver649453661/checode", number })),
+        [1, 2].map((number) => ({
+          host: "github.com",
+          repository: "Oliver649453661/checode",
+          number,
+        })),
       );
       yield* orchestrator.dispatch({
         type: "thread.pull-request.unlink",
@@ -4689,7 +4696,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           ...key,
           number,
           watching: true,
-          link: { url: `https://github.com/Oliver649453661/checode/pull/${number}`, source: "agent" },
+          link: {
+            url: `https://github.com/Oliver649453661/checode/pull/${number}`,
+            source: "agent",
+          },
         });
       }
       const before = yield* orchestrator.getThreadShell(threadId);
@@ -4904,7 +4914,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         repository: "Oliver649453661/checode",
         number: 7,
         watching: true,
-        link: { url: "https://github.com/Oliver649453661/checode/pull/7", source: "agent" as const },
+        link: {
+          url: "https://github.com/Oliver649453661/checode/pull/7",
+          source: "agent" as const,
+        },
       };
       const watched = Effect.map(
         orchestrator.getThreadShell(threadId),
@@ -5250,7 +5263,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             repository: "Oliver649453661/checode",
             number,
             watching: true,
-            link: { url: `https://github.com/Oliver649453661/checode/pull/${number}`, source: "agent" },
+            link: {
+              url: `https://github.com/Oliver649453661/checode/pull/${number}`,
+              source: "agent",
+            },
           });
         }
 
@@ -5972,7 +5988,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             repository: "Oliver649453661/checode",
             number,
             watching: true,
-            link: { url: `https://github.com/Oliver649453661/checode/pull/${number}`, source: "agent" },
+            link: {
+              url: `https://github.com/Oliver649453661/checode/pull/${number}`,
+              source: "agent",
+            },
           });
         }
         if (busy) {
@@ -6099,7 +6118,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             repository: "Oliver649453661/checode",
             number,
             watching: true,
-            link: { url: `https://github.com/Oliver649453661/checode/pull/${number}`, source: "agent" },
+            link: {
+              url: `https://github.com/Oliver649453661/checode/pull/${number}`,
+              source: "agent",
+            },
           });
         }
 
@@ -7890,7 +7912,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           repository: "Oliver649453661/checode",
           number,
           watching: true,
-          link: { url: `https://github.com/Oliver649453661/checode/pull/${number}`, source: "agent" },
+          link: {
+            url: `https://github.com/Oliver649453661/checode/pull/${number}`,
+            source: "agent",
+          },
         });
       }
       const at = "2026-10-02T12:00:00.000Z";

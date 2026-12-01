@@ -1,8 +1,6 @@
 {
   "defaultLocale": "en",
-  "locales": [
-    "zh"
-  ],
+  "locales": ["zh"],
   "src": [
     "src/**/*.{ts,tsx}",
     "../../packages/client-runtime/src/**/*.{ts,tsx}",

@@ -646,10 +646,14 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
             ),
           );
         }
-        if (request.url === "https://api.github.com/repos/Oliver649453661/checode/releases/assets/101") {
+        if (
+          request.url === "https://api.github.com/repos/Oliver649453661/checode/releases/assets/101"
+        ) {
           return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(checksums)));
         }
-        if (request.url === "https://api.github.com/repos/Oliver649453661/checode/releases/assets/102") {
+        if (
+          request.url === "https://api.github.com/repos/Oliver649453661/checode/releases/assets/102"
+        ) {
           return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(archiveBytes)));
         }
         return Effect.die(`unexpected url ${request.url}`);
@@ -719,7 +723,9 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
 
 it("isVersionExecutable accepts only <version>/che, never another drive or program", () => {
   const win32 = NodePath.win32 as unknown as Path.Path;
-  assert.isTrue(isVersionExecutable(win32, "C:\\che\\versions", "C:\\che\\versions\\1.0.0\\che.exe"));
+  assert.isTrue(
+    isVersionExecutable(win32, "C:\\che\\versions", "C:\\che\\versions\\1.0.0\\che.exe"),
+  );
   assert.isFalse(isVersionExecutable(win32, "C:\\che\\versions", "D:\\che.exe"));
   assert.isFalse(
     isVersionExecutable(win32, "C:\\che\\versions", "C:\\che\\versions\\1.0.0\\node.exe"),

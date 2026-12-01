@@ -1,6 +1,8 @@
 {
   "name": "@cheche/source-control-testing",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     "./fakeSourceControlDriver": {
@@ -16,15 +18,13 @@
     "typecheck": "effect-tsgo tsrs --noEmit"
   },
   "dependencies": {
-    "@effect/platform-node": "catalog:",
     "@cheche/contracts": "workspace:*",
     "@cheche/shared": "workspace:*",
     "@cheche/source-control-core": "workspace:*",
+    "@effect/platform-node": "catalog:",
     "effect": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

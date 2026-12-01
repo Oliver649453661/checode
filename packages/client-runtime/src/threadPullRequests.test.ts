@@ -480,7 +480,10 @@ describe("threadSearchPullRequests", () => {
       {
         number: 42,
         title: "Fix login crash",
-        references: ["Oliver649453661/checode#42", "https://github.com/Oliver649453661/checode/pull/42"],
+        references: [
+          "Oliver649453661/checode#42",
+          "https://github.com/Oliver649453661/checode/pull/42",
+        ],
       },
     ]);
   });

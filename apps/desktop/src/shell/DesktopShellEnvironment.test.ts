@@ -270,7 +270,10 @@ describe("DesktopShellEnvironment", () => {
     { platform: "darwin" as const, env: { PATH: "/usr/bin" }, expectedPath: "/usr/bin" },
     {
       platform: "linux" as const,
-      env: { APPDIR: "/tmp/.mount_Che-Codnew123", PATH: ":/tmp/.mount_Che-Codold123/bin::/usr/bin:" },
+      env: {
+        APPDIR: "/tmp/.mount_Che-Codnew123",
+        PATH: ":/tmp/.mount_Che-Codold123/bin::/usr/bin:",
+      },
       expectedPath: "::/usr/bin:",
     },
     {

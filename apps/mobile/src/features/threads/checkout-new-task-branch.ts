@@ -1,9 +1,6 @@
 import type { EnvironmentProject } from "@cheche/client-runtime/state/shell";
 import type { VcsRef } from "@cheche/client-runtime/state/vcs";
-import {
-  type AtomCommandResult,
-  mapAtomCommandResult,
-} from "@cheche/client-runtime/state/runtime";
+import { type AtomCommandResult, mapAtomCommandResult } from "@cheche/client-runtime/state/runtime";
 import type {
   VcsListRefsInput,
   VcsListRefsResult,

@@ -43,10 +43,7 @@ import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
 import * as DesktopWslBackend from "../wsl/DesktopWslBackend.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
-import {
-  applyDataHomeTempEnvironment,
-  isNonSystemWindowsDrivePath,
-} from "@cheche/shared/DataHome";
+import { applyDataHomeTempEnvironment, isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { msg } from "gt-i18n";
 import { m } from "../i18n/messages.ts";

@@ -424,10 +424,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
 });
 
 it("rewrites only the named service.env keys and keeps the user's lines", () => {
-  const before = ["# my settings", "CHECODE_PORT=4000", "export CHECODE_LAN=0", "CHECODE_LAN=1", ""];
-  expect(upsertServiceEnv(before.join("\n"), { CHECODE_LAN: "true", CHECODE_HOST: undefined })).toBe(
-    ["# my settings", "CHECODE_PORT=4000", "CHECODE_LAN=true", ""].join("\n"),
-  );
+  const before = [
+    "# my settings",
+    "CHECODE_PORT=4000",
+    "export CHECODE_LAN=0",
+    "CHECODE_LAN=1",
+    "",
+  ];
+  expect(
+    upsertServiceEnv(before.join("\n"), { CHECODE_LAN: "true", CHECODE_HOST: undefined }),
+  ).toBe(["# my settings", "CHECODE_PORT=4000", "CHECODE_LAN=true", ""].join("\n"));
   expect(upsertServiceEnv("", { CHECODE_LAN: "false" })).toBe("CHECODE_LAN=false\n");
   expect(
     upsertServiceEnv('CHECODE_LAN="a\nb"\nCUSTOM="x\nCHECODE_LAN=y"\nCHECODE_LAN=true\n', {

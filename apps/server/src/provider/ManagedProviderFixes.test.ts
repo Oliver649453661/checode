@@ -81,9 +81,7 @@ describe("ManagedProviderFixes regression suite", () => {
     "preserves user-edited Windows shadow config.toml on repeated materializeCodexShadowHome runs",
     () =>
       Effect.gen(function* () {
-        const tmpRoot = NodeFS.mkdtempSync(
-          NodePath.join(NodeOS.tmpdir(), "che-codex-win-shadow-"),
-        );
+        const tmpRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-codex-win-shadow-"));
         try {
           const sharedHome = NodePath.join(tmpRoot, "shared-codex");
           const shadowHome = NodePath.join(tmpRoot, "shadow-codex");
@@ -245,7 +243,9 @@ describe("ManagedProviderFixes regression suite", () => {
           assert.equal(finalState.source, "managed");
           assert.equal(finalState.installedVersion, "2.1.999");
           assert.isTrue(finalState.canRemove);
-          assert.isTrue((finalState.executablePath ?? "").startsWith(NodePath.join(baseDir, "providers")));
+          assert.isTrue(
+            (finalState.executablePath ?? "").startsWith(NodePath.join(baseDir, "providers")),
+          );
           assert.isTrue(NodeFS.existsSync(NodePath.join(baseDir, "providers", "shims", "claude")));
 
           yield* controller.remove();

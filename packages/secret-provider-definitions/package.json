@@ -1,6 +1,8 @@
 {
   "name": "@cheche/secret-provider-definitions",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     "./registry": {
@@ -14,7 +16,5 @@
   "dependencies": {
     "@cheche/secret-provider-core": "workspace:*",
     "@cheche/secret-provider-onepassword": "workspace:*"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

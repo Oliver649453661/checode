@@ -37,7 +37,9 @@ describe("resolveCheMcpToolPresentation", () => {
     expect(
       resolveCheMcpToolPresentation("che-code-thread_opencode2-adapter_delegate_task")?.displayName,
     ).toBe("Delegate a child task");
-    expect(resolveCheMcpToolPresentation("che-code-thread_opencode2-adapter_not_a_tool")).toBeNull();
+    expect(
+      resolveCheMcpToolPresentation("che-code-thread_opencode2-adapter_not_a_tool"),
+    ).toBeNull();
   });
 });
 
@@ -46,9 +48,9 @@ describe("resolveCheMcpToolDefinition", () => {
     expect(
       resolveCheMcpToolDefinition("mcp__che-code__preview_act", { action: "type" })?.labels,
     ).toEqual(resolveCheMcpToolDefinition("preview_type")?.labels);
-    expect(resolveCheMcpToolDefinition("che_thread_transfer", { action: "fork" })?.displayName).toBe(
-      resolveCheMcpToolDefinition("che_thread_fork")?.displayName,
-    );
+    expect(
+      resolveCheMcpToolDefinition("che_thread_transfer", { action: "fork" })?.displayName,
+    ).toBe(resolveCheMcpToolDefinition("che_thread_fork")?.displayName);
     expect(resolveCheMcpToolDefinition("preview_act", { action: "unknown" })?.labels[2]).toBe(
       "Used",
     );

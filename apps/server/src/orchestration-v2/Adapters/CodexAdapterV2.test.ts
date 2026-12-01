@@ -285,7 +285,9 @@ describe("CodexAdapterV2 runtime policy", () => {
       assert.deepEqual((yield* build("approval-required")).sandboxPolicy, { type: "readOnly" });
       assert.deepEqual((yield* build("full-access")).sandboxPolicy, { type: "dangerFullAccess" });
       // The folder list reaches the model without CheCode's MCP tools.
-      assert.deepEqual(Object.keys(autoAcceptEdits.additionalContext ?? {}), ["che_code_workspace"]);
+      assert.deepEqual(Object.keys(autoAcceptEdits.additionalContext ?? {}), [
+        "che_code_workspace",
+      ]);
       assert.include(
         autoAcceptEdits.additionalContext?.["che_code_workspace"]?.value,
         "- api (Git repository): /work/api",
@@ -635,7 +637,8 @@ const CODEX_TEST_RUNTIME_POLICY = ProviderAdapter.ProviderAdapterV2RuntimePolicy
 });
 const Che_THREAD_ENV_KEY = "shell_environment_policy.set.CHECODE_THREAD_ID";
 const threadEnvOf = (params: unknown) =>
-  Predicate.hasProperty(params, "config") && Predicate.hasProperty(params.config, Che_THREAD_ENV_KEY)
+  Predicate.hasProperty(params, "config") &&
+  Predicate.hasProperty(params.config, Che_THREAD_ENV_KEY)
     ? params.config[Che_THREAD_ENV_KEY]
     : undefined;
 

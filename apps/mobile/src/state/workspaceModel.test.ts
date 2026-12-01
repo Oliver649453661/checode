@@ -2,10 +2,7 @@ import {
   EMPTY_SHELL_STATE,
   type EnvironmentShellSummary,
 } from "@cheche/client-runtime/state/shell";
-import {
-  BearerConnectionProfile,
-  BearerConnectionTarget,
-} from "@cheche/client-runtime/connection";
+import { BearerConnectionProfile, BearerConnectionTarget } from "@cheche/client-runtime/connection";
 import { EnvironmentId } from "@cheche/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";

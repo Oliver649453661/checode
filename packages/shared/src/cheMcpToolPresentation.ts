@@ -403,7 +403,10 @@ const Che_MCP_TOOLS: Readonly<Record<string, CheMcpToolDefinition>> = {
   che_thread_search: tool(["Search", "Searching", "Searched", "thread content"], "thread-search"),
   che_thread_transfers: tool(["Read", "Reading", "Read", "thread transfers"], "thread-transfers"),
   che_thread_organize: tool(["Organize", "Organizing", "Organized", "a thread"], "thread-organize"),
-  che_thread_update: tool(["Update", "Updating", "Updated", "Che thread metadata"], "thread-update"),
+  che_thread_update: tool(
+    ["Update", "Updating", "Updated", "Che thread metadata"],
+    "thread-update",
+  ),
   che_worktree_list: tool(["List", "Listing", "Listed", "workspace branches"], "worktree-list"),
   che_preview_list: tool(["List", "Listing", "Listed", "preview tabs"], "browser", "browser"),
   che_preview_close: tool(["Close", "Closing", "Closed", "a preview tab"], "browser", "browser"),
@@ -440,7 +443,10 @@ const Che_MCP_TOOLS: Readonly<Record<string, CheMcpToolDefinition>> = {
   ),
   che_project_list: tool(["List", "Listing", "Listed", "projects"], "project-list"),
   che_project_read: tool(["Read", "Reading", "Read", "a project"], "project-read"),
-  che_project_create: tool(["Register", "Registering", "Registered", "a project"], "project-create"),
+  che_project_create: tool(
+    ["Register", "Registering", "Registered", "a project"],
+    "project-create",
+  ),
   che_project_update: tool(["Update", "Updating", "Updated", "a project"], "project-update"),
   che_project_delete: tool(["Delete", "Deleting", "Deleted", "a project"], "project-delete"),
   che_project_clone: tool(["Clone", "Cloning", "Cloned", "a repository"], "project-clone"),
@@ -529,9 +535,11 @@ const ACTION_TOOLS: Readonly<Record<string, (action: string) => string | undefin
   che_queue: (action) => `che_queue_${action}`,
   che_pending_request: (action) => `che_pending_request_${action}`,
   che_thread_transfer: (action) =>
-    ({ fork: "che_thread_fork", merge_back: "che_thread_merge_back", status: "che_thread_transfers" })[
-      action
-    ],
+    ({
+      fork: "che_thread_fork",
+      merge_back: "che_thread_merge_back",
+      status: "che_thread_transfers",
+    })[action],
 };
 
 /** Pass the call's input so an action tool resolves to the labels and summary of its action. */

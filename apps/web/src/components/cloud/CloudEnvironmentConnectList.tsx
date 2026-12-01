@@ -182,9 +182,12 @@ export function CloudEnvironmentConnectRows({
           ? gt("Cheche Connect route added")
           : gt("Environment added"),
         description: savedWithoutRelay.has(environment.environmentId)
-          ? gt("{environment} falls back to Cheche Connect when its other routes are unreachable.", {
-              environment: environment.label,
-            })
+          ? gt(
+              "{environment} falls back to Cheche Connect when its other routes are unreachable.",
+              {
+                environment: environment.label,
+              },
+            )
           : gt("Connecting to {environment} through Cheche Connect.", {
               environment: environment.label,
             }),

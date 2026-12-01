@@ -49,10 +49,7 @@ import {
 } from "@cheche/contracts";
 import * as DateTime from "effect/DateTime";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
-import {
-  fromRunner,
-  decodeJsonReply,
-} from "@cheche/provider-core/server/textGenerationOperations";
+import { fromRunner, decodeJsonReply } from "@cheche/provider-core/server/textGenerationOperations";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -3114,9 +3111,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           updatedAt: "2026-03-01T10:00:00.000Z",
         });
         expect(listedSelectors(providerCalls).includes("upstream/effect-atom")).toBe(false);
-        expect(listedSelectors(providerCalls).includes("cheche:upstream/effect-atom")).toBe(
-          false,
-        );
+        expect(listedSelectors(providerCalls).includes("cheche:upstream/effect-atom")).toBe(false);
         expect(
           listedSelectors(providerCalls).includes("my-org/upstream:upstream/effect-atom"),
         ).toBe(false);

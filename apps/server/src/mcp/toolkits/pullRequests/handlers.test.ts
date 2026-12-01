@@ -505,7 +505,9 @@ describe("pull request toolkit handlers", () => {
       });
       expect(result).toEqual({
         linked: [{ host: "github.com", repository: "Oliver649453661/checode", numbers: [2, 3] }],
-        alreadyLinked: [{ host: "github.com", repository: "Oliver649453661/checode", numbers: [1] }],
+        alreadyLinked: [
+          { host: "github.com", repository: "Oliver649453661/checode", numbers: [1] },
+        ],
         linkedCount: 3,
         invalidUrls: ["https://example.com/not-a-pr"],
       });
@@ -536,8 +538,18 @@ describe("pull request toolkit handlers", () => {
       });
       expect(result).toEqual({
         unlinked: [
-          { host: "github.com", repository: "Oliver649453661/checode", state: "merged", numbers: [1] },
-          { host: "github.com", repository: "Oliver649453661/checode", state: "closed", numbers: [3] },
+          {
+            host: "github.com",
+            repository: "Oliver649453661/checode",
+            state: "merged",
+            numbers: [1],
+          },
+          {
+            host: "github.com",
+            repository: "Oliver649453661/checode",
+            state: "closed",
+            numbers: [3],
+          },
         ],
         unlinkedCount: 2,
         remaining: 2,
@@ -1029,7 +1041,8 @@ describe("source control tools", () => {
                 entries: [],
                 errors: [],
                 truncated: input.cursors === undefined,
-                nextCursors: input.cursors === undefined ? { "Oliver649453661/checode": "page-2" } : {},
+                nextCursors:
+                  input.cursors === undefined ? { "Oliver649453661/checode": "page-2" } : {},
               }),
             ),
         },

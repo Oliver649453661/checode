@@ -2,8 +2,8 @@
   "name": "@cheche/provider-setup",
   "version": "0.1.0",
   "private": true,
-  "author": "cheche",
   "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -16,14 +16,14 @@
     "./Types": "./src/Types.ts",
     "./Versions": "./src/Versions.ts"
   },
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit",
+    "test": "node --test src/setup.test.ts"
+  },
   "dependencies": {
     "@cheche/shared": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "catalog:"
-  },
-  "scripts": {
-    "typecheck": "effect-tsgo tsrs --noEmit",
-    "test": "node --test src/setup.test.ts"
   }
 }

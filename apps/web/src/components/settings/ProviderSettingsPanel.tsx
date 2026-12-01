@@ -1435,7 +1435,8 @@ function ProviderInstanceRow({
               })
             }
           />
-        ) : mode === "editor" && (driver === "claudeAgent" || driver === "kiro" || driver === "opencode") ? (
+        ) : mode === "editor" &&
+          (driver === "claudeAgent" || driver === "kiro" || driver === "opencode") ? (
           <ManagedCliSetupSection
             key={`${environmentId}:${instanceId}:managed-cli`}
             cliLabel={

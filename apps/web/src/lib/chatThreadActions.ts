@@ -1,11 +1,6 @@
 import { scopeProjectRef } from "@cheche/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@cheche/client-runtime/state/shell";
-import type {
-  EnvironmentId,
-  ModelSelection,
-  ProjectId,
-  ScopedProjectRef,
-} from "@cheche/contracts";
+import type { EnvironmentId, ModelSelection, ProjectId, ScopedProjectRef } from "@cheche/contracts";
 import type { ComposerThreadDraftState, DraftThreadEnvMode } from "../composerDraftStore";
 
 type ComposerModelSelectionState = Pick<

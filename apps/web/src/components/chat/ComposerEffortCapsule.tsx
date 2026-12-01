@@ -134,7 +134,9 @@ export const ComposerEffortCapsule = memo(function ComposerEffortCapsule(props: 
     event.stopPropagation();
     event.currentTarget.focus({ preventScroll: true });
     try {
-      try { event.currentTarget.setPointerCapture(event.pointerId); } catch {}
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {}
     } catch {
       // Synthetic pointer events in unit/headless environments may not register an active pointer id.
     }

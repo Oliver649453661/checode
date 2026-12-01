@@ -6095,7 +6095,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         );
 
         // Project settings beat user settings, and the process env applies only when no file sets it.
-        const project = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-claude-project-" });
+        const project = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "che-claude-project-",
+        });
         yield* fileSystem.makeDirectory(path.join(project, ".claude"));
         yield* fileSystem.writeFileString(
           path.join(project, ".claude", "settings.json"),
@@ -6559,7 +6561,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const homePath = yield* fs.makeTempDirectoryScoped({ prefix: "che-claude-skill-dispatch-" });
+        const homePath = yield* fs.makeTempDirectoryScoped({
+          prefix: "che-claude-skill-dispatch-",
+        });
         for (const [name, userOnly] of [
           ["interrogate", true],
           ["implement", true],
@@ -8528,7 +8532,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         );
         vi.mocked(ClaudeSdk.resolveSettings).mockImplementation(sdk.resolveSettings);
         const probeCwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-claude-probe-" });
-        const project = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-claude-project-" });
+        const project = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "che-claude-project-",
+        });
         const overridden = yield* fileSystem.makeTempDirectoryScoped({
           prefix: "che-claude-local-",
         });
@@ -12237,7 +12243,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-claude-compact-" });
-        const project = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-claude-compact-" });
+        const project = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "che-claude-compact-",
+        });
         if (userSettings !== undefined) {
           yield* fileSystem.writeFileString(path.join(home, "settings.json"), userSettings);
         }

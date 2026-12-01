@@ -73,7 +73,9 @@ export function RelayClientInstallDialog() {
           </DialogTitle>
           <DialogDescription>
             {isInstalling
-              ? gt("CheCode is preparing this environment for secure access through Cheche Connect.")
+              ? gt(
+                  "CheCode is preparing this environment for secure access through Cheche Connect.",
+                )
               : gt(
                   "CheCode needs the relay client to make this environment available through Cheche Connect.",
                 )}

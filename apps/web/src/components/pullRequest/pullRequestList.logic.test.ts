@@ -109,7 +109,12 @@ describe("visible pull request line-count targets", () => {
     );
     expect([...keys]).toEqual([secondKey]);
     expect(pullRequestStatsBatches(entriesByKey, keys)[0]?.input.refs).toEqual([
-      { projectId: "project-1", host: "github.com", repository: "Oliver649453661/checode", number: 2 },
+      {
+        projectId: "project-1",
+        host: "github.com",
+        repository: "Oliver649453661/checode",
+        number: 2,
+      },
     ]);
   });
 
@@ -148,9 +153,7 @@ describe("visible pull request line-count targets", () => {
     expect(
       withDiffStat(
         own,
-        mergePullRequestDiffStats(stats, [
-          { ...stat, repository: "CheChe/CheCode", additions: 7 },
-        ]),
+        mergePullRequestDiffStats(stats, [{ ...stat, repository: "CheChe/CheCode", additions: 7 }]),
       ),
     ).toMatchObject({ additions: 7, deletions: 2 });
   });

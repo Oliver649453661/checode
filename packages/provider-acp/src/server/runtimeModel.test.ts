@@ -1955,7 +1955,11 @@ describe("extractMcpToolCallIdentity", () => {
       kind: "other",
       title: "unrelated display title",
       status: "pending",
-      _meta: { toolName: "mcp::che-code::che_thread_send", serverId: "che-code", provenance: "mcp" },
+      _meta: {
+        toolName: "mcp::che-code::che_thread_send",
+        serverId: "che-code",
+        provenance: "mcp",
+      },
     });
 
     expect(extractMcpToolCallIdentity(toolCall)).toEqual({

@@ -393,7 +393,8 @@ export function AddProviderInstanceDialog({
         ? {
             setupMode: "managed",
             ...rawDraft,
-            ...(typeof rawDraft.shadowHomePath === "string" && rawDraft.shadowHomePath.trim().length > 0
+            ...(typeof rawDraft.shadowHomePath === "string" &&
+            rawDraft.shadowHomePath.trim().length > 0
               ? {}
               : typeof rawDraft.homePath === "string" && rawDraft.homePath.trim().length > 0
                 ? {}
@@ -527,7 +528,11 @@ export function AddProviderInstanceDialog({
                   onValueChange={selectDriver}
                   aria-labelledby="add-instance-driver-label"
                 />
-                <MultipleAccountsNote environmentId={environmentId} driver={driver} instanceId={instanceId} />
+                <MultipleAccountsNote
+                  environmentId={environmentId}
+                  driver={driver}
+                  instanceId={instanceId}
+                />
               </div>
 
               {wizardStep === 0 && (moreDriverOptions.length > 0 || acpRegistryAllowed) ? (

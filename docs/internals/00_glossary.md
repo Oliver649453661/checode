@@ -14,7 +14,7 @@ Shared vocabulary across CheCode. Architecture and lifecycle constraints belong 
 | Worktree       | A separate Git checkout a thread can use instead of the project's main checkout.                  |
 | Thread         | The durable conversation and work history for a project. Survives provider process exits.         |
 | Turn           | One user-to-agent cycle (a run). Provider work can end before checkpoint and diff work settles.   |
-| Che home        | The base data directory. Runtime state normally lives under its `userdata` directory.             |
+| Che home       | The base data directory. Runtime state normally lives under its `userdata` directory.             |
 
 ## Orchestration
 

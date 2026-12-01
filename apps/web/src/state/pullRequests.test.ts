@@ -330,7 +330,9 @@ describe("pull request list answers across a reload", () => {
           detail: null,
         },
       ],
-      errors: [{ projectId: ProjectId.make("project-1"), projectTitle: "checode", message: "boom" }],
+      errors: [
+        { projectId: ProjectId.make("project-1"), projectTitle: "checode", message: "boom" },
+      ],
       truncated: true,
       nextCursors: { "Oliver649453661/checode": "cursor-1" },
     }) as PullRequestListResult;

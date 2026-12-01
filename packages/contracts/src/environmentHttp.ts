@@ -524,7 +524,8 @@ export const Che_CONNECT_TROUBLESHOOTING_SECTIONS = [
   "the-host-runs-an-older-che-code",
   "che-connect-returned-an-error",
 ] as const;
-export type CheConnectTroubleshootingSection = (typeof Che_CONNECT_TROUBLESHOOTING_SECTIONS)[number];
+export type CheConnectTroubleshootingSection =
+  (typeof Che_CONNECT_TROUBLESHOOTING_SECTIONS)[number];
 
 /** Clients, the CLI, and server logs link here as "More info". */
 export function cheConnectTroubleshootingUrl(section: CheConnectTroubleshootingSection): string {

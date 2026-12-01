@@ -95,7 +95,9 @@ function layer(input: {
     Layer.provide(
       ServerConfig.layerTest(
         process.cwd(),
-        input.fileSystem ? "/tmp/che-source-control-repos" : { prefix: "che-source-control-repos-" },
+        input.fileSystem
+          ? "/tmp/che-source-control-repos"
+          : { prefix: "che-source-control-repos-" },
       ),
     ),
   );

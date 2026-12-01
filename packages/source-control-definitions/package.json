@@ -1,6 +1,8 @@
 {
   "name": "@cheche/source-control-definitions",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     "./registry": {
@@ -21,7 +23,5 @@
     "@cheche/source-control-github": "workspace:*",
     "@cheche/source-control-gitlab": "workspace:*",
     "@cheche/source-control-tanstack-source": "workspace:*"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

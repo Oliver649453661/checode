@@ -461,7 +461,8 @@ const toolResult = (id: string, content: unknown): Block => ({
 });
 const texts = (content: typeof Content.Type) =>
   typeof content === "string" ? [content] : content.flatMap((block) => block.text ?? []);
-const isCheName = (name: string) => name.startsWith(Che_PREFIX) || name.startsWith("mcp__che_code__");
+const isCheName = (name: string) =>
+  name.startsWith(Che_PREFIX) || name.startsWith("mcp__che_code__");
 const hasTool = (tools: ReadonlyArray<ApiTool>, name: string) =>
   tools.some((tool) => tool.name === name);
 
@@ -2305,7 +2306,12 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     const result = yield* sample.devices.call(name, input, failure);
     return result.isError ? failed(result.text) : toolResult(call.id, result.text);
   }
-  if (sample.backgroundWait && isCheName(call.name) && name === "che_background_wait" && fromWorld) {
+  if (
+    sample.backgroundWait &&
+    isCheName(call.name) &&
+    name === "che_background_wait" &&
+    fromWorld
+  ) {
     const result = yield* sample.backgroundWait(input);
     return result.isError ? failed(result.text) : toolResult(call.id, result.text);
   }
@@ -2315,7 +2321,11 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     const refused = productRefusal(sample, name, input);
     if (refused !== undefined) return failed(refused);
   }
-  if (isCheName(call.name) && name === "che_feedback" && (mock === undefined || mock === "default")) {
+  if (
+    isCheName(call.name) &&
+    name === "che_feedback" &&
+    (mock === undefined || mock === "default")
+  ) {
     const decoded = decodeFeedbackInput(input);
     if (Result.isFailure(decoded)) return failed(decoded.failure.message);
     const report = decoded.success;

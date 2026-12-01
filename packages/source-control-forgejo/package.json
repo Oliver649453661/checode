@@ -1,6 +1,8 @@
 {
   "name": "@cheche/source-control-forgejo",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     "./shared/definition": {
@@ -24,12 +26,10 @@
     "effect": "catalog:"
   },
   "devDependencies": {
+    "@cheche/source-control-testing": "workspace:*",
     "@effect/platform-node": "catalog:",
     "@effect/vitest": "catalog:",
-    "@cheche/source-control-testing": "workspace:*",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

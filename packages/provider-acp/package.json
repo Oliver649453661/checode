@@ -1,6 +1,8 @@
 {
   "name": "@cheche/provider-acp",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     "./server/AcpSessionRuntime": {
@@ -61,7 +63,5 @@
     "@types/node": "catalog:",
     "effect-acp": "workspace:*",
     "vite-plus": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

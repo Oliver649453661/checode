@@ -1,6 +1,8 @@
 {
   "name": "@cheche/secret-provider-onepassword",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     "./shared/definition": {
@@ -28,7 +30,5 @@
     "@effect/vitest": "catalog:",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

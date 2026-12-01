@@ -7,10 +7,7 @@ import type {
   ScopedThreadRef,
 } from "@cheche/contracts";
 import { mediaFileReference } from "@cheche/client-runtime/media-reference";
-import {
-  type AtomCommandResult,
-  mapAtomCommandResult,
-} from "@cheche/client-runtime/state/runtime";
+import { type AtomCommandResult, mapAtomCommandResult } from "@cheche/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";

@@ -144,7 +144,12 @@ export const KIRO_RECIPE: CliRecipe = {
   binaryPath: "kirocli/bin/kiro-cli.exe",
   binaryPathFor: (platform) =>
     platform === "win32" ? "kirocli/bin/kiro-cli.exe" : "kirocli/bin/kiro-cli",
-  binaryCandidates: ["kirocli/bin/kiro-cli.exe", "kirocli/bin/kiro-cli", "kiro-cli.exe", "kiro-cli"],
+  binaryCandidates: [
+    "kirocli/bin/kiro-cli.exe",
+    "kirocli/bin/kiro-cli",
+    "kiro-cli.exe",
+    "kiro-cli",
+  ],
   versionArgs: ["--version"],
   loginArgs: ["login"],
   profileEnv: (profile) => {
@@ -159,10 +164,7 @@ export const KIRO_RECIPE: CliRecipe = {
   maxDownloadBytes: 768 * 1024 * 1024,
 };
 
-function decodeNpmVersionEntry(
-  version: string,
-  entry: unknown,
-): ReleaseAsset | undefined {
+function decodeNpmVersionEntry(version: string, entry: unknown): ReleaseAsset | undefined {
   if (!SAFE_VERSION_PATTERN.test(version) || typeof entry !== "object" || entry === null) {
     return undefined;
   }
@@ -351,7 +353,12 @@ export const OPENCODE_RECIPE: CliRecipe = {
   binaryPath: "package/bin/opencode",
   binaryPathFor: (platform) =>
     platform === "win32" ? "package/bin/opencode.exe" : "package/bin/opencode",
-  binaryCandidates: ["package/bin/opencode.exe", "package/bin/opencode", "opencode.exe", "opencode"],
+  binaryCandidates: [
+    "package/bin/opencode.exe",
+    "package/bin/opencode",
+    "opencode.exe",
+    "opencode",
+  ],
   versionArgs: ["--version"],
   loginArgs: ["auth", "login"],
   profileEnv: (profile) => {

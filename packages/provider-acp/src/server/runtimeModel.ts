@@ -6,10 +6,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpSchemaV1 from "effect-acp/schema-v1";
-import {
-  deriveToolActivityPresentation,
-  mergeToolActivityData,
-} from "@cheche/shared/toolActivity";
+import { deriveToolActivityPresentation, mergeToolActivityData } from "@cheche/shared/toolActivity";
 import { Che_MCP_TOOL_NAMES } from "@cheche/shared/cheMcpToolPresentation";
 import {
   acpChangedPathsOfToolCall,
@@ -1229,7 +1226,10 @@ export function extractMcpToolCallIdentity(
       metaToolName.endsWith(`_${Che_MCP_TOOL_CALL_PROXY}`) ||
       metaToolName.endsWith(`.${Che_MCP_TOOL_CALL_PROXY}`)
     ) {
-      return unwrapCheToolCallProxy({ server: "che-code", tool: Che_MCP_TOOL_CALL_PROXY }, rawInput);
+      return unwrapCheToolCallProxy(
+        { server: "che-code", tool: Che_MCP_TOOL_CALL_PROXY },
+        rawInput,
+      );
     }
     for (const knownTool of Che_MCP_TOOL_NAMES) {
       const boundary = metaToolName.length - knownTool.length - 1;
@@ -1290,7 +1290,10 @@ export function extractMcpToolCallIdentity(
     const name = ANTIGRAVITY_TOOL_TITLE.exec(trimmed)?.groups?.name ?? trimmed;
     const qualifiedMatch = Che_MCP_TITLE_CALL.exec(name) ?? Che_MCP_TITLE_SUFFIX_CALL.exec(name);
     if (qualifiedMatch?.groups?.tool === Che_MCP_TOOL_CALL_PROXY) {
-      return unwrapCheToolCallProxy({ server: "che-code", tool: Che_MCP_TOOL_CALL_PROXY }, rawInput);
+      return unwrapCheToolCallProxy(
+        { server: "che-code", tool: Che_MCP_TOOL_CALL_PROXY },
+        rawInput,
+      );
     }
     const match = qualifiedMatch ?? Che_MCP_BARE_TITLE_CALL.exec(name);
     const candidateTool = match?.groups?.tool;

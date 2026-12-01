@@ -958,7 +958,9 @@ it.effect("keeps symlinks Git does not ignore when a link's name looks like a gi
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const vcsProcess = yield* VcsProcess.VcsProcess;
-      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "checode-symlink-pathspec-" });
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "checode-symlink-pathspec-",
+      });
       yield* vcsProcess.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
       yield* fileSystem.writeFileString(path.join(cwd, ".gitignore"), "ignored-link\n");
       yield* fileSystem.writeFileString(path.join(cwd, "a.ts"), "");

@@ -1,6 +1,5 @@
 import { resolveLocale } from "@cheche/client-runtime/locales";
 
-
 export const DEFAULT_LOCALE = "en";
 export const SUPPORTED_LOCALES: ReadonlyArray<string> = ["en", "zh"];
 

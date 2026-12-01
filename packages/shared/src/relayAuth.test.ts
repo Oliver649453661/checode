@@ -19,9 +19,9 @@ const captureError = (run: () => unknown): unknown => {
 
 describe("Clerk relay auth", () => {
   it("derives a custom Frontend API hostname from a Clerk publishable key", () => {
-    expect(clerkFrontendApiHostnameFromPublishableKey(clerkPublishableKey("clerk.checode.dev"))).toBe(
-      "clerk.checode.dev",
-    );
+    expect(
+      clerkFrontendApiHostnameFromPublishableKey(clerkPublishableKey("clerk.checode.dev")),
+    ).toBe("clerk.checode.dev");
     expect(clerkFrontendApiUrlFromPublishableKey(clerkPublishableKey("clerk.checode.dev"))).toBe(
       "https://clerk.checode.dev",
     );

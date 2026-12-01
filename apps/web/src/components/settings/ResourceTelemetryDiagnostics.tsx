@@ -1133,7 +1133,9 @@ function ResourceTelemetryDiagnosticsBody({
               value={allChe ? formatBytes(allChe.currentRssBytes) : "..."}
               detail={
                 allChe
-                  ? gt("{bytes} combined process peaks", { bytes: formatBytes(allChe.peakRssBytes) })
+                  ? gt("{bytes} combined process peaks", {
+                      bytes: formatBytes(allChe.peakRssBytes),
+                    })
                   : undefined
               }
             />

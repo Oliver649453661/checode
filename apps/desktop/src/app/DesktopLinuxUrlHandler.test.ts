@@ -211,7 +211,11 @@ describe("DesktopLinuxUrlHandler", () => {
       to: "Che-Code-Nightly-arm64.AppImage",
       restored: true,
     },
-    { from: "Che-Code-0.1.8-x86_64.AppImage", to: "Che-Code-0.1.9-x86_64.AppImage", restored: false },
+    {
+      from: "Che-Code-0.1.8-x86_64.AppImage",
+      to: "Che-Code-0.1.9-x86_64.AppImage",
+      restored: false,
+    },
     { from: "checode.AppImage", to: "Che-Code-x86_64.AppImage", restored: false },
     { from: "Che-Code-x86_64.AppImage", to: "Che-Code-x86_64.AppImage", restored: false },
     { from: "../Che-Code-0.1.8-x86_64.AppImage", to: "Che-Code-x86_64.AppImage", restored: false },

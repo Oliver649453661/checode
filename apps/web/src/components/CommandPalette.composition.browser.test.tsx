@@ -282,7 +282,11 @@ it("keeps the caret in place when an edit briefly makes the folder path not a pa
 });
 
 it.each([
-  { flow: "Git URL", value: "https://github.com/Oliver649453661/checode.git", submit: "Continue (Enter)" },
+  {
+    flow: "Git URL",
+    value: "https://github.com/Oliver649453661/checode.git",
+    submit: "Continue (Enter)",
+  },
   { flow: "New project", value: "demo-tab-order", submit: /^Create \(/ },
 ])("moves focus from the $flow input to its enabled submit button on Tab", async (step) => {
   setup();

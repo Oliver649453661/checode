@@ -53,7 +53,9 @@ export function useNewTaskProjectDefaults(project: EnvironmentProject | null) {
   );
   const cheProjectFileData = cheProjectFileQuery.data as ProjectReadFileResult | null;
   const cheProjectFile =
-    cheProjectFileData === null || cheProjectFileData.exists === false || cheProjectFileData.truncated
+    cheProjectFileData === null ||
+    cheProjectFileData.exists === false ||
+    cheProjectFileData.truncated
       ? null
       : parseCheProjectFile(cheProjectFileData.contents);
   const projectSettings = resolveProjectSettings(

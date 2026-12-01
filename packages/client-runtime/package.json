@@ -1,6 +1,8 @@
 {
   "name": "@cheche/client-runtime",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "exports": {
     "./pull-request-diff-fold": {
@@ -689,7 +691,6 @@
     "test": "vp test run"
   },
   "dependencies": {
-    "@pierre/diffs": "catalog:",
     "@cheche/contracts": "workspace:*",
     "@cheche/issue-tracker-linear": "workspace:*",
     "@cheche/provider-acp-registry": "workspace:*",
@@ -705,6 +706,7 @@
     "@cheche/shared": "workspace:*",
     "@cheche/source-control-core": "workspace:*",
     "@cheche/source-control-definitions": "workspace:*",
+    "@pierre/diffs": "catalog:",
     "@zip.js/zip.js": "2.25.0",
     "effect": "catalog:",
     "gt-i18n": "1.0.40",
@@ -720,7 +722,5 @@
     "remark-parse": "catalog:",
     "unified": "catalog:",
     "vite-plus": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

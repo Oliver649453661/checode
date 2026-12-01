@@ -155,8 +155,7 @@ function GuestLinksRow() {
       managed={settings.guestSharingEnabled ? undefined : connectDenial}
       description={
         <T>
-          Share a thread live with a guest who sends messages you approve.
-          Needs Cheche Connect in{" "}
+          Share a thread live with a guest who sends messages you approve. Needs Cheche Connect in{" "}
           <Link to="/settings/access" className="underline underline-offset-2">
             Sharing & access
           </Link>

@@ -111,8 +111,8 @@ function EmptyMobileClients() {
         </EmptyTitle>
         <EmptyDescription>
           <T>
-            Install CheCode on your phone and sign in to Cheche Connect to get push notifications and
-            Live Activities.
+            Install CheCode on your phone and sign in to Cheche Connect to get push notifications
+            and Live Activities.
           </T>
         </EmptyDescription>
       </EmptyHeader>
