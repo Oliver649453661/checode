@@ -1,7 +1,9 @@
 {
   "name": "@cheche/web",
-  "version": "0.1.13",
+  "version": "0.4.0",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "scripts": {
     "build:ghostty-wasm": "bash scripts/build-libghostty-wasm.sh",
@@ -20,6 +22,12 @@
     "@betteroffice/fonts-cjk": "0.5.0",
     "@betteroffice/pptx": "0.6.1",
     "@betteroffice/xlsx": "0.6.1",
+    "@cheche/client-runtime": "workspace:*",
+    "@cheche/contracts": "workspace:*",
+    "@cheche/provider-core": "workspace:*",
+    "@cheche/secret-provider-definitions": "workspace:*",
+    "@cheche/secret-provider-onepassword": "workspace:*",
+    "@cheche/shared": "workspace:*",
     "@clerk/clerk-js": "catalog:",
     "@clerk/electron": "catalog:",
     "@clerk/react": "catalog:",
@@ -36,12 +44,6 @@
     "@pierre/diffs": "catalog:",
     "@pierre/trees": "catalog:",
     "@pierre/words": "file:deps/pierre-words-0.2.2-t3.4-7c04b7f1.tgz",
-    "@cheche/client-runtime": "workspace:*",
-    "@cheche/contracts": "workspace:*",
-    "@cheche/provider-core": "workspace:*",
-    "@cheche/secret-provider-definitions": "workspace:*",
-    "@cheche/secret-provider-onepassword": "workspace:*",
-    "@cheche/shared": "workspace:*",
     "@tanstack/react-pacer": "^0.19.4",
     "@tanstack/react-router": "^1.160.2",
     "@tiptap/core": "^3.31.3",
@@ -113,7 +115,5 @@
     "tailwindcss": "^4.0.0",
     "vite": "catalog:",
     "vite-plus": "catalog:"
-  },
-  "author": "cheche",
-  "license": "MIT"
+  }
 }

@@ -1,7 +1,9 @@
 {
   "name": "@cheche/desktop",
-  "version": "0.1.13",
+  "version": "0.4.0",
   "private": true,
+  "license": "MIT",
+  "author": "cheche",
   "type": "module",
   "main": "dist-electron/boot.cjs",
   "scripts": {
@@ -11,16 +13,16 @@
     "i18n:generate": "node scripts/i18n-generate.mjs"
   },
   "dependencies": {
-    "@clerk/electron": "catalog:",
-    "@clerk/electron-passkeys": "catalog:",
-    "@crowecawcaw/xa11y": "0.15.4",
-    "@effect/platform-node": "catalog:",
-    "@napi-rs/keyring": "^1.3.0",
     "@cheche/client-runtime": "workspace:*",
     "@cheche/contracts": "workspace:*",
     "@cheche/shared": "workspace:*",
     "@cheche/ssh": "workspace:*",
     "@cheche/tailscale": "workspace:*",
+    "@clerk/electron": "catalog:",
+    "@clerk/electron-passkeys": "catalog:",
+    "@crowecawcaw/xa11y": "0.15.4",
+    "@effect/platform-node": "catalog:",
+    "@napi-rs/keyring": "^1.3.0",
     "dbus-next": "0.10.2",
     "effect": "catalog:",
     "electron": "44.10.1",
@@ -44,7 +46,5 @@
     "tailwindcss": "^4.0.0",
     "vite-plus": "catalog:"
   },
-  "productName": "CheCode",
-  "author": "cheche",
-  "license": "MIT"
+  "productName": "CheCode"
 }
