@@ -108,14 +108,59 @@ export class ContextHandoffServiceV2 extends Context.Service<
   ContextHandoffServiceV2Shape
 >()("che/orchestration-v2/ContextHandoffService/ContextHandoffServiceV2") {}
 
-function compactText(text: string, maxLength = 1_600): string {
-  const compacted = text.replace(/\s+/g, " ").trim();
-  if (compacted.length <= maxLength) {
-    return compacted;
+function sliceWellFormedPrefix(text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) return text;
+  if (maxUnits <= 0) return "";
+  const last = text.charCodeAt(maxUnits - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? maxUnits - 1 : maxUnits);
+}
+
+/**
+ * Formats delta / side-chat item text without flattening fenced code blocks, stack traces,
+ * or Unified Diff hunks onto a single unreadable line.
+ */
+function formatStructuredDeltaText(text: string, maxLength = 1_600): string {
+  const normalizedNewlines = text.replace(/\r\n?/g, "\n").trim();
+  if (normalizedNewlines.length === 0) return "";
+
+  const hasStructuredBlocks =
+    normalizedNewlines.includes("```") ||
+    /(?:^|\n)(?:\s{2,}at\s+\S+|Traceback \(most recent call last\):|@@\s+-\d+|\s*[-+*]\s+\S+|\s*\d+\.\s+\S+)/.test(
+      normalizedNewlines,
+    );
+
+  if (!hasStructuredBlocks) {
+    const compacted = normalizedNewlines.replace(/\s+/g, " ").trim();
+    if (compacted.length <= maxLength) return compacted;
+    return `${sliceWellFormedPrefix(compacted, maxLength - 3)}...`;
   }
-  const end = maxLength - 3;
-  const last = compacted.charCodeAt(end - 1);
-  return `${compacted.slice(0, last >= 0xd800 && last <= 0xdbff ? end - 1 : end)}...`;
+
+  // Compact prose runs outside fenced code blocks while keeping fenced blocks & structured lines intact.
+  const segments = normalizedNewlines.split(/(```[\s\S]*?```)/g);
+  const formatted = segments
+    .map((segment) => {
+      if (segment.startsWith("```")) {
+        return segment.replace(/\n{4,}/g, "\n\n\n");
+      }
+      return segment
+        .replace(/[ \t]+\n/g, "\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .replace(/([^\n \t])[ \t]{2,}/g, "$1 ");
+    })
+    .join("")
+    .trim();
+
+  if (formatted.length <= maxLength) {
+    return formatted;
+  }
+
+  const reserve = 12;
+  let prefix = sliceWellFormedPrefix(formatted, Math.max(1, maxLength - reserve));
+  const fenceCount = (prefix.match(/```/g) ?? []).length;
+  if (fenceCount % 2 === 1) {
+    return `${prefix.trimEnd()}\n...\n\`\`\``;
+  }
+  return `${prefix.trimEnd()}...`;
 }
 
 export function visibleDeltaRunOrdinals(
@@ -234,17 +279,31 @@ export const readForkHistoryItems = Effect.fn(
 function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
   switch (item.type) {
     case "user_message":
-      return `- User: ${compactText(item.text)}`;
+      return `- User: ${formatStructuredDeltaText(item.text)}`;
     case "assistant_message":
-      return `- Assistant: ${compactText(item.text)}`;
-    case "command_execution":
-      return `- Command: ${compactText(item.input)}`;
+      return `- Assistant: ${formatStructuredDeltaText(item.text)}`;
+    case "proposed_plan":
+      return `- Proposed plan: ${formatStructuredDeltaText(item.markdown, 2_000)}`;
+    case "command_execution": {
+      const statusSuffix =
+        item.exitCode !== undefined && item.exitCode !== 0
+          ? ` (exit ${item.exitCode})`
+          : item.outputIndicatesFailure
+            ? " (failed)"
+            : "";
+      return `- Command${statusSuffix}: ${formatStructuredDeltaText(item.input, 800)}`;
+    }
     case "file_change":
-      return `- File change: ${compactText(item.changes?.length ? item.changes.map((change) => change.path).join(", ") : item.fileName)}`;
+      return `- File change: ${formatStructuredDeltaText(
+        item.changes?.length ? item.changes.map((change) => change.path).join(", ") : item.fileName,
+        800,
+      )}`;
+    case "error":
+      return `- Error (${item.failure.class}): ${formatStructuredDeltaText(item.failure.message, 800)}`;
     case "checkpoint":
       return `- Checkpoint: ${item.files.length} files`;
     case "handoff":
-      return `- Handoff: ${compactText(item.summary ?? item.strategy)}`;
+      return `- Handoff: ${formatStructuredDeltaText(item.summary ?? item.strategy, 800)}`;
     default:
       return null;
   }
@@ -266,10 +325,21 @@ function makeForkDeltaSummary(input: {
     "",
     "Fork delta:",
   ];
+  const firstUserIndex = input.deltaItems.findIndex((item) => item.type === "user_message");
+  const firstUserItem = firstUserIndex >= 0 ? input.deltaItems[firstUserIndex] : undefined;
+  const anchorLine =
+    firstUserItem?.type === "user_message"
+      ? `- Initial fork goal: ${formatStructuredDeltaText(firstUserItem.text, 600)}`
+      : null;
+
   const truncated = "- Earlier items truncated.";
   const kept: Array<string> = [];
   let omitted = false;
-  let remaining = FORK_DELTA_SUMMARY_MAX_CHARS - [...headerLines, truncated].join("\n").length;
+  let includedFirstUser = false;
+  const anchorReserve = anchorLine !== null ? anchorLine.length + 1 : 0;
+  let remaining =
+    FORK_DELTA_SUMMARY_MAX_CHARS - [...headerLines, truncated].join("\n").length - anchorReserve;
+
   for (let index = input.deltaItems.length - 1; index >= 0; index--) {
     const line = summarizeDeltaItem(input.deltaItems[index]!);
     if (line === null) continue;
@@ -277,14 +347,22 @@ function makeForkDeltaSummary(input: {
       omitted = true;
       break;
     }
+    if (index === firstUserIndex) {
+      includedFirstUser = true;
+    }
     kept.unshift(line);
     remaining -= line.length + 1;
   }
+
+  const prefixLines = omitted
+    ? [...(!includedFirstUser && anchorLine !== null ? [anchorLine] : []), truncated]
+    : [];
+
   return [
     ...headerLines,
     ...(kept.length === 0 && !omitted
       ? ["- No user-visible delta items."]
-      : [...(omitted ? [truncated] : []), ...kept]),
+      : [...prefixLines, ...kept]),
   ].join("\n");
 }
 

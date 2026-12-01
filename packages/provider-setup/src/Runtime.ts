@@ -15,6 +15,28 @@ export function createNodeFs(): SetupFs {
         return false;
       }
     },
+    exists: (targetPath) => {
+      try {
+        NodeFS.lstatSync(targetPath);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    isSymbolicLink: (targetPath) => {
+      try {
+        return NodeFS.lstatSync(targetPath).isSymbolicLink();
+      } catch {
+        return false;
+      }
+    },
+    readLink: (targetPath) => {
+      try {
+        return NodeFS.readlinkSync(targetPath, "utf8");
+      } catch {
+        return undefined;
+      }
+    },
     readDir: (targetPath) => {
       try {
         return NodeFS.readdirSync(targetPath);
@@ -31,6 +53,18 @@ export function createNodeFs(): SetupFs {
     },
     mkdir: (targetPath) => NodeFS.mkdirSync(targetPath, { recursive: true }),
     writeFile: (targetPath, data) => NodeFS.writeFileSync(targetPath, data),
+    exclusiveCreateFile: (targetPath, data) => {
+      try {
+        NodeFS.writeFileSync(targetPath, data, { flag: "wx", mode: 0o600 });
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | undefined)?.code === "EEXIST") {
+          return false;
+        }
+        throw error;
+      }
+    },
+    rename: (fromPath, toPath) => NodeFS.renameSync(fromPath, toPath),
     appendFile: (targetPath, data) => NodeFS.appendFileSync(targetPath, data),
     chmod: (targetPath, mode) => {
       try {
@@ -76,6 +110,15 @@ export function createNodeFs(): SetupFs {
 const OUTPUT_CAP = 1024 * 1024;
 
 function nodeSpawnAdapter(input: SpawnInput): Promise<SpawnResult> {
+  if (input.signal?.aborted) {
+    return Promise.resolve({
+      exitCode: null,
+      timedOut: false,
+      aborted: true,
+      stdout: "",
+      stderr: "",
+    });
+  }
   return new Promise((resolve) => {
     const child = spawnCli(input.command, input.args, {
       env: input.env,
@@ -84,6 +127,12 @@ function nodeSpawnAdapter(input: SpawnInput): Promise<SpawnResult> {
       stdio: ["ignore", "pipe", "pipe"],
     });
     let timedOut = false;
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      killProcessTreeSync(child.pid);
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
     const timer =
       input.timeoutMs === undefined
         ? undefined
@@ -105,14 +154,13 @@ function nodeSpawnAdapter(input: SpawnInput): Promise<SpawnResult> {
       stderr = cap(stderr, chunk);
       input.onStderr?.(chunk);
     });
-    child.on("error", () => {
+    const finish = (exitCode: number | null) => {
       if (timer !== undefined) clearTimeout(timer);
-      resolve({ exitCode: null, timedOut, stdout, stderr });
-    });
-    child.on("close", (code) => {
-      if (timer !== undefined) clearTimeout(timer);
-      resolve({ exitCode: code, timedOut, stdout, stderr });
-    });
+      input.signal?.removeEventListener("abort", onAbort);
+      resolve({ exitCode, timedOut, aborted, stdout, stderr });
+    };
+    child.on("error", () => finish(null));
+    child.on("close", (code) => finish(code));
   });
 }
 

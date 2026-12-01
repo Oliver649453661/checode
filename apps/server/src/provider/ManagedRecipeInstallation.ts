@@ -7,6 +7,7 @@ import {
   KIRO_RECIPE,
   LifecycleError,
   OPENCODE_RECIPE,
+  assertNotProtectedManagedBinary,
   binDir,
   createNodeRuntime,
   installRecipe,
@@ -15,6 +16,7 @@ import {
   removeRecipeInstallation,
   resolveLatest,
   resolveRegistryMirrorOverride,
+  sweepStaleProviderStaging,
   versionDir,
   type CliRecipe,
   type SetupDirs,
@@ -87,6 +89,7 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
   const runtime = createNodeRuntime();
   const effectiveBaseDir =
     baseDir?.trim() ||
+    resolveConfiguredCheDataHomeEnv(process.env) ||
     resolveDefaultCheBaseDir({
       homeDirectory: NodeOS.homedir(),
       persistMarker: false,
@@ -94,6 +97,8 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
   const dirs: SetupDirs = { providersRoot: managedProvidersRoot(effectiveBaseDir) };
   const installDir = binDir(dirs, recipe.id);
   let latestOfferedVersion: string | null = null;
+
+  sweepStaleProviderStaging(runtime, dirs, recipe.id);
 
   const readInstalledState = (): ProviderInstallState => {
     const records = readInstallRecords(runtime, dirs);
@@ -184,9 +189,10 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
 
       const fiber = yield* Effect.tryPromise({
         try: async (signal) => {
-          applyDataHomeTempEnvironment(effectiveBaseDir, process.env);
+          const isolatedTempEnv = applyDataHomeTempEnvironment(effectiveBaseDir, process.env);
           const record = await installRecipe(recipe, runtime, dirs, {
             baseUrlOverride: resolveRegistryMirrorOverride(recipe.id, process.env),
+            env: isolatedTempEnv,
             signal,
             onPhaseChange: (phase) => {
               if (signal.aborted) return;
@@ -213,20 +219,24 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
             installedExecutable(runtime, dirs, recipe) ??
             `${versionDir(dirs, recipe.id, record.version)}/${recipe.binaryPath}`;
           runSync(
-            SubscriptionRef.set(stateRef, {
-              driver,
-              operationId,
-              phase: "succeeded",
-              downloadedBytes: 0,
-              totalBytes: null,
-              version: record.version,
-              installedVersion: record.version,
-              source: "managed",
-              executablePath: exe,
-              installDirectory: installDir,
-              canRemove: true,
-              message: null,
-            }),
+            SubscriptionRef.update(stateRef, (prev): ProviderInstallState =>
+              prev.operationId === operationId
+                ? {
+                    driver,
+                    operationId,
+                    phase: "succeeded",
+                    downloadedBytes: 0,
+                    totalBytes: null,
+                    version: record.version,
+                    installedVersion: record.version,
+                    source: "managed",
+                    executablePath: exe,
+                    installDirectory: installDir,
+                    canRemove: true,
+                    message: null,
+                  }
+                : prev,
+            ),
           );
         },
         catch: (cause) =>
@@ -239,12 +249,16 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
         Effect.catch((err) =>
           err.cause instanceof LifecycleError && err.cause.stage === "cancelled"
             ? Effect.void
-            : SubscriptionRef.set(stateRef, {
-                ...readInstalledState(),
-                operationId: null,
-                phase: "failed",
-                message: err.detail,
-              }),
+            : SubscriptionRef.update(stateRef, (prev): ProviderInstallState =>
+                prev.operationId === operationId
+                  ? {
+                      ...readInstalledState(),
+                      operationId: null,
+                      phase: "failed",
+                      message: err.detail,
+                    }
+                  : prev,
+              ),
         ),
         Effect.ensuring(
           Effect.sync(() => {
@@ -262,11 +276,12 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
   const cancel = Effect.fn("ManagedRecipeInstallation.cancel")(function* (
     operationId: string,
   ): Effect.fn.Return<ProviderInstallState, ManagedRecipeInstallationError> {
-    if (active && active.id === operationId) {
-      const fiberToCancel = active.fiber;
-      active = undefined;
-      yield* Fiber.interrupt(fiberToCancel);
+    if (!active || active.id !== operationId) {
+      return yield* SubscriptionRef.get(stateRef);
     }
+    const fiberToCancel = active.fiber;
+    active = undefined;
+    yield* Fiber.interrupt(fiberToCancel);
     const next: ProviderInstallState = {
       ...readInstalledState(),
       operationId: null,
@@ -278,19 +293,34 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
   });
 
   const remove = Effect.fn("ManagedRecipeInstallation.remove")(function* (
-    _protectedBinaryPaths?: ReadonlyArray<string>,
+    protectedBinaryPaths?: ReadonlyArray<string>,
   ): Effect.fn.Return<void, ManagedRecipeInstallationError> {
+    yield* Effect.try({
+      try: () => assertNotProtectedManagedBinary(dirs, recipe, protectedBinaryPaths),
+      catch: (cause) =>
+        new ManagedRecipeInstallationError({
+          operation: "remove",
+          detail:
+            cause instanceof Error
+              ? cause.message
+              : "Cannot remove managed CLI while an active session is using it.",
+          cause,
+        }),
+    });
     if (active) {
       const fiberToCancel = active.fiber;
       active = undefined;
       yield* Fiber.interrupt(fiberToCancel);
     }
-    yield* Effect.try({
-      try: () => removeRecipeInstallation(runtime, dirs, recipe),
+    yield* Effect.tryPromise({
+      try: () => removeRecipeInstallation(runtime, dirs, recipe, { protectedBinaryPaths }),
       catch: (cause) =>
         new ManagedRecipeInstallationError({
           operation: "remove",
-          detail: "Could not remove the managed CLI runtime. Check for open processes and retry.",
+          detail:
+            cause instanceof Error
+              ? cause.message
+              : "Could not remove the managed CLI runtime. Check for open processes and retry.",
           cause,
         }),
     });

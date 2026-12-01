@@ -44,6 +44,7 @@ export interface SpawnInput {
   readonly args: readonly string[];
   readonly env: NodeJS.ProcessEnv;
   readonly cwd?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
   readonly onStdout?: ((chunk: string) => void) | undefined;
   readonly onStderr?: ((chunk: string) => void) | undefined;
   readonly timeoutMs?: number | undefined;
@@ -52,16 +53,22 @@ export interface SpawnInput {
 export interface SpawnResult {
   readonly exitCode: number | null;
   readonly timedOut: boolean;
+  readonly aborted?: boolean | undefined;
   readonly stdout: string;
   readonly stderr: string;
 }
 
 export interface SetupFs {
   isFile(path: string): boolean;
+  exists?(path: string): boolean;
+  isSymbolicLink?(path: string): boolean;
+  readLink?(path: string): string | undefined;
   readDir(path: string): readonly string[];
   readTextFile(path: string): string | undefined;
   mkdir(path: string): void;
   writeFile(path: string, data: string | Uint8Array): void;
+  exclusiveCreateFile?(path: string, data: string): boolean;
+  rename?(fromPath: string, toPath: string): void;
   appendFile(path: string, data: string | Uint8Array): void;
   chmod?(path: string, mode: number): void;
   writeStream(path: string): { write(chunk: Uint8Array): Promise<void>; end(): Promise<void> };

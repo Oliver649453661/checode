@@ -4,7 +4,15 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
-import { binDir, findInstalledBinary, versionDir } from "./Install.ts";
+import {
+  binDir,
+  findInstalledBinary,
+  installRecipe,
+  readInstallRecords,
+  removeRecipeInstallation,
+  sweepStaleProviderStaging,
+  versionDir,
+} from "./Install.ts";
 import { buildProfileEnv, profileDirs } from "./Login.ts";
 import {
   CLAUDE_RECIPE,
@@ -265,3 +273,224 @@ NodeTest.describe("cross-platform paths, install safety & launchCommand", () => 
     },
   );
 });
+
+NodeTest.describe(
+  "transactional provider installation, concurrency locks & supply-chain guards",
+  () => {
+    NodeTest.it(
+      "rejects insecure non-HTTPS mirrors and missing/malformed integrity digests",
+      async () => {
+        const rt = mockRuntime({
+          fetch: (async () =>
+            new Response(
+              JSON.stringify({
+                "dist-tags": { latest: "1.0.0" },
+                versions: {
+                  "1.0.0": {
+                    dist: {
+                      tarball: "https://registry.npmjs.org/opencode-linux-x64/-/pkg-1.0.0.tgz",
+                      integrity: "sha512-notvalidbase64hex",
+                    },
+                  },
+                },
+              }),
+              { status: 200 },
+            )) as typeof fetch,
+        });
+        await NodeAssert.rejects(
+          () =>
+            resolveLatest(OPENCODE_RECIPE, rt, {
+              baseUrlOverride: "http://evil-mirror.example.com/npm/",
+              platform: "linux",
+              arch: "x64",
+            }),
+          /non-HTTPS/i,
+        );
+      },
+    );
+
+    NodeTest.it(
+      "extracts archive only once into staging, preserves concurrent setup.json records, and sweeps dead-PID staging dirs",
+      async () => {
+        const providersRoot = NodePath.join(TEST_ROOT, "tx-providers");
+        const dirs = { providersRoot };
+        const realRt = createNodeRuntime();
+
+        // Seed a stale staging dir from a non-existent dead PID (99999999)
+        const staleDir = NodePath.join(
+          binDir(dirs, "opencode"),
+          ".staging-0.9.0-99999999-deadbeef",
+        );
+        NodeFS.mkdirSync(staleDir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(staleDir, "leftover.txt"), "stale");
+        NodeAssert.equal(sweepStaleProviderStaging(realRt, dirs, "opencode"), 1);
+        NodeAssert.equal(NodeFS.existsSync(staleDir), false);
+
+        const digestHex = "a".repeat(128);
+        const sri = `sha512-${Buffer.from(digestHex, "hex").toString("base64")}`;
+        let opencodeExtracts = 0;
+        let claudeExtracts = 0;
+
+        const makeTestRt = (cliName: "opencode" | "claude"): LifecycleRuntime => ({
+          ...realRt,
+          fetch: (async (input: string | URL | Request) => {
+            const url = String(input);
+            if (url.endsWith(".tgz")) {
+              return new Response(new Uint8Array([1, 2, 3, 4]), {
+                status: 200,
+                headers: { "content-length": "4" },
+              });
+            }
+            return new Response(
+              JSON.stringify({
+                "dist-tags": { latest: "1.5.0" },
+                versions: {
+                  "1.5.0": {
+                    dist: {
+                      tarball: `https://registry.npmjs.org/${cliName}/-/pkg-1.5.0.tgz`,
+                      integrity: sri,
+                    },
+                  },
+                },
+              }),
+              { status: 200 },
+            );
+          }) as typeof fetch,
+          hashFile: async () => digestHex,
+          spawn: async (spawnInput) => {
+            const destIdx = spawnInput.args.indexOf("-C");
+            const destDir =
+              destIdx >= 0 ? spawnInput.args[destIdx + 1]! : spawnInput.env.CHECODE_DEST_DIR!;
+            if (cliName === "opencode") {
+              opencodeExtracts += 1;
+              const binPath = NodePath.join(destDir, "package", "bin");
+              NodeFS.mkdirSync(binPath, { recursive: true });
+              NodeFS.writeFileSync(NodePath.join(binPath, "opencode"), "#!/bin/sh\necho 1.5.0\n");
+            } else {
+              claudeExtracts += 1;
+              const pkgPath = NodePath.join(destDir, "package");
+              NodeFS.mkdirSync(pkgPath, { recursive: true });
+              NodeFS.writeFileSync(NodePath.join(pkgPath, "claude"), "#!/bin/sh\necho 1.5.0\n");
+            }
+            return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+          },
+        });
+
+        await Promise.all([
+          installRecipe(OPENCODE_RECIPE, makeTestRt("opencode"), dirs, {
+            platform: "linux",
+            arch: "x64",
+          }),
+          installRecipe(CLAUDE_RECIPE, makeTestRt("claude"), dirs, {
+            platform: "linux",
+            arch: "x64",
+          }),
+        ]);
+
+        // Each archive must be extracted ONCE (into staging and atomically renamed, never double-extracted!)
+        NodeAssert.equal(opencodeExtracts, 1);
+        NodeAssert.equal(claudeExtracts, 1);
+
+        // Both concurrent setup.json records must survive intact without overwriting each other!
+        const records = readInstallRecords(realRt, dirs);
+        NodeAssert.equal(records["opencode"]?.version, "1.5.0");
+        NodeAssert.equal(records["claude"]?.version, "1.5.0");
+
+        // Protected binary path must block removal while in use
+        const activeBin = NodePath.join(
+          versionDir(dirs, "opencode", "1.5.0"),
+          "package",
+          "bin",
+          "opencode",
+        );
+        await NodeAssert.rejects(
+          () =>
+            removeRecipeInstallation(realRt, dirs, OPENCODE_RECIPE, {
+              protectedBinaryPaths: [activeBin],
+            }),
+          /active session is using/i,
+        );
+        NodeAssert.equal(NodeFS.existsSync(activeBin), true);
+
+        // Unprotected removal succeeds and preserves sibling `claude` record in setup.json
+        await removeRecipeInstallation(realRt, dirs, OPENCODE_RECIPE, {
+          protectedBinaryPaths: [],
+        });
+        const afterRemove = readInstallRecords(realRt, dirs);
+        NodeAssert.equal(afterRemove["opencode"], undefined);
+        NodeAssert.equal(afterRemove["claude"]?.version, "1.5.0");
+      },
+    );
+
+    NodeTest.it(
+      "rejects escaping symlinks in extracted staging archive without touching existing version",
+      async () => {
+        const providersRoot = NodePath.join(TEST_ROOT, "symlink-guard-providers");
+        const dirs = { providersRoot };
+        const realRt = createNodeRuntime();
+
+        // Seed a working v1.0.0 installation
+        const v1BinDir = NodePath.join(versionDir(dirs, "opencode", "1.0.0"), "package", "bin");
+        NodeFS.mkdirSync(v1BinDir, { recursive: true });
+        const v1Exe = NodePath.join(v1BinDir, "opencode");
+        NodeFS.writeFileSync(v1Exe, "#!/bin/sh\necho 1.0.0\n");
+        NodeFS.writeFileSync(
+          NodePath.join(providersRoot, "setup.json"),
+          JSON.stringify({
+            opencode: {
+              version: "1.0.0",
+              sha256: "f".repeat(64),
+              installedAt: "2026-01-01T00:00:00Z",
+            },
+          }),
+        );
+
+        const digestHex = "b".repeat(128);
+        const sri = `sha512-${Buffer.from(digestHex, "hex").toString("base64")}`;
+        const evilRt: LifecycleRuntime = {
+          ...realRt,
+          fetch: (async (input: string | URL | Request) => {
+            const url = String(input);
+            if (url.endsWith(".tgz")) {
+              return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+            }
+            return new Response(
+              JSON.stringify({
+                "dist-tags": { latest: "1.0.0-evil" },
+                versions: {
+                  "1.0.0-evil": {
+                    dist: {
+                      tarball: "https://registry.npmjs.org/opencode-linux-x64/-/pkg-1.0.0-evil.tgz",
+                      integrity: sri,
+                    },
+                  },
+                },
+              }),
+              { status: 200 },
+            );
+          }) as typeof fetch,
+          hashFile: async () => digestHex,
+          spawn: async (spawnInput) => {
+            const destIdx = spawnInput.args.indexOf("-C");
+            const destDir = spawnInput.args[destIdx + 1]!;
+            NodeFS.mkdirSync(destDir, { recursive: true });
+            NodeFS.symlinkSync("../../../outside-secret", NodePath.join(destDir, "escape-link"));
+            return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+          },
+        };
+
+        await NodeAssert.rejects(
+          () =>
+            installRecipe(OPENCODE_RECIPE, evilRt, dirs, {
+              platform: "linux",
+              arch: "x64",
+            }),
+          /symbolic link escaping/i,
+        );
+        // Existing v1.0.0 remains completely intact!
+        NodeAssert.equal(NodeFS.existsSync(v1Exe), true);
+        NodeAssert.equal(readInstallRecords(realRt, dirs)["opencode"]?.version, "1.0.0");
+      },
+    );
+  },
+);

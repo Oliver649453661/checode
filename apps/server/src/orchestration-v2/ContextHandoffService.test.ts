@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import {
   ContextTransferId,
   MessageId,
+  PlanId,
   ProjectId,
   ProviderInstanceId,
   ProviderThreadId,
@@ -497,4 +498,184 @@ it.effect("portable fork history keeps history past a restarted scheduled fresh 
       "after schedule",
     ]);
   }),
+);
+
+it.layer(layerTest)(
+  "ContextHandoffService structured preservation, CJK & fork/side-chat fidelity",
+  (it) => {
+    it.effect(
+      "preserves fenced code blocks, stack traces, proposed plans, errors, and initial fork goal in prepareForkDelta",
+      () =>
+        Effect.gen(function* () {
+          const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+          const now = DateTime.makeUnsafe("2026-01-03T00:00:00.000Z");
+          const sourceThreadId = ThreadId.make("thread:fork-src");
+          const targetThreadId = ThreadId.make("thread:fork-dst");
+          const codeReply = [
+            "修复后的核心实现如下：",
+            "```ts",
+            "export function computeTotal(items: readonly number[]): number {",
+            "  return items.reduce((sum, n) => sum + n, 0);",
+            "}",
+            "```",
+          ].join("\n");
+          const stackTraceMsg = [
+            "TypeError: Cannot read properties of undefined (reading 'id')",
+            "    at runStep (src/engine.ts:42:15)",
+            "    at async execute (src/runner.ts:18:5)",
+          ].join("\n");
+
+          const deltaItems: Array<OrchestrationV2TurnItem> = [
+            {
+              ...importedItem({
+                role: "user",
+                id: "fork-goal",
+                text: "请重构数据流并保证中文与多行代码块不丢失",
+                ordinal: 1,
+              }),
+              threadId: sourceThreadId,
+            },
+            {
+              id: TurnItemId.make("turn-item:plan-1"),
+              threadId: sourceThreadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 2,
+              status: "completed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "proposed_plan",
+              planId: PlanId.make("plan:1"),
+              markdown: "1. 校验输入边界\n2. 保持幂等回滚",
+              streaming: false,
+            },
+            {
+              id: TurnItemId.make("turn-item:err-1"),
+              threadId: sourceThreadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 3,
+              status: "failed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "error",
+              failure: {
+                class: "provider_error",
+                message: stackTraceMsg,
+                code: null,
+                retryable: false,
+              },
+            },
+            {
+              ...importedItem({
+                role: "assistant",
+                id: "fork-code",
+                text: codeReply,
+                ordinal: 4,
+              }),
+              threadId: sourceThreadId,
+            },
+          ];
+
+          const handoff = yield* service.prepareForkDelta({
+            sourceThreadId,
+            targetThreadId,
+            targetRunId: RunId.make("run:merge-back"),
+            transferId: ContextTransferId.make("transfer:fork-delta"),
+            fromProviderThreadIds: [ProviderThreadId.make("pt:claude-1")],
+            toProviderThreadId: ProviderThreadId.make("pt:codex-1"),
+            fromProviderInstanceId: ProviderInstanceId.make("claude"),
+            toProviderInstanceId: ProviderInstanceId.make("codex"),
+            coveredRunOrdinals: { from: 1, to: 2 },
+            deltaItems,
+            createdAt: now,
+          });
+
+          assert.include(handoff.summaryText, "```ts\nexport function computeTotal");
+          assert.include(
+            handoff.summaryText,
+            "  return items.reduce((sum, n) => sum + n, 0);\n}\n```",
+          );
+          assert.include(handoff.summaryText, "- Proposed plan: 1. 校验输入边界\n2. 保持幂等回滚");
+          assert.include(handoff.summaryText, "- Error (provider_error): TypeError:");
+          assert.include(handoff.summaryText, "    at runStep (src/engine.ts:42:15)");
+          assert.isTrue(handoff.summaryText.isWellFormed());
+        }),
+    );
+
+    it.effect(
+      "anchors initial fork user prompt when middle delta items exceed 16k summary budget and handles CJK provider handoff",
+      () =>
+        Effect.gen(function* () {
+          const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+          const now = DateTime.makeUnsafe("2026-01-03T00:00:00.000Z");
+          const sourceThreadId = ThreadId.make("thread:cjk-src");
+          const targetThreadId = ThreadId.make("thread:cjk-dst");
+
+          const manyItems: Array<OrchestrationV2TurnItem> = [
+            importedItem({
+              role: "user",
+              id: "initial-task",
+              text: "INITIAL_FORK_OBJECTIVE: 确保跨模型（Claude -> Codex -> Gemini）切换时保留初始任务目标",
+              ordinal: 1,
+            }),
+            ...Array.from({ length: 40 }, (_, i) =>
+              importedItem({
+                role: i % 2 === 0 ? "assistant" : "user",
+                id: `mid-${i}`,
+                text: `第 ${i} 轮中文长文本上下文记录 ${"测试数据段落".repeat(90)}`,
+                ordinal: i + 2,
+              }),
+            ),
+          ];
+
+          const forkHandoff = yield* service.prepareForkDelta({
+            sourceThreadId,
+            targetThreadId,
+            targetRunId: RunId.make("run:cjk-merge"),
+            transferId: ContextTransferId.make("transfer:cjk"),
+            fromProviderThreadIds: [ProviderThreadId.make("pt:1")],
+            toProviderThreadId: ProviderThreadId.make("pt:2"),
+            fromProviderInstanceId: ProviderInstanceId.make("claude"),
+            toProviderInstanceId: ProviderInstanceId.make("gemini"),
+            coveredRunOrdinals: { from: 1, to: 20 },
+            deltaItems: manyItems,
+            createdAt: now,
+          });
+
+          assert.isAtMost(forkHandoff.summaryText.length, 16_000);
+          assert.include(forkHandoff.summaryText, "INITIAL_FORK_OBJECTIVE:");
+          assert.include(forkHandoff.summaryText, "- Earlier items truncated.");
+          assert.isTrue(forkHandoff.summaryText.isWellFormed());
+
+          const providerHandoff = yield* service.prepareProviderHandoff({
+            threadId: targetThreadId,
+            targetRunId: RunId.make("run:provider-switch"),
+            transferId: ContextTransferId.make("transfer:provider-switch"),
+            fromProviderThreadIds: [ProviderThreadId.make("pt:claude")],
+            toProviderThreadId: ProviderThreadId.make("pt:codex"),
+            fromProviderInstanceId: ProviderInstanceId.make("claude"),
+            toProviderInstanceId: ProviderInstanceId.make("codex"),
+            coveredRunOrdinals: { from: 1, to: 20 },
+            strategy: "full_thread_summary",
+            items: manyItems,
+            createdAt: now,
+          });
+          assert.isAbove(providerHandoff.history?.messages.length ?? 0, 0);
+          assert.isTrue(providerHandoff.summaryText.isWellFormed());
+        }),
+    );
+  },
 );
