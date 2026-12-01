@@ -9,6 +9,9 @@ const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const REPO_ROOT = NodePath.resolve(HERE, "..");
 const DESKTOP_DIR = NodePath.join(REPO_ROOT, "apps", "desktop");
 
+const LOCKED_WINDOWS_ICO_SHA256 =
+  "5a6c4c47262d315bc76a2016263ebd42b667f9568bc5049b0cce7637d4f395f2";
+
 const NSIS_FLAGS: ReadonlyArray<readonly [key: string, expected: string]> = [
   ["oneClick", "false"],
   ["allowToChangeInstallationDirectory", "true"],
@@ -55,6 +58,11 @@ function checkInstallerNsh(file: string): readonly string[] {
       "installer.nsh: missing pre-extract $INSTDIR normalization (`customInit` + `-checodePrepareInstDir`)",
     );
   }
+  if (!text.includes("checodeWalkLoop")) {
+    messages.push(
+      "installer.nsh: missing full ancestor-chain DataHome descendant & reparse-point loop",
+    );
+  }
   const customInstallBody = /!macro customInstall([\s\S]*?)!macroend/.exec(text)?.[1] ?? "";
   if (customInstallBody.includes('StrCpy $INSTDIR "$INSTDIR\\app"')) {
     messages.push(
@@ -63,6 +71,9 @@ function checkInstallerNsh(file: string): readonly string[] {
   }
   if (!text.includes("0x0400")) {
     messages.push("installer.nsh: missing NTFS reparse-point / junction guard (`0x0400`)");
+  }
+  if (!text.includes(".checode-app-install")) {
+    messages.push("installer.nsh: missing `.checode-app-install` ownership marker guard");
   }
   if (!text.includes("!macro customRemoveFiles") || !text.includes("Principals.Principal.UserId")) {
     messages.push(
@@ -78,9 +89,9 @@ function checkBrandIcons(): readonly string[] {
     return ["missing assets/prod/che-black-windows.ico"];
   }
   const digest = NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(icoPath)).digest("hex");
-  if (!digest.startsWith("5a6c4c47262d")) {
+  if (digest !== LOCKED_WINDOWS_ICO_SHA256) {
     return [
-      `assets/prod/che-black-windows.ico unexpected digest ${digest.slice(0, 12)} (expected locked 2A V4 5a6c4c47262d)`,
+      `assets/prod/che-black-windows.ico unexpected digest ${digest} (expected locked 2A V4 ${LOCKED_WINDOWS_ICO_SHA256})`,
     ];
   }
   const dmgLatest = NodePath.join(DESKTOP_DIR, "resources", "dmg", "dmg-background-latest.svg");
@@ -148,7 +159,7 @@ function main(): void {
     process.exit(1);
   }
   process.stdout.write(
-    `pack check OK: nsis pre-extract zero-C + reparse/task guards ok; 2A V4 icon verified; ${desktop.summary}; ${server.summary}\n`,
+    `pack check OK: nsis ancestor-chain + ownership + reparse/task guards ok; 2A V4 64-char SHA-256 verified; ${desktop.summary}; ${server.summary}\n`,
   );
 }
 

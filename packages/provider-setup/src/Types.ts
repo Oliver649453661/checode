@@ -65,6 +65,7 @@ export interface SetupFs {
   readLink?(path: string): string | undefined;
   readDir(path: string): readonly string[];
   readTextFile(path: string): string | undefined;
+  readBytes?(path: string): Uint8Array | undefined;
   mkdir(path: string): void;
   writeFile(path: string, data: string | Uint8Array): void;
   exclusiveCreateFile?(path: string, data: string): boolean;

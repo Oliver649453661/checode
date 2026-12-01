@@ -9,9 +9,9 @@ import {
   deriveExeDataRoot,
   expandCheHomePath,
   extractWindowsDriveLetter,
+  pruneCompileCacheDirectory,
   resolveConfiguredCheDataHomeEnv,
   resolveDataHome,
-  pruneCompileCacheDirectory,
   resolveDefaultCheBaseDir,
   resolveManagedProviderExecutable,
   resolveWindowsServiceDir,
@@ -159,24 +159,12 @@ describe("DataHome & Zero-C-Drive routing", () => {
     expect(layout.resolvedBy).toBe("env");
   });
 
-  it("never switches sticky DataHome drives when free disk space fluctuates across multiple sticky drives", () => {
+  it("resolves identical sticky DataHome across Desktop and standalone CLI regardless of free space or exeDir", () => {
     const markers: Record<string, { createdAt?: string }> = {
       D: { createdAt: "2026-03-01T00:00:00.000Z" },
       E: { createdAt: "2026-06-01T00:00:00.000Z" },
     };
-    const before = resolveDefaultCheBaseDir({
-      homeDirectory: "C:\\Users\\Alice",
-      platform: "win32",
-      env: {},
-      exeDir: "C:\\Program Files\\CheCode",
-      probeDrives: () => [
-        { letter: "D", freeBytes: 500 * 1024 * 1024 * 1024 },
-        { letter: "E", freeBytes: 100 * 1024 * 1024 * 1024 },
-      ],
-      readLocationMarker: (letter) => markers[letter],
-      persistMarker: false,
-    });
-    const afterFreeSpaceFlip = resolveDefaultCheBaseDir({
+    const cliResolved = resolveDefaultCheBaseDir({
       homeDirectory: "C:\\Users\\Alice",
       platform: "win32",
       env: {},
@@ -188,22 +176,69 @@ describe("DataHome & Zero-C-Drive routing", () => {
       readLocationMarker: (letter) => markers[letter],
       persistMarker: false,
     });
-    expect(before).toBe("D:\\Checode");
-    expect(afterFreeSpaceFlip).toBe("D:\\Checode");
-
-    const coLocatedWithExe = resolveDefaultCheBaseDir({
+    const desktopOnDriveEResolved = resolveDefaultCheBaseDir({
       homeDirectory: "C:\\Users\\Alice",
       platform: "win32",
       env: {},
       exeDir: "E:\\Checode\\app",
       probeDrives: () => [
-        { letter: "D", freeBytes: 900 * 1024 * 1024 * 1024 },
-        { letter: "E", freeBytes: 20 * 1024 * 1024 * 1024 },
+        { letter: "D", freeBytes: 10 * 1024 * 1024 * 1024 },
+        { letter: "E", freeBytes: 900 * 1024 * 1024 * 1024 },
       ],
       readLocationMarker: (letter) => markers[letter],
       persistMarker: false,
     });
-    expect(coLocatedWithExe).toBe("E:\\Checode");
+    expect(cliResolved).toBe("D:\\Checode");
+    expect(desktopOnDriveEResolved).toBe("D:\\Checode");
+  });
+
+  it("persists shared locator.json and blocks silent fallback to E: when primary drive D: goes offline without env vars", () => {
+    const locatorFile = NodePath.join(sandboxRoot, "locator-test", "locator.json");
+    NodeFS.mkdirSync(NodePath.dirname(locatorFile), { recursive: true });
+    NodeFS.writeFileSync(
+      locatorFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        root: "D:\\Checode",
+        updatedAt: "2026-05-01T00:00:00.000Z",
+      }),
+      "utf8",
+    );
+
+    // D: is unplugged while E: is still online -> MUST throw offline error instead of silently creating E:\Checode!
+    expect(() =>
+      resolveDefaultCheBaseDir({
+        homeDirectory: "C:\\Users\\Alice",
+        platform: "win32",
+        env: {},
+        locatorFile,
+        isDriveMounted: (letter) => letter !== "D",
+        probeDrives: () => [{ letter: "E", freeBytes: 500 * 1024 * 1024 * 1024 }],
+        persistMarker: false,
+      }),
+    ).toThrow(/offline or disconnected/i);
+
+    expect(() =>
+      resolveDataHome({
+        env: {},
+        platform: "win32",
+        locatorFile,
+        isDriveMounted: (letter) => letter !== "D",
+        probeDrives: () => [{ letter: "E", freeBytes: 500 * 1024 * 1024 * 1024 }],
+      }),
+    ).toThrow(/offline or disconnected/i);
+
+    // Once D: is reconnected, resolves cleanly back to D:\Checode
+    expect(
+      resolveDefaultCheBaseDir({
+        homeDirectory: "C:\\Users\\Alice",
+        platform: "win32",
+        env: {},
+        locatorFile,
+        isDriveMounted: () => true,
+        persistMarker: false,
+      }),
+    ).toBe("D:\\Checode");
   });
 
   it("throws a clear DataHomeError instead of creating an empty fallback DB when explicit Windows data drive is offline", () => {

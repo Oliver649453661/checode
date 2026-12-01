@@ -1,11 +1,13 @@
+// @effect-diagnostics nodeBuiltinImport:off
 import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
+import { DataHomeError } from "@cheche/shared/DataHome";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import * as DesktopConfig from "./DesktopConfig.ts";
 import { resolveEarlyLinuxPasswordStorePreference } from "./DesktopEarlyElectronStartup.ts";
 import { resolveDesktopBaseDir, resolveDesktopStateDir } from "./DesktopStatePaths.ts";
-import * as Effect from "effect/Effect";
 
 describe("DesktopStatePaths & unified DataHome precedence", () => {
   it("honors explicit cheHome Option, then CHECODE_DATA_HOME > CHECODE_HOME > CHE_HOME in env", () => {
@@ -52,6 +54,37 @@ describe("DesktopStatePaths & unified DataHome precedence", () => {
         env: { CHE_HOME: "/env/che-home" },
       }),
     ).toBe("/env/che-home");
+  });
+
+  it("rejects forbidden C: paths and offline drives even when explicitly passed via cheHome or env", () => {
+    expect(() =>
+      resolveDesktopBaseDir({
+        homeDirectory: "C:\\Users\\Alice",
+        joinPath: NodePath.win32.join,
+        cheHome: Option.some("C:\\Checode"),
+        platform: "win32",
+      }),
+    ).toThrow(DataHomeError);
+
+    expect(() =>
+      resolveDesktopBaseDir({
+        homeDirectory: "C:\\Users\\Alice",
+        joinPath: NodePath.win32.join,
+        cheHome: Option.some("F:\\Checode"),
+        platform: "win32",
+        isDriveMounted: (letter) => letter !== "F",
+      }),
+    ).toThrow(/offline or disconnected/i);
+
+    expect(
+      resolveDesktopBaseDir({
+        homeDirectory: "C:\\Users\\Alice",
+        joinPath: NodePath.win32.join,
+        cheHome: Option.some("D:\\Checode"),
+        platform: "win32",
+        isDriveMounted: () => true,
+      }),
+    ).toBe("D:\\Checode");
   });
 
   it("uses userdata instead of dev subdirectory when CHECODE_DATA_HOME is explicitly configured in dev mode", () => {

@@ -1,5 +1,12 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodePath from "node:path";
 import * as Option from "effect/Option";
-import { resolveConfiguredCheDataHomeEnv, resolveDefaultCheBaseDir } from "@cheche/shared/DataHome";
+import {
+  assertValidDataRoot,
+  extractWindowsDriveLetter,
+  resolveConfiguredCheDataHomeEnv,
+  resolveDefaultCheBaseDir,
+} from "@cheche/shared/DataHome";
 
 export type JoinPath = (first: string, ...segments: string[]) => string;
 
@@ -20,15 +27,36 @@ export function resolveDesktopBaseDir(input: {
   readonly joinPath: JoinPath;
   readonly cheHome: Option.Option<string>;
   readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly isDriveMounted?: ((letter: string) => boolean) | undefined;
+  readonly realpath?: ((p: string) => string) | undefined;
 }): string {
   const explicit = normalizeConfiguredBaseDir(input.cheHome, input.env);
-  return Option.getOrElse(explicit, () =>
-    resolveDefaultCheBaseDir({
-      homeDirectory: input.homeDirectory,
-      joinPath: input.joinPath,
-      env: input.env ?? {},
-    }),
-  );
+  if (Option.isSome(explicit)) {
+    const candidate = explicit.value;
+    const isWinTarget =
+      input.platform === "win32" ||
+      extractWindowsDriveLetter(candidate) !== undefined ||
+      candidate.startsWith("\\\\");
+    if (isWinTarget) {
+      return assertValidDataRoot(candidate, {
+        platform: "win32",
+        isDriveMounted: input.isDriveMounted,
+        realpath: input.realpath,
+      });
+    }
+    if (!NodePath.isAbsolute(candidate)) {
+      return assertValidDataRoot(candidate, { platform: input.platform ?? "linux" });
+    }
+    return candidate;
+  }
+  return resolveDefaultCheBaseDir({
+    homeDirectory: input.homeDirectory,
+    joinPath: input.joinPath,
+    env: input.env ?? {},
+    platform: input.platform,
+    isDriveMounted: input.isDriveMounted,
+  });
 }
 
 export function resolveDesktopStateDir(input: {

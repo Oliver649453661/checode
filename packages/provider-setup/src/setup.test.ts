@@ -4,16 +4,18 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
+import * as NodeZlib from "node:zlib";
 import {
   binDir,
   findInstalledBinary,
   installRecipe,
   readInstallRecords,
   removeRecipeInstallation,
+  shimsDir,
   sweepStaleProviderStaging,
   versionDir,
 } from "./Install.ts";
-import { buildProfileEnv, profileDirs } from "./Login.ts";
+import { buildProfileEnv, probeVersion, profileDirs } from "./Login.ts";
 import {
   CLAUDE_RECIPE,
   CODEX_RECIPE,
@@ -25,12 +27,53 @@ import { resolveLatest } from "./Releases.ts";
 import { createNodeRuntime } from "./Runtime.ts";
 import { LifecycleError, type LifecycleRuntime, type SetupFs } from "./Types.ts";
 import { compareVersions, parseVersionOutput } from "./Versions.ts";
-import { probeVersion } from "./Login.ts";
 
 const TEST_ROOT = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "checode-provider-setup-"));
 NodeTest.after(() => {
   NodeFS.rmSync(TEST_ROOT, { recursive: true, force: true });
 });
+
+function buildTarGz(
+  entries: ReadonlyArray<{
+    readonly name: string;
+    readonly content?: string | Uint8Array;
+    readonly typeFlag?: string;
+    readonly declaredSizeOverride?: number;
+  }>,
+): Uint8Array {
+  const blocks: Buffer[] = [];
+  for (const entry of entries) {
+    const payload =
+      entry.content === undefined
+        ? Buffer.alloc(0)
+        : typeof entry.content === "string"
+          ? Buffer.from(entry.content, "utf8")
+          : Buffer.from(entry.content);
+    const header = Buffer.alloc(512, 0);
+    header.write(entry.name, 0, Math.min(100, Buffer.byteLength(entry.name)), "utf8");
+    header.write("0000755\0", 100, 8, "ascii");
+    header.write("0000000\0", 108, 8, "ascii");
+    header.write("0000000\0", 116, 8, "ascii");
+    const sizeToEncode = entry.declaredSizeOverride ?? payload.length;
+    header.write(`${sizeToEncode.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+    header.write(`${Math.floor(1_700_000_000).toString(8).padStart(11, "0")}\0`, 136, 12, "ascii");
+    header.fill(0x20, 148, 156);
+    header.write(entry.typeFlag ?? "0", 156, 1, "ascii");
+    header.write("ustar\0", 257, 6, "ascii");
+    header.write("00", 263, 2, "ascii");
+    let chksum = 0;
+    for (let i = 0; i < 512; i += 1) chksum += header[i]!;
+    header.write(`${chksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+    blocks.push(header);
+    if (payload.length > 0) {
+      blocks.push(payload);
+      const rem = payload.length % 512;
+      if (rem !== 0) blocks.push(Buffer.alloc(512 - rem, 0));
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return NodeZlib.gzipSync(Buffer.concat(blocks));
+}
 
 function fakeFs(files: Readonly<Record<string, string>>): SetupFs {
   const normalized = new Map<string, string>();
@@ -275,7 +318,7 @@ NodeTest.describe("cross-platform paths, install safety & launchCommand", () => 
 });
 
 NodeTest.describe(
-  "transactional provider installation, concurrency locks & supply-chain guards",
+  "transactional provider installation, WAL crash recovery, unified locks & pre-extract guards",
   () => {
     NodeTest.it(
       "rejects insecure non-HTTPS mirrors and missing/malformed integrity digests",
@@ -310,13 +353,13 @@ NodeTest.describe(
     );
 
     NodeTest.it(
-      "extracts archive only once into staging, preserves concurrent setup.json records, and sweeps dead-PID staging dirs",
+      "extracts real tar.gz once into staging, preserves concurrent setup.json records, and serializes install vs remove via providers/locks",
       async () => {
         const providersRoot = NodePath.join(TEST_ROOT, "tx-providers");
         const dirs = { providersRoot };
         const realRt = createNodeRuntime();
 
-        // Seed a stale staging dir from a non-existent dead PID (99999999)
+        // Seed a stale staging dir from a dead PID (99999999)
         const staleDir = NodePath.join(
           binDir(dirs, "opencode"),
           ".staging-0.9.0-99999999-deadbeef",
@@ -326,6 +369,12 @@ NodeTest.describe(
         NodeAssert.equal(sweepStaleProviderStaging(realRt, dirs, "opencode"), 1);
         NodeAssert.equal(NodeFS.existsSync(staleDir), false);
 
+        const opencodeTarGz = buildTarGz([
+          { name: "package/bin/opencode", content: "#!/bin/sh\necho 1.5.0\n" },
+        ]);
+        const claudeTarGz = buildTarGz([
+          { name: "package/claude", content: "#!/bin/sh\necho 1.5.0\n" },
+        ]);
         const digestHex = "a".repeat(128);
         const sri = `sha512-${Buffer.from(digestHex, "hex").toString("base64")}`;
         let opencodeExtracts = 0;
@@ -336,9 +385,10 @@ NodeTest.describe(
           fetch: (async (input: string | URL | Request) => {
             const url = String(input);
             if (url.endsWith(".tgz")) {
-              return new Response(new Uint8Array([1, 2, 3, 4]), {
+              const bytes = cliName === "opencode" ? opencodeTarGz : claudeTarGz;
+              return new Response(Buffer.from(bytes), {
                 status: 200,
-                headers: { "content-length": "4" },
+                headers: { "content-length": String(bytes.byteLength) },
               });
             }
             return new Response(
@@ -358,21 +408,9 @@ NodeTest.describe(
           }) as typeof fetch,
           hashFile: async () => digestHex,
           spawn: async (spawnInput) => {
-            const destIdx = spawnInput.args.indexOf("-C");
-            const destDir =
-              destIdx >= 0 ? spawnInput.args[destIdx + 1]! : spawnInput.env.CHECODE_DEST_DIR!;
-            if (cliName === "opencode") {
-              opencodeExtracts += 1;
-              const binPath = NodePath.join(destDir, "package", "bin");
-              NodeFS.mkdirSync(binPath, { recursive: true });
-              NodeFS.writeFileSync(NodePath.join(binPath, "opencode"), "#!/bin/sh\necho 1.5.0\n");
-            } else {
-              claudeExtracts += 1;
-              const pkgPath = NodePath.join(destDir, "package");
-              NodeFS.mkdirSync(pkgPath, { recursive: true });
-              NodeFS.writeFileSync(NodePath.join(pkgPath, "claude"), "#!/bin/sh\necho 1.5.0\n");
-            }
-            return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+            if (cliName === "opencode") opencodeExtracts += 1;
+            else claudeExtracts += 1;
+            return realRt.spawn(spawnInput);
           },
         });
 
@@ -387,16 +425,13 @@ NodeTest.describe(
           }),
         ]);
 
-        // Each archive must be extracted ONCE (into staging and atomically renamed, never double-extracted!)
         NodeAssert.equal(opencodeExtracts, 1);
         NodeAssert.equal(claudeExtracts, 1);
 
-        // Both concurrent setup.json records must survive intact without overwriting each other!
         const records = readInstallRecords(realRt, dirs);
         NodeAssert.equal(records["opencode"]?.version, "1.5.0");
         NodeAssert.equal(records["claude"]?.version, "1.5.0");
 
-        // Protected binary path must block removal while in use
         const activeBin = NodePath.join(
           versionDir(dirs, "opencode", "1.5.0"),
           "package",
@@ -412,47 +447,90 @@ NodeTest.describe(
         );
         NodeAssert.equal(NodeFS.existsSync(activeBin), true);
 
-        // Unprotected removal succeeds and preserves sibling `claude` record in setup.json
-        await removeRecipeInstallation(realRt, dirs, OPENCODE_RECIPE, {
-          protectedBinaryPaths: [],
+        // Concurrent install + remove must serialize cleanly through providers/locks/opencode.lock without deleting active lockfiles!
+        const events: string[] = [];
+        let releaseSlowExtract!: () => void;
+        let markExtractStarted!: () => void;
+        const extractStarted = new Promise<void>((resolve) => {
+          markExtractStarted = resolve;
         });
-        const afterRemove = readInstallRecords(realRt, dirs);
-        NodeAssert.equal(afterRemove["opencode"], undefined);
-        NodeAssert.equal(afterRemove["claude"]?.version, "1.5.0");
-      },
-    );
-
-    NodeTest.it(
-      "rejects escaping symlinks in extracted staging archive without touching existing version",
-      async () => {
-        const providersRoot = NodePath.join(TEST_ROOT, "symlink-guard-providers");
-        const dirs = { providersRoot };
-        const realRt = createNodeRuntime();
-
-        // Seed a working v1.0.0 installation
-        const v1BinDir = NodePath.join(versionDir(dirs, "opencode", "1.0.0"), "package", "bin");
-        NodeFS.mkdirSync(v1BinDir, { recursive: true });
-        const v1Exe = NodePath.join(v1BinDir, "opencode");
-        NodeFS.writeFileSync(v1Exe, "#!/bin/sh\necho 1.0.0\n");
-        NodeFS.writeFileSync(
-          NodePath.join(providersRoot, "setup.json"),
-          JSON.stringify({
-            opencode: {
-              version: "1.0.0",
-              sha256: "f".repeat(64),
-              installedAt: "2026-01-01T00:00:00Z",
-            },
-          }),
-        );
-
-        const digestHex = "b".repeat(128);
-        const sri = `sha512-${Buffer.from(digestHex, "hex").toString("base64")}`;
-        const evilRt: LifecycleRuntime = {
+        const slowGate = new Promise<void>((resolve) => {
+          releaseSlowExtract = resolve;
+        });
+        const v2TarGz = buildTarGz([
+          { name: "package/bin/opencode", content: "#!/bin/sh\necho 2.0.0\n" },
+        ]);
+        const slowInstallRt: LifecycleRuntime = {
           ...realRt,
           fetch: (async (input: string | URL | Request) => {
             const url = String(input);
             if (url.endsWith(".tgz")) {
-              return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+              return new Response(Buffer.from(v2TarGz), { status: 200 });
+            }
+            return new Response(
+              JSON.stringify({
+                "dist-tags": { latest: "2.0.0" },
+                versions: {
+                  "2.0.0": {
+                    dist: {
+                      tarball: "https://registry.npmjs.org/opencode-linux-x64/-/pkg-2.0.0.tgz",
+                      integrity: sri,
+                    },
+                  },
+                },
+              }),
+              { status: 200 },
+            );
+          }) as typeof fetch,
+          hashFile: async () => digestHex,
+          spawn: async (spawnInput) => {
+            events.push("install-extract-start");
+            markExtractStarted();
+            await slowGate;
+            const out = await realRt.spawn(spawnInput);
+            events.push("install-extract-done");
+            return out;
+          },
+        };
+
+        const installPromise = installRecipe(OPENCODE_RECIPE, slowInstallRt, dirs, {
+          platform: "linux",
+          arch: "x64",
+        });
+        await extractStarted;
+        const removePromise = removeRecipeInstallation(realRt, dirs, OPENCODE_RECIPE).then(() => {
+          events.push("remove-done");
+        });
+        releaseSlowExtract();
+        await Promise.all([installPromise, removePromise]);
+
+        // Remove must wait until install completely finishes releasing opencode.lock!
+        NodeAssert.deepEqual(events, [
+          "install-extract-start",
+          "install-extract-done",
+          "remove-done",
+        ]);
+        NodeAssert.equal(readInstallRecords(realRt, dirs)["opencode"], undefined);
+        NodeAssert.equal(readInstallRecords(realRt, dirs)["claude"]?.version, "1.5.0");
+      },
+    );
+
+    NodeTest.it(
+      "blocks path traversal, symlink entries, and decompression bombs BEFORE extracting to disk",
+      async () => {
+        const providersRoot = NodePath.join(TEST_ROOT, "pre-extract-guard");
+        const dirs = { providersRoot };
+        const realRt = createNodeRuntime();
+        const digestHex = "b".repeat(128);
+        const sri = `sha512-${Buffer.from(digestHex, "hex").toString("base64")}`;
+
+        let spawnCalls = 0;
+        const makeEvilArchiveRt = (archiveBytes: Uint8Array): LifecycleRuntime => ({
+          ...realRt,
+          fetch: (async (input: string | URL | Request) => {
+            const url = String(input);
+            if (url.endsWith(".tgz")) {
+              return new Response(Buffer.from(archiveBytes), { status: 200 });
             }
             return new Response(
               JSON.stringify({
@@ -470,26 +548,182 @@ NodeTest.describe(
             );
           }) as typeof fetch,
           hashFile: async () => digestHex,
-          spawn: async (spawnInput) => {
-            const destIdx = spawnInput.args.indexOf("-C");
-            const destDir = spawnInput.args[destIdx + 1]!;
-            NodeFS.mkdirSync(destDir, { recursive: true });
-            NodeFS.symlinkSync("../../../outside-secret", NodePath.join(destDir, "escape-link"));
+          spawn: async () => {
+            spawnCalls += 1;
             return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
           },
+        });
+
+        const traversalTarGz = buildTarGz([
+          { name: "../../outside/pwned.sh", content: "echo pwn" },
+        ]);
+        await NodeAssert.rejects(
+          () =>
+            installRecipe(OPENCODE_RECIPE, makeEvilArchiveRt(traversalTarGz), dirs, {
+              platform: "linux",
+              arch: "x64",
+            }),
+          /path traversal/i,
+        );
+
+        const symlinkTarGz = buildTarGz([{ name: "package/bin/opencode", typeFlag: "2" }]);
+        await NodeAssert.rejects(
+          () =>
+            installRecipe(OPENCODE_RECIPE, makeEvilArchiveRt(symlinkTarGz), dirs, {
+              platform: "linux",
+              arch: "x64",
+            }),
+          /unsafe tar entry type/i,
+        );
+
+        // Declared uncompressed size > 8x maxDownloadBytes
+        const bombTarGz = buildTarGz([
+          {
+            name: "package/bin/opencode",
+            content: "tiny",
+            declaredSizeOverride: OPENCODE_RECIPE.maxDownloadBytes * 9,
+          },
+        ]);
+        await NodeAssert.rejects(
+          () =>
+            installRecipe(OPENCODE_RECIPE, makeEvilArchiveRt(bombTarGz), dirs, {
+              platform: "linux",
+              arch: "x64",
+            }),
+          /Truncated tar archive|exceeds cap/i,
+        );
+
+        // Zero extraction subprocesses were spawned!
+        NodeAssert.equal(spawnCalls, 0);
+      },
+    );
+
+    NodeTest.it(
+      "rolls back both setup.json and targetDir on shim write failure, cleans fresh-install partial dirs, and recovers WAL journals after crash",
+      async () => {
+        const providersRoot = NodePath.join(TEST_ROOT, "wal-crash-recovery");
+        const dirs = { providersRoot };
+        const realRt = createNodeRuntime();
+        const digestHex = "c".repeat(128);
+        const sri = `sha512-${Buffer.from(digestHex, "hex").toString("base64")}`;
+        const validTarGz = buildTarGz([
+          { name: "package/bin/opencode", content: "#!/bin/sh\necho 1.2.0\n" },
+        ]);
+
+        // 1. Fresh install where shim write throws -> must leave NO partial targetDir AND NO setup.json record!
+        const shimFailRt: LifecycleRuntime = {
+          ...realRt,
+          fs: {
+            ...realRt.fs,
+            writeFile: (targetPath, data) => {
+              if (targetPath.startsWith(shimsDir(dirs))) {
+                throw new Error("simulated disk full writing shim");
+              }
+              realRt.fs.writeFile(targetPath, data);
+            },
+          },
+          fetch: (async (input: string | URL | Request) => {
+            const url = String(input);
+            if (url.endsWith(".tgz")) {
+              return new Response(Buffer.from(validTarGz), { status: 200 });
+            }
+            return new Response(
+              JSON.stringify({
+                "dist-tags": { latest: "1.2.0" },
+                versions: {
+                  "1.2.0": {
+                    dist: {
+                      tarball: "https://registry.npmjs.org/opencode-linux-x64/-/pkg-1.2.0.tgz",
+                      integrity: sri,
+                    },
+                  },
+                },
+              }),
+              { status: 200 },
+            );
+          }) as typeof fetch,
+          hashFile: async () => digestHex,
         };
 
         await NodeAssert.rejects(
           () =>
-            installRecipe(OPENCODE_RECIPE, evilRt, dirs, {
+            installRecipe(OPENCODE_RECIPE, shimFailRt, dirs, {
               platform: "linux",
               arch: "x64",
             }),
-          /symbolic link escaping/i,
+          /simulated disk full writing shim/,
         );
-        // Existing v1.0.0 remains completely intact!
-        NodeAssert.equal(NodeFS.existsSync(v1Exe), true);
+        NodeAssert.equal(readInstallRecords(realRt, dirs)["opencode"], undefined);
+        NodeAssert.equal(NodeFS.existsSync(versionDir(dirs, "opencode", "1.2.0")), false);
+
+        // 2. Simulate a crashed process (dead PID 99999998) that moved v1.0.0 -> v1.0.0.rollback-99999998-abcd
+        //    at stage "target-swapped" BEFORE committing -> sweepStaleProviderStaging MUST restore v1.0.0, NEVER delete rollback!
+        const v1Target = versionDir(dirs, "opencode", "1.0.0");
+        const v1Rollback = `${v1Target}.rollback-99999998-abcd`;
+        NodeFS.mkdirSync(NodePath.join(v1Rollback, "package", "bin"), { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(v1Rollback, "package", "bin", "opencode"),
+          "#!/bin/sh\necho 1.0.0\n",
+        );
+        const locksFolder = NodePath.join(providersRoot, "locks");
+        NodeFS.mkdirSync(locksFolder, { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(locksFolder, "opencode.txn.json"),
+          JSON.stringify({
+            schemaVersion: 1,
+            cliId: "opencode",
+            commandName: "opencode",
+            binaryCandidates: ["package/bin/opencode"],
+            targetVersion: "1.0.0",
+            targetSha256: "f".repeat(64),
+            installedAt: "2026-02-01T00:00:00.000Z",
+            targetDir: v1Target,
+            stagingDir: NodePath.join(binDir(dirs, "opencode"), ".staging-1.0.0-99999998-abcd"),
+            rollbackDir: v1Rollback,
+            previousRecord: {
+              version: "1.0.0",
+              sha256: "e".repeat(64),
+              installedAt: "2026-01-01T00:00:00.000Z",
+            },
+            stage: "target-swapped",
+            pid: 99999998,
+            updatedAtMs: 1_700_000_000_000,
+          }),
+        );
+
+        sweepStaleProviderStaging(realRt, dirs, "opencode", { isPidAlive: () => false });
+        NodeAssert.equal(
+          NodeFS.existsSync(NodePath.join(v1Target, "package", "bin", "opencode")),
+          true,
+        );
+        NodeAssert.equal(NodeFS.existsSync(v1Rollback), false);
         NodeAssert.equal(readInstallRecords(realRt, dirs)["opencode"]?.version, "1.0.0");
+
+        // 3. Simulate a crashed process at stage "records-committed" (target & setup.json succeeded, shim missing)
+        //    -> sweepStaleProviderStaging MUST roll forward and write the missing shim!
+        NodeFS.unlinkSync(NodePath.join(shimsDir(dirs), "opencode"));
+        NodeFS.writeFileSync(
+          NodePath.join(locksFolder, "opencode.txn.json"),
+          JSON.stringify({
+            schemaVersion: 1,
+            cliId: "opencode",
+            commandName: "opencode",
+            binaryCandidates: ["package/bin/opencode"],
+            targetVersion: "1.0.0",
+            targetSha256: "e".repeat(64),
+            installedAt: "2026-01-01T00:00:00.000Z",
+            targetDir: v1Target,
+            stagingDir: NodePath.join(binDir(dirs, "opencode"), ".staging-1.0.0-99999997-efgh"),
+            rollbackDir: null,
+            previousRecord: null,
+            stage: "records-committed",
+            pid: 99999997,
+            updatedAtMs: 1_700_000_000_000,
+          }),
+        );
+        sweepStaleProviderStaging(realRt, dirs, "opencode", { isPidAlive: () => false });
+        NodeAssert.equal(NodeFS.existsSync(NodePath.join(shimsDir(dirs), "opencode")), true);
+        NodeAssert.equal(NodeFS.existsSync(NodePath.join(locksFolder, "opencode.txn.json")), false);
       },
     );
   },

@@ -51,6 +51,13 @@ export function createNodeFs(): SetupFs {
         return undefined;
       }
     },
+    readBytes: (targetPath) => {
+      try {
+        return NodeFS.readFileSync(targetPath);
+      } catch {
+        return undefined;
+      }
+    },
     mkdir: (targetPath) => NodeFS.mkdirSync(targetPath, { recursive: true }),
     writeFile: (targetPath, data) => NodeFS.writeFileSync(targetPath, data),
     exclusiveCreateFile: (targetPath, data) => {

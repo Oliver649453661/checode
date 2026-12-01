@@ -1,18 +1,21 @@
 // @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics globalDate:off -- Writes ISO timestamp in setup.json records.
+// @effect-diagnostics globalDate:off -- Writes ISO timestamp in setup.json records and transaction journals.
 // @effect-diagnostics globalTimers:off -- Bounded lock retry sleep in plain Promise setup helpers.
 import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeZlib from "node:zlib";
 import type { CliRecipe } from "./Recipes.ts";
 import { resolveLatest } from "./Releases.ts";
 import { LifecycleError, type InstallRecord, type LifecycleRuntime } from "./Types.ts";
 
 const SAFE_ID_PATTERN = /^[a-zA-Z0-9._-]+$/;
 const LOCK_TIMEOUT_MS = 120_000;
-const LOCK_STALE_MS = 30 * 60_000;
+const LOCK_UNKNOWN_PID_STALE_MS = 30 * 60_000;
+const LOCK_CORRUPT_GRACE_MS = 2_000;
 const LOCK_POLL_MS = 25;
 const EXTRACTION_SIZE_MULTIPLIER = 8;
+const MAX_ARCHIVE_ENTRIES = 10_000;
 
 // oxlint-disable-next-line checode/no-global-process-runtime -- Default host platform when caller omits explicit platform.
 const hostPlatform = (): NodeJS.Platform => NodeOS.platform();
@@ -26,6 +29,23 @@ const pathFor = (target: string): typeof NodePath.posix =>
 export interface SetupDirs {
   /** In-app providers root: `<baseDir>/providers` (e.g. `D:\Checode\providers`). */
   readonly providersRoot: string;
+}
+
+interface ProviderInstallTransaction {
+  readonly schemaVersion: 1;
+  readonly cliId: string;
+  readonly commandName: string;
+  readonly binaryCandidates: readonly string[];
+  readonly targetVersion: string;
+  readonly targetSha256: string;
+  readonly installedAt: string;
+  readonly targetDir: string;
+  readonly stagingDir: string;
+  readonly rollbackDir: string | null;
+  readonly previousRecord: InstallRecord | null;
+  readonly stage: "prepared" | "target-swapped" | "records-committed";
+  readonly pid: number;
+  readonly updatedAtMs: number;
 }
 
 function assertNotAborted(signal?: AbortSignal): void {
@@ -53,6 +73,28 @@ export function shimsDir(dirs: SetupDirs): string {
   return pathFor(dirs.providersRoot).join(dirs.providersRoot, "shims");
 }
 
+function locksDir(dirs: SetupDirs): string {
+  return pathFor(dirs.providersRoot).join(dirs.providersRoot, "locks");
+}
+
+function providerLockPath(dirs: SetupDirs, cliId: string): string {
+  return pathFor(dirs.providersRoot).join(
+    locksDir(dirs),
+    `${assertSafeSegment(cliId, "cliId")}.lock`,
+  );
+}
+
+function recordsLockPath(dirs: SetupDirs): string {
+  return pathFor(dirs.providersRoot).join(locksDir(dirs), "setup-json.lock");
+}
+
+function transactionJournalPath(dirs: SetupDirs, cliId: string): string {
+  return pathFor(dirs.providersRoot).join(
+    locksDir(dirs),
+    `${assertSafeSegment(cliId, "cliId")}.txn.json`,
+  );
+}
+
 export function versionDir(dirs: SetupDirs, cliId: string, version: string): string {
   const p = pathFor(dirs.providersRoot);
   return p.join(binDir(dirs, cliId), "versions", assertSafeSegment(version, "version"));
@@ -60,6 +102,11 @@ export function versionDir(dirs: SetupDirs, cliId: string, version: string): str
 
 function recordsPath(dirs: SetupDirs): string {
   return pathFor(dirs.providersRoot).join(dirs.providersRoot, "setup.json");
+}
+
+function directoryExists(runtime: LifecycleRuntime, targetPath: string): boolean {
+  if (runtime.fs.exists) return runtime.fs.exists(targetPath);
+  return runtime.fs.readDir(targetPath).length > 0;
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -93,15 +140,23 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 const inProcessLocks = new Map<string, Promise<void>>();
 
 /**
- * Acquires both an in-process queue and a cross-process atomic lockfile (`flag: "wx"`),
- * automatically reaping lockfiles left behind by dead processes.
+ * Acquires both an in-process queue and a cross-process atomic lockfile (`flag: "wx"`).
+ * Never evicts a lock owned by a live PID regardless of age, and waits past a grace window
+ * before reaping corrupt/unparseable lockfiles so concurrent writers cannot be raced.
  */
 async function withProviderLock<T>(
   runtime: LifecycleRuntime,
   lockFilePath: string,
   fn: () => Promise<T>,
-  signal?: AbortSignal,
+  options?: {
+    readonly signal?: AbortSignal | undefined;
+    readonly isPidAlive?: ((pid: number) => boolean) | undefined;
+    readonly now?: (() => number) | undefined;
+  },
 ): Promise<T> {
+  const signal = options?.signal;
+  const checkAlive = options?.isPidAlive ?? isProcessAlive;
+  const nowFn = options?.now ?? Date.now;
   const p = pathFor(lockFilePath);
   const previous = inProcessLocks.get(lockFilePath) ?? Promise.resolve();
   let releaseInProcess!: () => void;
@@ -118,13 +173,14 @@ async function withProviderLock<T>(
     assertNotAborted(signal);
     if (runtime.fs.exclusiveCreateFile) {
       runtime.fs.mkdir(p.dirname(lockFilePath));
-      const deadline = Date.now() + LOCK_TIMEOUT_MS;
+      const deadline = nowFn() + LOCK_TIMEOUT_MS;
+      let corruptSinceMs: number | undefined;
       while (true) {
         assertNotAborted(signal);
         const payload = JSON.stringify({
           pid: process.pid,
           nonce,
-          createdAtMs: Date.now(),
+          createdAtMs: nowFn(),
         });
         if (runtime.fs.exclusiveCreateFile(lockFilePath, payload)) {
           holdsDiskLock = true;
@@ -137,19 +193,29 @@ async function withProviderLock<T>(
               readonly pid?: unknown;
               readonly createdAtMs?: unknown;
             };
-            const ownerPid = typeof parsed.pid === "number" ? parsed.pid : -1;
-            const ageMs =
-              typeof parsed.createdAtMs === "number" ? Date.now() - parsed.createdAtMs : 0;
-            if ((ownerPid > 0 && !isProcessAlive(ownerPid)) || ageMs > LOCK_STALE_MS) {
+            corruptSinceMs = undefined;
+            const ownerPid =
+              typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) ? parsed.pid : -1;
+            const ageMs = typeof parsed.createdAtMs === "number" ? nowFn() - parsed.createdAtMs : 0;
+            if (ownerPid > 0) {
+              if (!checkAlive(ownerPid)) {
+                runtime.fs.remove(lockFilePath);
+                continue;
+              }
+            } else if (ageMs > LOCK_UNKNOWN_PID_STALE_MS) {
               runtime.fs.remove(lockFilePath);
               continue;
             }
           } catch {
-            runtime.fs.remove(lockFilePath);
-            continue;
+            corruptSinceMs ??= nowFn();
+            if (nowFn() - corruptSinceMs >= LOCK_CORRUPT_GRACE_MS) {
+              runtime.fs.remove(lockFilePath);
+              corruptSinceMs = undefined;
+              continue;
+            }
           }
         }
-        if (Date.now() >= deadline) {
+        if (nowFn() >= deadline) {
           throw new LifecycleError(
             "verify",
             `Timed out waiting for provider setup lock: ${lockFilePath}`,
@@ -175,6 +241,27 @@ async function withProviderLock<T>(
   }
 }
 
+function writeJsonAtomically(runtime: LifecycleRuntime, targetPath: string, value: unknown): void {
+  const p = pathFor(targetPath);
+  const dir = p.dirname(targetPath);
+  runtime.fs.mkdir(dir);
+  const serialized = `${JSON.stringify(value, null, 2)}\n`;
+  if (runtime.fs.rename) {
+    const temp = p.join(
+      dir,
+      `.${p.basename(targetPath)}.${process.pid}.${NodeCrypto.randomUUID().slice(0, 8)}.tmp`,
+    );
+    try {
+      runtime.fs.writeFile(temp, serialized);
+      runtime.fs.rename(temp, targetPath);
+      return;
+    } finally {
+      runtime.fs.remove(temp);
+    }
+  }
+  runtime.fs.writeFile(targetPath, serialized);
+}
+
 export function readInstallRecords(
   runtime: LifecycleRuntime,
   dirs: SetupDirs,
@@ -196,29 +283,12 @@ function writeInstallRecordsAtomically(
   dirs: SetupDirs,
   records: Record<string, InstallRecord>,
 ): void {
-  const p = pathFor(dirs.providersRoot);
-  runtime.fs.mkdir(dirs.providersRoot);
-  const target = recordsPath(dirs);
-  const serialized = `${JSON.stringify(records, null, 2)}\n`;
-  if (runtime.fs.rename) {
-    const temp = p.join(
-      dirs.providersRoot,
-      `.setup.json.${process.pid}.${NodeCrypto.randomUUID().slice(0, 8)}.tmp`,
-    );
-    try {
-      runtime.fs.writeFile(temp, serialized);
-      runtime.fs.rename(temp, target);
-      return;
-    } finally {
-      runtime.fs.remove(temp);
-    }
-  }
-  runtime.fs.writeFile(target, serialized);
+  writeJsonAtomically(runtime, recordsPath(dirs), records);
 }
 
 /**
- * Serializes `setup.json` updates across fibers and OS processes:
- * locks `setup.json.lock`, re-reads latest records, merges via `mutator`, and writes atomically.
+ * Serializes `setup.json` updates across fibers and OS processes via `<providersRoot>/locks/setup-json.lock`:
+ * re-reads latest records, merges via `mutator`, and writes atomically.
  */
 export async function mutateInstallRecords(
   runtime: LifecycleRuntime,
@@ -226,41 +296,229 @@ export async function mutateInstallRecords(
   mutator: (records: Record<string, InstallRecord>) => void,
   signal?: AbortSignal,
 ): Promise<Record<string, InstallRecord>> {
-  const lockPath = `${recordsPath(dirs)}.lock`;
   return withProviderLock(
     runtime,
-    lockPath,
+    recordsLockPath(dirs),
     async () => {
       const latest = readInstallRecords(runtime, dirs);
       mutator(latest);
       writeInstallRecordsAtomically(runtime, dirs, latest);
       return latest;
     },
-    signal,
+    { signal },
   );
 }
 
+function writeInAppShimByName(
+  runtime: LifecycleRuntime,
+  dirs: SetupDirs,
+  commandName: string,
+  executablePath: string,
+): void {
+  const p = pathFor(dirs.providersRoot);
+  const dir = shimsDir(dirs);
+  runtime.fs.mkdir(dir);
+  const isJs = /\.(?:m|c)?js$/i.test(executablePath);
+  if (isWindowsStylePath(dirs.providersRoot)) {
+    const shimPath = p.join(dir, `${commandName}.cmd`);
+    const escapedExe = executablePath.replace(/"/g, '""');
+    const body = isJs
+      ? `@echo off\r\nsetlocal\r\nif defined CHECODE_NODE_EXE (\r\n  "%CHECODE_NODE_EXE%" "${escapedExe}" %*\r\n) else (\r\n  node "${escapedExe}" %*\r\n)\r\n`
+      : `@echo off\r\n"${escapedExe}" %*\r\n`;
+    runtime.fs.writeFile(shimPath, body);
+  } else {
+    const shimPath = p.join(dir, commandName);
+    const sq = `'${executablePath.replace(/'/g, `'\\''`)}'`;
+    const body = isJs
+      ? `#!/bin/sh\nexec "\${CHECODE_NODE_EXE:-node}" ${sq} "$@"\n`
+      : `#!/bin/sh\nexec ${sq} "$@"\n`;
+    runtime.fs.writeFile(shimPath, body);
+    runtime.fs.chmod?.(shimPath, 0o755);
+  }
+}
+
+function removeInAppShimByName(
+  runtime: LifecycleRuntime,
+  dirs: SetupDirs,
+  commandName: string,
+): void {
+  const p = pathFor(dirs.providersRoot);
+  const sDir = shimsDir(dirs);
+  runtime.fs.remove(p.join(sDir, commandName));
+  runtime.fs.remove(p.join(sDir, `${commandName}.cmd`));
+}
+
+function writeInAppShim(
+  runtime: LifecycleRuntime,
+  dirs: SetupDirs,
+  recipe: CliRecipe,
+  executablePath: string,
+): void {
+  writeInAppShimByName(runtime, dirs, recipe.commandName, executablePath);
+}
+
+function findFirstBinaryCandidate(
+  rootDir: string,
+  candidates: readonly string[],
+  runtime: LifecycleRuntime,
+): string | undefined {
+  for (const rel of candidates) {
+    const found = findInstalledBinary(rootDir, rel, runtime);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+function writeTransactionJournal(
+  runtime: LifecycleRuntime,
+  dirs: SetupDirs,
+  txn: ProviderInstallTransaction,
+): void {
+  writeJsonAtomically(runtime, transactionJournalPath(dirs, txn.cliId), txn);
+}
+
+function readTransactionJournal(
+  runtime: LifecycleRuntime,
+  dirs: SetupDirs,
+  cliId: string,
+): ProviderInstallTransaction | undefined {
+  const raw = runtime.fs.readTextFile(transactionJournalPath(dirs, cliId));
+  if (raw === undefined) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as Partial<ProviderInstallTransaction>;
+    if (
+      parsed.schemaVersion === 1 &&
+      typeof parsed.cliId === "string" &&
+      typeof parsed.targetVersion === "string" &&
+      typeof parsed.targetDir === "string" &&
+      typeof parsed.stagingDir === "string" &&
+      typeof parsed.commandName === "string" &&
+      Array.isArray(parsed.binaryCandidates) &&
+      (parsed.stage === "prepared" ||
+        parsed.stage === "target-swapped" ||
+        parsed.stage === "records-committed")
+    ) {
+      return parsed as ProviderInstallTransaction;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Sweeps abandoned `.staging-<ver>-<pid>-*` and `.rollback-<pid>-*` directories left by crashed processes.
+ * Reconciles any interrupted transaction journal left by a crashed process:
+ * - `records-committed` with valid binary -> rolls forward (ensures shim, removes `.rollback` & `.staging`).
+ * - `prepared` / `target-swapped` (or missing binary) -> rolls back (restores `.rollback -> targetDir` and `setup.json`).
+ */
+function recoverProviderTransactionSync(
+  runtime: LifecycleRuntime,
+  dirs: SetupDirs,
+  cliId: string,
+  options?: { readonly isPidAlive?: ((pid: number) => boolean) | undefined },
+): boolean {
+  const journalFile = transactionJournalPath(dirs, cliId);
+  const txn = readTransactionJournal(runtime, dirs, cliId);
+  if (txn === undefined) {
+    return false;
+  }
+  const checkAlive = options?.isPidAlive ?? isProcessAlive;
+  if (txn.pid === process.pid || (txn.pid > 0 && checkAlive(txn.pid))) {
+    return false;
+  }
+
+  if (txn.stage === "records-committed") {
+    const committedExe = findFirstBinaryCandidate(txn.targetDir, txn.binaryCandidates, runtime);
+    if (committedExe !== undefined) {
+      if (!isWindowsStylePath(dirs.providersRoot)) {
+        runtime.fs.chmod?.(committedExe, 0o755);
+      }
+      writeInAppShimByName(runtime, dirs, txn.commandName, committedExe);
+      if (txn.rollbackDir !== null) runtime.fs.remove(txn.rollbackDir);
+      runtime.fs.remove(txn.stagingDir);
+      runtime.fs.remove(journalFile);
+      return true;
+    }
+  }
+
+  // Roll back incomplete transaction
+  if (txn.rollbackDir !== null && directoryExists(runtime, txn.rollbackDir)) {
+    runtime.fs.remove(txn.targetDir);
+    if (runtime.fs.rename) {
+      runtime.fs.rename(txn.rollbackDir, txn.targetDir);
+    } else {
+      copyTreeFallback(txn.rollbackDir, txn.targetDir, runtime);
+      runtime.fs.remove(txn.rollbackDir);
+    }
+  } else if (txn.previousRecord === null || txn.previousRecord.version !== txn.targetVersion) {
+    runtime.fs.remove(txn.targetDir);
+  }
+
+  const records = readInstallRecords(runtime, dirs);
+  if (txn.previousRecord === null) {
+    delete records[cliId];
+    removeInAppShimByName(runtime, dirs, txn.commandName);
+  } else {
+    records[cliId] = txn.previousRecord;
+    const restoredRoot = versionDir(dirs, cliId, txn.previousRecord.version);
+    const restoredExe = findFirstBinaryCandidate(restoredRoot, txn.binaryCandidates, runtime);
+    if (restoredExe !== undefined) {
+      writeInAppShimByName(runtime, dirs, txn.commandName, restoredExe);
+    }
+  }
+  writeInstallRecordsAtomically(runtime, dirs, records);
+  runtime.fs.remove(txn.stagingDir);
+  runtime.fs.remove(journalFile);
+  return true;
+}
+
+/**
+ * Recovers interrupted install journals first, then sweeps abandoned `.staging-*` directories.
+ * Orphan `.rollback-*` directories from dead processes are restored if their `<ver>` directory is missing,
+ * never blindly deleted before verifying `<ver>` exists.
  */
 export function sweepStaleProviderStaging(
   runtime: LifecycleRuntime,
   dirs: SetupDirs,
   cliId: string,
+  options?: { readonly isPidAlive?: ((pid: number) => boolean) | undefined },
 ): number {
+  const checkAlive = options?.isPidAlive ?? isProcessAlive;
+  let swept = 0;
+  if (recoverProviderTransactionSync(runtime, dirs, cliId, { isPidAlive: checkAlive })) {
+    swept += 1;
+  }
   const p = pathFor(dirs.providersRoot);
   const providerRoot = binDir(dirs, cliId);
-  let swept = 0;
   for (const dirToScan of [providerRoot, p.join(providerRoot, "versions")]) {
     for (const entry of runtime.fs.readDir(dirToScan)) {
       const stagingMatch = /^\.staging-.+-(\d+)(?:-[a-zA-Z0-9]+)?$/.exec(entry);
-      const rollbackMatch = /^.+\.rollback-(\d+)(?:-[a-zA-Z0-9]+)?$/.exec(entry);
-      const pidText = stagingMatch?.[1] ?? rollbackMatch?.[1];
-      if (pidText === undefined) continue;
-      const ownerPid = Number(pidText);
-      if (ownerPid === process.pid || isProcessAlive(ownerPid)) continue;
-      runtime.fs.remove(p.join(dirToScan, entry));
-      swept += 1;
+      if (stagingMatch?.[1] !== undefined) {
+        const ownerPid = Number(stagingMatch[1]);
+        if (ownerPid === process.pid || checkAlive(ownerPid)) continue;
+        runtime.fs.remove(p.join(dirToScan, entry));
+        swept += 1;
+        continue;
+      }
+      const rollbackMatch = /^(.+)\.rollback-(\d+)(?:-[a-zA-Z0-9]+)?$/.exec(entry);
+      if (rollbackMatch?.[1] !== undefined && rollbackMatch[2] !== undefined) {
+        const versionSegment = rollbackMatch[1];
+        const ownerPid = Number(rollbackMatch[2]);
+        if (ownerPid === process.pid || checkAlive(ownerPid)) continue;
+        const fullRollback = p.join(dirToScan, entry);
+        const canonicalTarget = p.join(dirToScan, versionSegment);
+        if (!directoryExists(runtime, canonicalTarget)) {
+          if (runtime.fs.rename) {
+            runtime.fs.rename(fullRollback, canonicalTarget);
+          } else {
+            copyTreeFallback(fullRollback, canonicalTarget, runtime);
+            runtime.fs.remove(fullRollback);
+          }
+        } else {
+          runtime.fs.remove(fullRollback);
+        }
+        swept += 1;
+      }
     }
   }
   return swept;
@@ -288,39 +546,7 @@ export function installedExecutable(
     recipe.binaryPath,
     ...(recipe.binaryCandidates ?? []),
   ];
-  for (const rel of candidates) {
-    const found = findInstalledBinary(root, rel, runtime);
-    if (found !== undefined) return found;
-  }
-  return undefined;
-}
-
-function writeInAppShim(
-  runtime: LifecycleRuntime,
-  dirs: SetupDirs,
-  recipe: CliRecipe,
-  executablePath: string,
-): void {
-  const p = pathFor(dirs.providersRoot);
-  const dir = shimsDir(dirs);
-  runtime.fs.mkdir(dir);
-  const isJs = /\.(?:m|c)?js$/i.test(executablePath);
-  if (isWindowsStylePath(dirs.providersRoot)) {
-    const shimPath = p.join(dir, `${recipe.commandName}.cmd`);
-    const escapedExe = executablePath.replace(/"/g, '""');
-    const body = isJs
-      ? `@echo off\r\nsetlocal\r\nif defined CHECODE_NODE_EXE (\r\n  "%CHECODE_NODE_EXE%" "${escapedExe}" %*\r\n) else (\r\n  node "${escapedExe}" %*\r\n)\r\n`
-      : `@echo off\r\n"${escapedExe}" %*\r\n`;
-    runtime.fs.writeFile(shimPath, body);
-  } else {
-    const shimPath = p.join(dir, recipe.commandName);
-    const sq = `'${executablePath.replace(/'/g, `'\\''`)}'`;
-    const body = isJs
-      ? `#!/bin/sh\nexec "\${CHECODE_NODE_EXE:-node}" ${sq} "$@"\n`
-      : `#!/bin/sh\nexec ${sq} "$@"\n`;
-    runtime.fs.writeFile(shimPath, body);
-    runtime.fs.chmod?.(shimPath, 0o755);
-  }
+  return findFirstBinaryCandidate(root, candidates, runtime);
 }
 
 function normalizeComparablePath(target: string): string {
@@ -362,18 +588,19 @@ export async function removeRecipeInstallation(
   },
 ): Promise<void> {
   assertNotProtectedManagedBinary(dirs, recipe, options?.protectedBinaryPaths);
-  const p = pathFor(dirs.providersRoot);
-  runtime.fs.remove(binDir(dirs, recipe.id));
-  const sDir = shimsDir(dirs);
-  runtime.fs.remove(p.join(sDir, recipe.commandName));
-  runtime.fs.remove(p.join(sDir, `${recipe.commandName}.cmd`));
-  await mutateInstallRecords(
+  await withProviderLock(
     runtime,
-    dirs,
-    (records) => {
-      delete records[recipe.id];
+    providerLockPath(dirs, recipe.id),
+    async () => {
+      assertNotProtectedManagedBinary(dirs, recipe, options?.protectedBinaryPaths);
+      sweepStaleProviderStaging(runtime, dirs, recipe.id);
+      await mutateInstallRecords(runtime, dirs, (records) => {
+        delete records[recipe.id];
+      });
+      removeInAppShimByName(runtime, dirs, recipe.commandName);
+      runtime.fs.remove(binDir(dirs, recipe.id));
     },
-    options?.signal,
+    { signal: options?.signal },
   );
 }
 
@@ -432,6 +659,231 @@ async function downloadCapped(
   }
 }
 
+function validateArchiveEntryPath(rawEntryName: string): void {
+  if (rawEntryName.length === 0 || rawEntryName.includes("\0")) {
+    throw new LifecycleError("verify", "Archive contains empty or NUL-byte entry path.");
+  }
+  const normalized = rawEntryName.replace(/\\/g, "/");
+  if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+    throw new LifecycleError("verify", `Refusing absolute path in archive: ${rawEntryName}`);
+  }
+  const segments = normalized.split("/");
+  for (const segment of segments) {
+    if (segment === "..") {
+      throw new LifecycleError("verify", `Refusing path traversal in archive: ${rawEntryName}`);
+    }
+  }
+  if (segments.length > 32) {
+    throw new LifecycleError(
+      "verify",
+      `Archive directory nesting exceeds safety limit: ${rawEntryName}`,
+    );
+  }
+}
+
+function parseOctalField(buf: Uint8Array, offset: number, length: number): number {
+  let raw = "";
+  for (let i = offset; i < offset + length; i += 1) {
+    const byte = buf[i]!;
+    if (byte === 0) break;
+    raw += String.fromCharCode(byte);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return 0;
+  const parsed = Number.parseInt(trimmed, 8);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new LifecycleError("verify", `Malformed octal header field in tar archive: ${trimmed}`);
+  }
+  return parsed;
+}
+
+function readTarNullTerminatedString(buf: Uint8Array, offset: number, length: number): string {
+  let end = offset;
+  while (end < offset + length && buf[end] !== 0) end += 1;
+  return Buffer.from(buf.subarray(offset, end)).toString("utf8");
+}
+
+function inspectTarBytes(tarBytes: Uint8Array, maxExtractedBytes: number): void {
+  let offset = 0;
+  let totalBytes = 0;
+  let entries = 0;
+  let pendingLongName: string | undefined;
+
+  while (offset + 512 <= tarBytes.length) {
+    const header = tarBytes.subarray(offset, offset + 512);
+    let allZero = true;
+    for (let i = 0; i < 512; i += 1) {
+      if (header[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    entries += 1;
+    if (entries > MAX_ARCHIVE_ENTRIES) {
+      throw new LifecycleError(
+        "verify",
+        `Archive entry count exceeds safety limit (${MAX_ARCHIVE_ENTRIES}).`,
+      );
+    }
+
+    const namePart = readTarNullTerminatedString(header, 0, 100);
+    const prefixPart = readTarNullTerminatedString(header, 345, 155);
+    const entrySize = parseOctalField(header, 124, 12);
+    const typeFlagByte = header[156]!;
+    const typeFlag = typeFlagByte === 0 ? "0" : String.fromCharCode(typeFlagByte);
+
+    offset += 512;
+    const paddedDataBytes = Math.ceil(entrySize / 512) * 512;
+    if (offset + paddedDataBytes > tarBytes.length) {
+      throw new LifecycleError("verify", "Truncated tar archive stream.");
+    }
+
+    if (typeFlag === "L") {
+      pendingLongName = readTarNullTerminatedString(tarBytes, offset, entrySize);
+      offset += paddedDataBytes;
+      continue;
+    }
+    if (typeFlag === "x" || typeFlag === "g") {
+      offset += paddedDataBytes;
+      continue;
+    }
+
+    const entryName =
+      pendingLongName ?? (prefixPart.length > 0 ? `${prefixPart}/${namePart}` : namePart);
+    pendingLongName = undefined;
+
+    validateArchiveEntryPath(entryName);
+
+    if (typeFlag !== "0" && typeFlag !== "5") {
+      throw new LifecycleError(
+        "verify",
+        `Refusing unsafe tar entry type "${typeFlag}" (links/devices forbidden): ${entryName}`,
+      );
+    }
+
+    totalBytes += entrySize;
+    if (totalBytes > maxExtractedBytes) {
+      throw new LifecycleError(
+        "verify",
+        `Archive declared uncompressed size (${totalBytes} bytes) exceeds cap (${maxExtractedBytes} bytes).`,
+      );
+    }
+    offset += paddedDataBytes;
+  }
+}
+
+function inspectZipBytes(zipBytes: Uint8Array, maxExtractedBytes: number): void {
+  const buf = Buffer.from(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+  if (buf.length < 22) {
+    throw new LifecycleError("verify", "Malformed zip archive (too short).");
+  }
+  let eocdOffset = -1;
+  const minSearch = Math.max(0, buf.length - 65_557);
+  for (let i = buf.length - 22; i >= minSearch; i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new LifecycleError("verify", "Malformed zip archive (missing central directory).");
+  }
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  if (totalEntries > MAX_ARCHIVE_ENTRIES) {
+    throw new LifecycleError(
+      "verify",
+      `Zip entry count (${totalEntries}) exceeds safety limit (${MAX_ARCHIVE_ENTRIES}).`,
+    );
+  }
+  const cdSize = buf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  if (cdOffset + cdSize > buf.length) {
+    throw new LifecycleError("verify", "Malformed zip central directory bounds.");
+  }
+
+  let cursor = cdOffset;
+  let totalUncompressed = 0;
+  for (let idx = 0; idx < totalEntries; idx += 1) {
+    if (cursor + 46 > cdOffset + cdSize || buf.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new LifecycleError("verify", "Corrupt zip central directory header.");
+    }
+    const versionMadeBy = buf.readUInt16LE(cursor + 4);
+    const uncompressedSize = buf.readUInt32LE(cursor + 24);
+    const fileNameLen = buf.readUInt16LE(cursor + 28);
+    const extraLen = buf.readUInt16LE(cursor + 30);
+    const commentLen = buf.readUInt16LE(cursor + 32);
+    const externalAttrs = buf.readUInt32LE(cursor + 38);
+    const nameStart = cursor + 46;
+    const nameEnd = nameStart + fileNameLen;
+    if (nameEnd + extraLen + commentLen > cdOffset + cdSize) {
+      throw new LifecycleError("verify", "Truncated zip central directory entry.");
+    }
+    const entryName = buf.subarray(nameStart, nameEnd).toString("utf8");
+    validateArchiveEntryPath(entryName);
+
+    const creatorOs = versionMadeBy >> 8;
+    if (creatorOs === 3) {
+      const unixMode = (externalAttrs >>> 16) & 0o170000;
+      if (unixMode === 0o120000) {
+        throw new LifecycleError("verify", `Refusing symbolic link in zip archive: ${entryName}`);
+      }
+    }
+
+    if (uncompressedSize === 0xffffffff) {
+      throw new LifecycleError("verify", `Zip64 oversized entry exceeds cap: ${entryName}`);
+    }
+    totalUncompressed += uncompressedSize;
+    if (totalUncompressed > maxExtractedBytes) {
+      throw new LifecycleError(
+        "verify",
+        `Zip declared uncompressed size (${totalUncompressed} bytes) exceeds cap (${maxExtractedBytes} bytes).`,
+      );
+    }
+    cursor = nameEnd + extraLen + commentLen;
+  }
+}
+
+/**
+ * Layer-1 pre-extraction archive inspection: validates headers, path traversal, symlinks,
+ * entry counts, and decompression-bomb byte caps BEFORE invoking `tar` / `unzip` / `Expand-Archive`.
+ */
+function inspectArchiveBeforeExtract(
+  archiveKind: CliRecipe["archive"],
+  archivePath: string,
+  runtime: LifecycleRuntime,
+  maxExtractedBytes: number,
+): void {
+  if (archiveKind !== "tar-gz" && archiveKind !== "zip") {
+    return;
+  }
+  const rawBytes = runtime.fs.readBytes?.(archivePath);
+  if (rawBytes === undefined) {
+    return;
+  }
+  if (archiveKind === "tar-gz") {
+    let tarBytes: Uint8Array;
+    try {
+      tarBytes = NodeZlib.gunzipSync(rawBytes, {
+        maxOutputLength: maxExtractedBytes + 1024 * 1024,
+      });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ERR_BUFFER_TOO_LARGE") {
+        throw new LifecycleError(
+          "verify",
+          `Gzip stream exceeds uncompressed size cap (${maxExtractedBytes} bytes) before extraction.`,
+        );
+      }
+      throw new LifecycleError("verify", "Invalid or corrupt tar.gz archive stream.");
+    }
+    inspectTarBytes(tarBytes, maxExtractedBytes);
+    return;
+  }
+  inspectZipBytes(rawBytes, maxExtractedBytes);
+}
+
 async function extract(
   archive: CliRecipe["archive"],
   archivePath: string,
@@ -457,7 +909,7 @@ async function extract(
     archive === "tar-gz"
       ? await runtime.spawn({
           command: "tar",
-          args: ["-xzf", archivePath, "-C", targetDir],
+          args: ["--no-same-owner", "--no-same-permissions", "-xzf", archivePath, "-C", targetDir],
           env: isolatedEnv,
           signal,
           timeoutMs: 600_000,
@@ -502,8 +954,8 @@ async function extract(
 }
 
 /**
- * Inspects an extracted staging directory for path traversal, escaping symlinks, and
- * decompression-bomb size blowups before committing into `versions/<ver>`.
+ * Layer-2 post-extraction staging inspection for path traversal, escaping symlinks, and
+ * uncompressed byte caps before committing into `versions/<ver>`.
  */
 function validateExtractedStagingTree(
   stagingDir: string,
@@ -610,7 +1062,7 @@ export function findInstalledBinary(
   return undefined;
 }
 
-/** Transactional recipe installer with cross-process locking, single staging extract, and rollback. */
+/** Transactional recipe installer with unified provider lock, pre-extract check, WAL journal, and rollback. */
 export async function installRecipe(
   recipe: CliRecipe,
   runtime: LifecycleRuntime,
@@ -631,8 +1083,6 @@ export async function installRecipe(
   const baseEnv = options?.env ?? process.env;
   const p = pathFor(dirs.providersRoot);
 
-  sweepStaleProviderStaging(runtime, dirs, recipe.id);
-
   const asset = await resolveLatest(recipe, runtime, {
     baseUrlOverride: options?.baseUrlOverride,
     platform,
@@ -646,12 +1096,13 @@ export async function installRecipe(
     throw new LifecycleError("unsupported", `${recipe.displayName} has no installable archive.`);
   }
 
-  const versionLockPath = p.join(binDir(dirs, recipe.id), `.install-${asset.version}.lock`);
   return withProviderLock(
     runtime,
-    versionLockPath,
+    providerLockPath(dirs, recipe.id),
     async () => {
       assertNotAborted(options?.signal);
+      sweepStaleProviderStaging(runtime, dirs, recipe.id);
+
       const existing = readInstallRecords(runtime, dirs)[recipe.id];
       if (existing !== undefined && existing.version === asset.version) {
         const executable = installedExecutable(runtime, dirs, recipe, platform);
@@ -674,6 +1125,8 @@ export async function installRecipe(
         tmpDir,
         `${recipe.id}-${asset.version}-${process.pid}-${nonce}${ext}`,
       );
+      const maxExtractedBytes = recipe.maxDownloadBytes * EXTRACTION_SIZE_MULTIPLIER;
+      const candidates = [binRel, recipe.binaryPath, ...(recipe.binaryCandidates ?? [])];
 
       try {
         options?.onPhaseChange?.("downloading");
@@ -692,6 +1145,7 @@ export async function installRecipe(
         if (actualDigest.toLowerCase() !== asset.digest.value.toLowerCase()) {
           throw new LifecycleError("verify", "Checksum mismatch on downloaded CLI archive.");
         }
+        inspectArchiveBeforeExtract(archiveKind, archivePath, runtime, maxExtractedBytes);
         assertNotAborted(options?.signal);
 
         options?.onPhaseChange?.("extracting");
@@ -708,27 +1162,41 @@ export async function installRecipe(
         );
         assertNotAborted(options?.signal);
 
-        validateExtractedStagingTree(
-          stagingDir,
-          runtime,
-          recipe.maxDownloadBytes * EXTRACTION_SIZE_MULTIPLIER,
-        );
+        validateExtractedStagingTree(stagingDir, runtime, maxExtractedBytes);
 
-        const candidates = [binRel, recipe.binaryPath, ...(recipe.binaryCandidates ?? [])];
-        let stagedExe: string | undefined;
-        for (const rel of candidates) {
-          stagedExe = findInstalledBinary(stagingDir, rel, runtime);
-          if (stagedExe !== undefined) break;
-        }
+        const stagedExe = findFirstBinaryCandidate(stagingDir, candidates, runtime);
         if (stagedExe === undefined) {
           throw new LifecycleError("extract", `Extracted archive did not contain ${binRel}.`);
         }
         assertNotAborted(options?.signal);
 
-        const hadExistingTarget =
-          runtime.fs.exists?.(targetDir) ?? runtime.fs.readDir(targetDir).length > 0;
+        const previousRecord = readInstallRecords(runtime, dirs)[recipe.id] ?? null;
+        const hadExistingTarget = directoryExists(runtime, targetDir);
+        const installedAt = new Date().toISOString();
+        const baseTxn: Omit<ProviderInstallTransaction, "stage" | "updatedAtMs"> = {
+          schemaVersion: 1,
+          cliId: recipe.id,
+          commandName: recipe.commandName,
+          binaryCandidates: candidates,
+          targetVersion: asset.version,
+          targetSha256: asset.digest.value,
+          installedAt,
+          targetDir,
+          stagingDir,
+          rollbackDir: hadExistingTarget ? rollbackDir : null,
+          previousRecord,
+          pid: process.pid,
+        };
+
+        writeTransactionJournal(runtime, dirs, {
+          ...baseTxn,
+          stage: "prepared",
+          updatedAtMs: Date.now(),
+        });
+
         let movedTargetToRollback = false;
         let committedTarget = false;
+        let recordsUpdated = false;
         try {
           if (hadExistingTarget) {
             runtime.fs.remove(rollbackDir);
@@ -739,6 +1207,12 @@ export async function installRecipe(
               runtime.fs.remove(targetDir);
             }
           }
+          writeTransactionJournal(runtime, dirs, {
+            ...baseTxn,
+            stage: "target-swapped",
+            updatedAtMs: Date.now(),
+          });
+
           runtime.fs.mkdir(p.dirname(targetDir));
           if (runtime.fs.rename) {
             runtime.fs.rename(stagingDir, targetDir);
@@ -747,11 +1221,7 @@ export async function installRecipe(
           }
           committedTarget = true;
 
-          let finalExe: string | undefined;
-          for (const rel of candidates) {
-            finalExe = findInstalledBinary(targetDir, rel, runtime);
-            if (finalExe !== undefined) break;
-          }
+          const finalExe = findFirstBinaryCandidate(targetDir, candidates, runtime);
           if (finalExe === undefined) {
             throw new LifecycleError("extract", `Installed directory did not contain ${binRel}.`);
           }
@@ -762,28 +1232,63 @@ export async function installRecipe(
           const record: InstallRecord = {
             version: asset.version,
             sha256: asset.digest.value,
-            installedAt: new Date().toISOString(),
+            installedAt,
           };
-          await mutateInstallRecords(
-            runtime,
-            dirs,
-            (records) => {
-              records[recipe.id] = record;
-            },
-            options?.signal,
-          );
+          await mutateInstallRecords(runtime, dirs, (records) => {
+            records[recipe.id] = record;
+          });
+          recordsUpdated = true;
+
+          writeTransactionJournal(runtime, dirs, {
+            ...baseTxn,
+            stage: "records-committed",
+            updatedAtMs: Date.now(),
+          });
+
           writeInAppShim(runtime, dirs, recipe, finalExe);
           if (movedTargetToRollback) {
             runtime.fs.remove(rollbackDir);
           }
+          runtime.fs.remove(transactionJournalPath(dirs, recipe.id));
           return record;
         } catch (commitError) {
-          if (movedTargetToRollback) {
+          if (recordsUpdated) {
             try {
-              if (committedTarget) runtime.fs.remove(targetDir);
-              runtime.fs.rename?.(rollbackDir, targetDir);
+              await mutateInstallRecords(runtime, dirs, (records) => {
+                if (previousRecord === null) {
+                  delete records[recipe.id];
+                } else {
+                  records[recipe.id] = previousRecord;
+                }
+              });
             } catch {}
           }
+          try {
+            if (committedTarget || !hadExistingTarget) {
+              runtime.fs.remove(targetDir);
+            }
+            if (movedTargetToRollback) {
+              if (runtime.fs.rename) {
+                runtime.fs.rename(rollbackDir, targetDir);
+              } else {
+                copyTreeFallback(rollbackDir, targetDir, runtime);
+                runtime.fs.remove(rollbackDir);
+              }
+            }
+            if (previousRecord === null) {
+              removeInAppShimByName(runtime, dirs, recipe.commandName);
+            } else {
+              const prevExe = findFirstBinaryCandidate(
+                versionDir(dirs, recipe.id, previousRecord.version),
+                candidates,
+                runtime,
+              );
+              if (prevExe !== undefined) {
+                writeInAppShim(runtime, dirs, recipe, prevExe);
+              }
+            }
+            runtime.fs.remove(transactionJournalPath(dirs, recipe.id));
+          } catch {}
           throw commitError;
         }
       } finally {
@@ -791,6 +1296,6 @@ export async function installRecipe(
         runtime.fs.remove(stagingDir);
       }
     },
-    options?.signal,
+    { signal: options?.signal },
   );
 }
