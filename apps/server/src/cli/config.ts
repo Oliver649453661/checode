@@ -1,3 +1,4 @@
+import { CHE_DATA_HOME_ENV_KEYS } from "@cheche/shared/DataHome";
 import * as NetService from "@cheche/shared/Net";
 import { isWildcardHost, normalizeHostname } from "@cheche/shared/hostClassification";
 import {
@@ -103,6 +104,20 @@ export const traceMaxFilesConfig = Config.Int("CHECODE_TRACE_MAX_FILES").pipe(
   Config.withDefault(10),
 );
 
+const trimmedEnvOption = (name: string) =>
+  Config.String(name).pipe(
+    Config.option,
+    Config.map(
+      Option.flatMap((value) =>
+        value.trim().length > 0 ? Option.some(value.trim()) : Option.none(),
+      ),
+    ),
+  );
+
+export const cheDataHomeConfig = Config.all(
+  CHE_DATA_HOME_ENV_KEYS.map((key) => trimmedEnvOption(key)),
+).pipe(Config.map(Option.firstSomeOf));
+
 const EnvServerConfig = Config.all({
   logLevel: Config.LogLevel("CHECODE_LOG_LEVEL").pipe(Config.withDefault("Info")),
   traceMinLevel: Config.LogLevel("CHECODE_TRACE_MIN_LEVEL").pipe(Config.withDefault("Info")),
@@ -139,7 +154,7 @@ const EnvServerConfig = Config.all({
   ),
   port: Config.Port("CHECODE_PORT").pipe(Config.option, Config.map(Option.getOrUndefined)),
   host: Config.String("CHECODE_HOST").pipe(Config.option, Config.map(Option.getOrUndefined)),
-  cheHome: Config.String("CHECODE_HOME").pipe(Config.option, Config.map(Option.getOrUndefined)),
+  cheHome: cheDataHomeConfig.pipe(Config.map(Option.getOrUndefined)),
   devUrl: Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option, Config.map(Option.getOrUndefined)),
   devAllowedOrigins: Config.String("CHECODE_DEV_ALLOWED_ORIGINS").pipe(
     Config.withDefault(""),

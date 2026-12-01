@@ -23,6 +23,7 @@ import {
   applyDataHomeTempEnvironment,
   discoverLocalProviderExecutable,
   managedProvidersRoot,
+  resolveConfiguredCheDataHomeEnv,
   resolveDefaultCheBaseDir,
 } from "@cheche/shared/DataHome";
 import * as Effect from "effect/Effect";
@@ -59,7 +60,7 @@ export function recipeForDriver(driver: ProviderDriverKind): CliRecipe | undefin
 function defaultManagedProvidersRoot(baseDir?: string): string {
   const root =
     baseDir?.trim() ||
-    process.env.CHECODE_DATA_DIR?.trim() ||
+    resolveConfiguredCheDataHomeEnv(process.env) ||
     resolveDefaultCheBaseDir({
       homeDirectory: NodeOS.homedir(),
       persistMarker: false,

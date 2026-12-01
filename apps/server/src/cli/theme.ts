@@ -1,3 +1,4 @@
+import { cheDataHomeConfig } from "./config.ts";
 // @effect-diagnostics nodeBuiltinImport:off - publish commits and rollbacks
 // move exact directory entries with rename, which the FileSystem service does
 // not expose atomically.
@@ -11,7 +12,6 @@ import {
 } from "@cheche/contracts";
 import { fromJsonStringPretty, fromLenientJson } from "@cheche/shared/schemaJson";
 import { BUILT_IN_THEME_IDS, UNPUBLISHABLE_THEME_IDS } from "@cheche/shared/themePalettes";
-import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -184,7 +184,7 @@ export class ThemeTargetMissingError extends Schema.TaggedError<ThemeTargetMissi
   }
 }
 
-const envCheHome = Config.String("CHECODE_HOME").pipe(Config.option);
+const envCheHome = cheDataHomeConfig;
 const DEV_STATE_PLACEHOLDER_URL = new URL("http://localhost");
 
 const hasLiveServer = (statePath: string) =>

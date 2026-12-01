@@ -8,7 +8,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-import { resolveWindowsServiceDir } from "@cheche/shared/DataHome";
+import { resolveConfiguredCheDataHomeEnv, resolveWindowsServiceDir } from "@cheche/shared/DataHome";
 import {
   acquireServiceSelectionLock,
   windowsTaskRegistrationLockPath,
@@ -160,7 +160,7 @@ const taskRegistrationLock = (env: NodeJS.ProcessEnv, baseDir?: string) =>
   windowsTaskRegistrationLockPath(
     env.LOCALAPPDATA,
     env.USERPROFILE || NodeOS.homedir(),
-    baseDir ?? env.CHECODE_DATA_HOME ?? env.CHECODE_HOME,
+    baseDir ?? resolveConfiguredCheDataHomeEnv(env),
   );
 
 async function withOwnedWindowsTask(
@@ -257,7 +257,7 @@ async function serviceUnitFromEnvironment(
   const unitName = env[SERVICE_UNIT_ENV]?.trim();
   if (!unitName) return undefined;
   if (unitName.endsWith(".xml")) {
-    const configuredHome = env.CHECODE_DATA_HOME?.trim() || env.CHECODE_HOME?.trim();
+    const configuredHome = resolveConfiguredCheDataHomeEnv(env);
     const localAppData = env.LOCALAPPDATA?.trim();
     if (!configuredHome && !localAppData) return undefined;
     const serviceDir = resolveWindowsServiceDir({
@@ -1720,7 +1720,7 @@ export interface LauncherOptions {
 }
 
 export async function main(options: LauncherOptions = {}): Promise<void> {
-  const baseDir = options.baseDir ?? process.env.CHECODE_HOME;
+  const baseDir = options.baseDir ?? resolveConfiguredCheDataHomeEnv(process.env);
   if (baseDir === undefined || baseDir.trim() === "") {
     throw new Error("CHECODE_HOME is required by the CheCode service launcher.");
   }

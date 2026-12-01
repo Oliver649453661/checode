@@ -1,3 +1,4 @@
+import { CHE_DATA_HOME_ENV_KEYS } from "@cheche/shared/DataHome";
 import { OtlpHeadersFromString, OtlpProtocol } from "@cheche/shared/observability";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -37,7 +38,9 @@ export const DesktopConfig = Config.all({
   appDataDirectory: trimmedString("APPDATA"),
   xdgConfigHome: trimmedString("XDG_CONFIG_HOME"),
   xdgDataHome: trimmedString("XDG_DATA_HOME"),
-  cheHome: trimmedString("CHECODE_HOME"),
+  cheHome: Config.all(CHE_DATA_HOME_ENV_KEYS.map((key) => trimmedString(key))).pipe(
+    Config.map(Option.firstSomeOf),
+  ),
   devServerUrl: Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option),
   appUserModelIdOverride: trimmedString("CHECODE_DESKTOP_APP_USER_MODEL_ID"),
   devRemoteCheServerEntryPath: trimmedString("CHECODE_DEV_REMOTE_Che_SERVER_ENTRY_PATH"),

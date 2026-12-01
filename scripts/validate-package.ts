@@ -50,6 +50,25 @@ function checkInstallerNsh(file: string): readonly string[] {
   if (!text.includes("^[D-Z]:")) {
     messages.push("installer.nsh: missing fixed non-C drive filter (`^[D-Z]:`)");
   }
+  if (!text.includes("!macro customInit") || !text.includes('Section "-checodePrepareInstDir"')) {
+    messages.push(
+      "installer.nsh: missing pre-extract $INSTDIR normalization (`customInit` + `-checodePrepareInstDir`)",
+    );
+  }
+  const customInstallBody = /!macro customInstall([\s\S]*?)!macroend/.exec(text)?.[1] ?? "";
+  if (customInstallBody.includes('StrCpy $INSTDIR "$INSTDIR\\app"')) {
+    messages.push(
+      "installer.nsh: late `$INSTDIR` mutation inside `customInstall` (must run before file extraction)",
+    );
+  }
+  if (!text.includes("0x0400")) {
+    messages.push("installer.nsh: missing NTFS reparse-point / junction guard (`0x0400`)");
+  }
+  if (!text.includes("!macro customRemoveFiles") || !text.includes("Principals.Principal.UserId")) {
+    messages.push(
+      "installer.nsh: missing data-safe customRemoveFiles or Scheduled Task owner/path verification",
+    );
+  }
   return messages;
 }
 
@@ -129,7 +148,7 @@ function main(): void {
     process.exit(1);
   }
   process.stdout.write(
-    `pack check OK: nsis zero-C + directory-picker flags ok; 2A V4 icon verified; ${desktop.summary}; ${server.summary}\n`,
+    `pack check OK: nsis pre-extract zero-C + reparse/task guards ok; 2A V4 icon verified; ${desktop.summary}; ${server.summary}\n`,
   );
 }
 

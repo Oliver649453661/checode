@@ -7,10 +7,7 @@ import {
   DESKTOP_READINESS_PROOF_PATH,
   isValidDesktopReadinessProof,
 } from "@cheche/shared/desktopReadinessProof";
-import {
-  applyDataHomeTempEnvironment,
-  isNonSystemWindowsDrivePath,
-} from "@cheche/shared/DataHome";
+import { applyDataHomeTempEnvironment, isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -703,7 +700,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
 
   const parentEnvWithoutCheHome: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(env)) {
-    if (key === "CHECODE_HOME") continue;
+    if (key === "CHECODE_DATA_HOME" || key === "CHECODE_HOME" || key === "CHE_HOME") continue;
     parentEnvWithoutCheHome[key] = value;
   }
   const wslEnv = mergeWslEnv(parentEnvWithoutCheHome.WSLENV, forwardedEnvNames);

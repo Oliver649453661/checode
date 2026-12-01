@@ -1,3 +1,4 @@
+import { resolveConfiguredCheDataHomeEnv } from "@cheche/shared/DataHome";
 import { fromLenientJson } from "@cheche/shared/schemaJson";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -53,17 +54,19 @@ function resolveEarlyDesktopSettingsPath(input: {
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
 }): string {
-  const cheHome = Option.fromUndefinedOr(input.env.CHECODE_HOME);
+  const cheHome = Option.fromUndefinedOr(resolveConfiguredCheDataHomeEnv(input.env));
   const baseDir = resolveDesktopBaseDir({
     homeDirectory: input.homeDirectory,
     joinPath: input.joinPath,
     cheHome,
+    env: input.env,
   });
   const stateDir = resolveDesktopStateDir({
     baseDir,
     isDevelopment: isDevelopmentEnvironment(input.env),
     joinPath: input.joinPath,
     cheHome,
+    env: input.env,
   });
   return input.joinPath(stateDir, "desktop-settings.json");
 }

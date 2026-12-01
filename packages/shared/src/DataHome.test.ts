@@ -9,6 +9,7 @@ import {
   deriveExeDataRoot,
   expandCheHomePath,
   extractWindowsDriveLetter,
+  resolveConfiguredCheDataHomeEnv,
   resolveDataHome,
   pruneCompileCacheDirectory,
   resolveDefaultCheBaseDir,
@@ -126,6 +127,102 @@ describe("DataHome & Zero-C-Drive routing", () => {
       "utf8",
     );
     expect(resolveManagedProviderExecutable(fakeBase, "opencode")).toBe(binFile);
+  });
+
+  it("resolves unified DataHome env priority CHECODE_DATA_HOME > CHECODE_HOME > CHE_HOME", () => {
+    expect(
+      resolveConfiguredCheDataHomeEnv({
+        CHECODE_DATA_HOME: "  /data/primary  ",
+        CHECODE_HOME: "/data/secondary",
+        CHE_HOME: "/data/legacy",
+      }),
+    ).toBe("/data/primary");
+    expect(
+      resolveConfiguredCheDataHomeEnv({
+        CHECODE_DATA_HOME: "   ",
+        CHECODE_HOME: "/data/secondary",
+        CHE_HOME: "/data/legacy",
+      }),
+    ).toBe("/data/secondary");
+    expect(
+      resolveConfiguredCheDataHomeEnv({
+        CHE_HOME: "/data/legacy",
+      }),
+    ).toBe("/data/legacy");
+
+    const cheAliasRoot = NodePath.join(sandboxRoot, "che-home-alias");
+    const layout = resolveDataHome({
+      env: { CHE_HOME: cheAliasRoot },
+      platform: "linux",
+    });
+    expect(layout.root).toBe(NodePath.resolve(cheAliasRoot));
+    expect(layout.resolvedBy).toBe("env");
+  });
+
+  it("never switches sticky DataHome drives when free disk space fluctuates across multiple sticky drives", () => {
+    const markers: Record<string, { createdAt?: string }> = {
+      D: { createdAt: "2026-03-01T00:00:00.000Z" },
+      E: { createdAt: "2026-06-01T00:00:00.000Z" },
+    };
+    const before = resolveDefaultCheBaseDir({
+      homeDirectory: "C:\\Users\\Alice",
+      platform: "win32",
+      env: {},
+      exeDir: "C:\\Program Files\\CheCode",
+      probeDrives: () => [
+        { letter: "D", freeBytes: 500 * 1024 * 1024 * 1024 },
+        { letter: "E", freeBytes: 100 * 1024 * 1024 * 1024 },
+      ],
+      readLocationMarker: (letter) => markers[letter],
+      persistMarker: false,
+    });
+    const afterFreeSpaceFlip = resolveDefaultCheBaseDir({
+      homeDirectory: "C:\\Users\\Alice",
+      platform: "win32",
+      env: {},
+      exeDir: "C:\\Program Files\\CheCode",
+      probeDrives: () => [
+        { letter: "D", freeBytes: 10 * 1024 * 1024 * 1024 },
+        { letter: "E", freeBytes: 900 * 1024 * 1024 * 1024 },
+      ],
+      readLocationMarker: (letter) => markers[letter],
+      persistMarker: false,
+    });
+    expect(before).toBe("D:\\Checode");
+    expect(afterFreeSpaceFlip).toBe("D:\\Checode");
+
+    const coLocatedWithExe = resolveDefaultCheBaseDir({
+      homeDirectory: "C:\\Users\\Alice",
+      platform: "win32",
+      env: {},
+      exeDir: "E:\\Checode\\app",
+      probeDrives: () => [
+        { letter: "D", freeBytes: 900 * 1024 * 1024 * 1024 },
+        { letter: "E", freeBytes: 20 * 1024 * 1024 * 1024 },
+      ],
+      readLocationMarker: (letter) => markers[letter],
+      persistMarker: false,
+    });
+    expect(coLocatedWithExe).toBe("E:\\Checode");
+  });
+
+  it("throws a clear DataHomeError instead of creating an empty fallback DB when explicit Windows data drive is offline", () => {
+    expect(() =>
+      resolveDataHome({
+        env: { CHECODE_DATA_HOME: "F:\\Checode" },
+        platform: "win32",
+        isDriveMounted: (letter) => letter !== "F",
+      }),
+    ).toThrow(/offline or disconnected/i);
+
+    expect(() =>
+      resolveDefaultCheBaseDir({
+        homeDirectory: "C:\\Users\\Alice",
+        platform: "win32",
+        env: { CHECODE_DATA_HOME: "F:\\Checode" },
+        isDriveMounted: (letter) => letter !== "F",
+      }),
+    ).toThrow(/offline or disconnected/i);
   });
 
   it("resolves bare .cmd/.exe on Windows PATH and parses forward-slash pnpm shims", () => {

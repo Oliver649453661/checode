@@ -1,3 +1,4 @@
+import { cheDataHomeConfig } from "./config.ts";
 import {
   type AuthEnvironmentScope,
   AuthStandardClientScopes,
@@ -18,7 +19,6 @@ import {
   readTailscaleServeRootHolder,
   readTailscaleStatus,
 } from "@cheche/tailscale";
-import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -287,7 +287,7 @@ const discoverPairTarget = Effect.fn("pair.discoverPairTarget")(function* (
       bases.push(worktreeHome);
       inLinkedWorktree = true;
     } else {
-      const envHome = yield* Config.String("CHECODE_HOME").pipe(Config.option);
+      const envHome = yield* cheDataHomeConfig;
       bases.push(yield* resolveBaseDir(Option.getOrUndefined(envHome)));
     }
   }
