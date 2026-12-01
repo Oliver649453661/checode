@@ -542,7 +542,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       assert.deepStrictEqual(release.publish, [
         {
           provider: "github",
-          owner: "cheche",
+          owner: "Oliver649453661",
           repo: "checode",
           releaseType: "release",
         },
@@ -1836,7 +1836,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
 
   it("parses Windows bsdtar member listings with CRLF line endings", () => {
     assert.deepStrictEqual(
-      parseWslRuntimeArchiveMembers("./che-1.2.3-linux-x64/che\r\nt3-1.2.3-linux-x64/client/\r\n"),
+      parseWslRuntimeArchiveMembers("./che-1.2.3-linux-x64/che\r\nche-1.2.3-linux-x64/client/\r\n"),
       ["che-1.2.3-linux-x64/che", "che-1.2.3-linux-x64/client"],
     );
   });

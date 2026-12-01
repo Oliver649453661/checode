@@ -1,37 +1,33 @@
-// node-only module: import from "@cheche/shared/DataHome" in server and
-// desktop code exclusively. Browser-safe code must never import this file.
-//
-// Checode rule: zero writes to the Windows system drive (C:). Everything lives
-// under `<data drive>:\Checode\`. See docs/internals/02_design.md "DataHome".
-import { execFileSync } from "node:child_process";
-import * as fs from "node:fs";
-import * as path from "node:path";
+// @effect-diagnostics nodeBuiltinImport:off -- Low-level data-drive & managed-provider path resolution runs before Effect layers initialize.
+// @effect-diagnostics extendsNativeError:off -- DataHomeError is thrown in synchronous bootstrap code outside Effect generators.
+// @effect-diagnostics globalDate:off -- Writes ISO timestamp in sticky location.json during early synchronous bootstrap.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 
 export type DataHomeResolvedBy = "env" | "sticky" | "exe-drive" | "auto-drive";
 
 export interface DataHomeLayout {
-	/** The data root, e.g. `D:\Checode`. */
-	readonly root: string;
-	/** SQLite state database directory. */
-	readonly userdata: string;
-	readonly serverLogs: string;
-	readonly desktopLogs: string;
-	readonly crashes: string;
-	readonly worktrees: string;
-	readonly providers: string;
-	readonly cache: string;
-	/** The only sanctioned temp directory; never system temp. */
-	readonly tmp: string;
-	readonly resolvedBy: DataHomeResolvedBy;
+  readonly root: string;
+  readonly userdata: string;
+  readonly serverLogs: string;
+  readonly desktopLogs: string;
+  readonly crashes: string;
+  readonly worktrees: string;
+  readonly providers: string;
+  readonly cache: string;
+  readonly tmp: string;
+  readonly resolvedBy: DataHomeResolvedBy;
 }
 
 export class DataHomeError extends Error {
-	override readonly name = "DataHomeError";
+  override readonly name = "DataHomeError";
 }
 
 export interface DriveCandidate {
-	readonly letter: string;
-	readonly freeBytes: number;
+  readonly letter: string;
+  readonly freeBytes: number;
 }
 
 const APP_DIR_NAME = "Checode";
@@ -39,276 +35,652 @@ const LOCATION_MARKER = "location.json";
 const LOCATION_SCHEMA_VERSION = 1;
 const FORBIDDEN_LETTERS = new Set(["A", "B", "C"]);
 const DATA_DRIVE_LETTERS = "DEFGHIJKLMNOPQRSTUVWXYZ".split("");
+const SAFE_ID_PATTERN = /^[a-zA-Z0-9._-]+$/;
 
-/**
- * Extracts a Windows drive letter across standard (`D:\`), extended-length
- * (`\\?\D:\`), device (`\\.\D:\`), and local admin-share UNC (`\\localhost\d$`)
- * paths. Returns undefined for POSIX paths or remote non-loopback UNC paths.
- */
+// oxlint-disable-next-line checode/no-global-process-runtime -- synchronous bootstrap helper before Effect layers mount.
+const defaultPlatform = (): NodeJS.Platform => NodeOS.platform();
+
+/** Extracts a Windows drive letter across standard, `\\?\`, and loopback `$` UNC paths. */
 export function extractWindowsDriveLetter(rawPath: string): string | undefined {
-	const trimmed = rawPath.trim().replace(/^"(.*)"$/, "$1");
-	const deviceMatch = /^(?:\\\\[?.]\\)?([A-Za-z]):(?:[\\/]|$)/.exec(trimmed);
-	if (deviceMatch?.[1] !== undefined) {
-		return deviceMatch[1].toUpperCase();
-	}
-	const uncShareMatch = /^\\\\(?:localhost|127\.0\.0\.1)\\([A-Za-z])\$(?:[\\/]|$)/i.exec(
-		trimmed,
-	);
-	if (uncShareMatch?.[1] !== undefined) {
-		return uncShareMatch[1].toUpperCase();
-	}
-	return undefined;
+  const trimmed = rawPath.trim().replace(/^"(.*)"$/, "$1");
+  const deviceMatch = /^(?:\\\\[?.]\\)?([A-Za-z]):(?:[\\/]|$)/.exec(trimmed);
+  if (deviceMatch?.[1] !== undefined) {
+    return deviceMatch[1].toUpperCase();
+  }
+  const uncShareMatch = /^\\\\(?:localhost|127\.0\.0\.1)\\([A-Za-z])\$(?:[\\/]|$)/i.exec(trimmed);
+  if (uncShareMatch?.[1] !== undefined) {
+    return uncShareMatch[1].toUpperCase();
+  }
+  return undefined;
+}
+
+export function isNonSystemWindowsDrivePath(rawPath: string): boolean {
+  const letter = extractWindowsDriveLetter(rawPath);
+  return letter !== undefined && !FORBIDDEN_LETTERS.has(letter);
 }
 
 function nearestExistingAncestor(targetPath: string): string | undefined {
-	let current = targetPath;
-	for (let depth = 0; depth < 64; depth += 1) {
-		if (fs.existsSync(current)) return current;
-		const parent = path.dirname(current);
-		if (parent === current) return undefined;
-		current = parent;
-	}
-	return undefined;
+  let current = targetPath;
+  for (let depth = 0; depth < 64; depth += 1) {
+    if (NodeFS.existsSync(current)) return current;
+    const parent = NodePath.dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+  return undefined;
 }
 
-/**
- * Validates that `rootDir` is an unambiguous absolute path and never resolves
- * onto the Windows system drive (`C:`) or floppy drives (`A:` / `B:`), even via
- * extended-length prefixes, drive-less `\Checode`, `subst`, or NTFS junctions.
- */
+/** Validates that `rootDir` is absolute and never resolves onto Windows `A:`/`B:`/`C:`. */
 export function assertValidDataRoot(
-	rootDir: string,
-	options?: {
-		readonly platform?: NodeJS.Platform | undefined;
-		readonly realpath?: ((p: string) => string) | undefined;
-	},
+  rootDir: string,
+  options?: {
+    readonly platform?: NodeJS.Platform | undefined;
+    readonly realpath?: ((p: string) => string) | undefined;
+  },
 ): string {
-	const platform = options?.platform ?? process.platform;
-	const realpathFn = options?.realpath ?? fs.realpathSync.native;
-	const normalized = rootDir.trim().replace(/^"(.*)"$/, "$1");
-	if (normalized.length === 0) {
-		throw new DataHomeError("CHECODE_DATA_HOME must not be empty.");
-	}
-	if (platform === "win32") {
-		// Drive-less root-relative paths (`\Checode`) resolve against process.cwd()'s
-		// drive on Windows, which silently lands on C: when launched from C:.
-		if (/^[\\/](?![\\/])/.test(normalized)) {
-			throw new DataHomeError(
-				`Data root must include an explicit non-C drive letter on Windows, got: ${rootDir}`,
-			);
-		}
-		if (!path.win32.isAbsolute(normalized)) {
-			throw new DataHomeError(`CHECODE_DATA_HOME must be an absolute path, got: ${rootDir}`);
-		}
-		const letter = extractWindowsDriveLetter(normalized);
-		if (letter === undefined || FORBIDDEN_LETTERS.has(letter)) {
-			throw new DataHomeError(
-				`Checode strictly forbids writing to drive ${letter ?? "unknown"}: (${rootDir}). Choose a non-C data drive such as D:\\Checode.`,
-			);
-		}
-		const resolved = path.win32.resolve(normalized);
-		const ancestor = nearestExistingAncestor(resolved);
-		if (ancestor !== undefined) {
-			try {
-				const physical = realpathFn(ancestor);
-				const physicalLetter = extractWindowsDriveLetter(physical);
-				if (physicalLetter !== undefined && FORBIDDEN_LETTERS.has(physicalLetter)) {
-					throw new DataHomeError(
-						`Data root ${rootDir} resolves through a link or subst onto forbidden drive ${physicalLetter}: (${physical}).`,
-					);
-				}
-			} catch (error) {
-				if (error instanceof DataHomeError) throw error;
-			}
-		}
-		return resolved;
-	}
-	if (!path.isAbsolute(normalized)) {
-		throw new DataHomeError(`CHECODE_DATA_HOME must be an absolute path, got: ${rootDir}`);
-	}
-	return path.resolve(normalized);
+  const platform = options?.platform ?? defaultPlatform();
+  const realpathFn = options?.realpath ?? NodeFS.realpathSync.native;
+  const normalized = rootDir.trim().replace(/^"(.*)"$/, "$1");
+  if (normalized.length === 0) {
+    throw new DataHomeError("CHECODE_DATA_HOME must not be empty.");
+  }
+  if (platform === "win32") {
+    if (/^[\\/](?![\\/])/.test(normalized)) {
+      throw new DataHomeError(
+        `Data root must include an explicit non-C drive letter on Windows, got: ${rootDir}`,
+      );
+    }
+    if (!NodePath.win32.isAbsolute(normalized)) {
+      throw new DataHomeError(`CHECODE_DATA_HOME must be an absolute path, got: ${rootDir}`);
+    }
+    const letter = extractWindowsDriveLetter(normalized);
+    if (letter === undefined || FORBIDDEN_LETTERS.has(letter)) {
+      throw new DataHomeError(
+        `Checode strictly forbids writing to drive ${letter ?? "unknown"}: (${rootDir}). Choose a non-C data drive such as D:\\Checode.`,
+      );
+    }
+    const resolved = NodePath.win32.resolve(normalized);
+    const ancestor = nearestExistingAncestor(resolved);
+    if (ancestor !== undefined) {
+      try {
+        const physical = realpathFn(ancestor);
+        const physicalLetter = extractWindowsDriveLetter(physical);
+        if (physicalLetter !== undefined && FORBIDDEN_LETTERS.has(physicalLetter)) {
+          throw new DataHomeError(
+            `Data root ${rootDir} resolves through a link or subst onto forbidden drive ${physicalLetter}: (${physical}).`,
+          );
+        }
+      } catch (error) {
+        if (error instanceof DataHomeError) throw error;
+      }
+    }
+    return resolved;
+  }
+  if (!NodePath.isAbsolute(normalized)) {
+    throw new DataHomeError(`CHECODE_DATA_HOME must be an absolute path, got: ${rootDir}`);
+  }
+  return NodePath.resolve(normalized);
 }
 
-/**
- * Queries Win32_LogicalDisk DriveType=3 (local fixed disks only), excluding
- * cloud-streamed virtual drives (e.g. Google Drive G:\), SMB network mounts,
- * optical drives, and removable USB media. Falls back to `DATA_DRIVE_LETTERS`
- * only if OS process querying is unavailable.
- */
-function queryFixedDriveLetters(): readonly string[] {
-	if (process.platform !== "win32") return [];
-	try {
-		const output = execFileSync(
-			"powershell.exe",
-			[
-				"-NoProfile",
-				"-NonInteractive",
-				"-Command",
-				"Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object -ExpandProperty DeviceID",
-			],
-			{
-				encoding: "utf8",
-				windowsHide: true,
-				timeout: 4_000,
-				stdio: ["ignore", "pipe", "ignore"],
-			},
-		);
-		const letters = output
-			.split(/\r?\n/)
-			.map((line) => line.trim().replace(/:$/, "").toUpperCase())
-			.filter((letter) => /^[D-Z]$/.test(letter));
-		return letters;
-	} catch {
-		return DATA_DRIVE_LETTERS;
-	}
+function queryFixedDriveLetters(platform: NodeJS.Platform): readonly string[] {
+  if (platform !== "win32") return [];
+  try {
+    const output = NodeChildProcess.execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object -ExpandProperty DeviceID",
+      ],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 4_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    return output
+      .split(/\r?\n/)
+      .map((line) => line.trim().replace(/:$/, "").toUpperCase())
+      .filter((letter) => /^[D-Z]$/.test(letter));
+  } catch {
+    return DATA_DRIVE_LETTERS;
+  }
 }
 
-/** Enumerate fixed non-C data drives along with free byte capacity. */
-function listDataDrives(): DriveCandidate[] {
-	const letters = queryFixedDriveLetters();
-	const candidates: DriveCandidate[] = [];
-	for (const letter of letters) {
-		const driveRoot = `${letter}:\\`;
-		try {
-			const stats = fs.statfsSync(driveRoot);
-			candidates.push({
-				letter,
-				freeBytes: Number(stats.bavail) * Number(stats.bsize),
-			});
-		} catch {
-			// Drive unavailable or unformatted.
-		}
-	}
-	return candidates;
+function listDataDrives(platform: NodeJS.Platform = defaultPlatform()): DriveCandidate[] {
+  const letters = queryFixedDriveLetters(platform);
+  const candidates: DriveCandidate[] = [];
+  for (const letter of letters) {
+    const driveRoot = `${letter}:\\`;
+    try {
+      const stats = NodeFS.statfsSync(driveRoot);
+      candidates.push({
+        letter,
+        freeBytes: Number(stats.bavail) * Number(stats.bsize),
+      });
+    } catch {
+      // Drive unavailable or unformatted.
+    }
+  }
+  return candidates;
+}
+
+function writeLocationMarkerBestEffort(
+  root: string,
+  resolvedBy: DataHomeResolvedBy,
+  platform: NodeJS.Platform,
+): void {
+  const joiner = platform === "win32" ? NodePath.win32.join : NodePath.join;
+  const markerPath = joiner(root, LOCATION_MARKER);
+  try {
+    NodeFS.mkdirSync(root, { recursive: true });
+    if (NodeFS.existsSync(markerPath)) return;
+    const tempMarker = `${markerPath}.${process.pid}.tmp`;
+    NodeFS.writeFileSync(
+      tempMarker,
+      `${JSON.stringify(
+        {
+          schemaVersion: LOCATION_SCHEMA_VERSION,
+          resolvedBy,
+          createdAt: new Date().toISOString(),
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    try {
+      NodeFS.renameSync(tempMarker, markerPath);
+    } catch {
+      try {
+        NodeFS.unlinkSync(tempMarker);
+      } catch {}
+    }
+  } catch {}
 }
 
 function materialize(
-	rootDir: string,
-	resolvedBy: DataHomeResolvedBy,
-	platform?: NodeJS.Platform,
+  rootDir: string,
+  resolvedBy: DataHomeResolvedBy,
+  platform?: NodeJS.Platform,
 ): DataHomeLayout {
-	const root = assertValidDataRoot(rootDir, { platform });
-	const joiner = platform === "win32" ? path.win32.join : path.join;
-	const layout: DataHomeLayout = {
-		root,
-		userdata: joiner(root, "userdata"),
-		serverLogs: joiner(root, "logs", "server"),
-		desktopLogs: joiner(root, "logs", "desktop"),
-		crashes: joiner(root, "logs", "crashes"),
-		worktrees: joiner(root, "worktrees"),
-		providers: joiner(root, "providers"),
-		cache: joiner(root, "cache"),
-		tmp: joiner(root, "tmp"),
-		resolvedBy,
-	};
-	for (const dir of [
-		root,
-		layout.userdata,
-		layout.serverLogs,
-		layout.desktopLogs,
-		layout.crashes,
-		layout.worktrees,
-		layout.providers,
-		layout.cache,
-		layout.tmp,
-	]) {
-		fs.mkdirSync(dir, { recursive: true });
-	}
-	const markerPath = joiner(root, LOCATION_MARKER);
-	if (!fs.existsSync(markerPath)) {
-		const tempMarker = `${markerPath}.${process.pid}.tmp`;
-		fs.writeFileSync(
-			tempMarker,
-			`${JSON.stringify(
-				{
-					schemaVersion: LOCATION_SCHEMA_VERSION,
-					resolvedBy,
-					createdAt: new Date().toISOString(),
-				},
-				null,
-				2,
-			)}\n`,
-			"utf8",
-		);
-		try {
-			fs.renameSync(tempMarker, markerPath);
-		} catch {
-			try {
-				fs.unlinkSync(tempMarker);
-			} catch {
-				// Marker raced with sibling process; existing marker wins.
-			}
-		}
-	}
-	return layout;
+  const effectivePlatform = platform ?? defaultPlatform();
+  const root = assertValidDataRoot(rootDir, { platform: effectivePlatform });
+  const joiner = effectivePlatform === "win32" ? NodePath.win32.join : NodePath.join;
+  const layout: DataHomeLayout = {
+    root,
+    userdata: joiner(root, "userdata"),
+    serverLogs: joiner(root, "logs", "server"),
+    desktopLogs: joiner(root, "logs", "desktop"),
+    crashes: joiner(root, "logs", "crashes"),
+    worktrees: joiner(root, "worktrees"),
+    providers: joiner(root, "providers"),
+    cache: joiner(root, "cache"),
+    tmp: joiner(root, "tmp"),
+    resolvedBy,
+  };
+  for (const dir of [
+    root,
+    layout.userdata,
+    layout.serverLogs,
+    layout.desktopLogs,
+    layout.crashes,
+    layout.worktrees,
+    layout.providers,
+    layout.cache,
+    layout.tmp,
+  ]) {
+    NodeFS.mkdirSync(dir, { recursive: true });
+  }
+  writeLocationMarkerBestEffort(root, resolvedBy, effectivePlatform);
+  return layout;
 }
 
-/**
- * Derive the single-root data directory when installed onto a non-C fixed drive:
- * - `<Drive>:\Checode\app` -> `<Drive>:\Checode` (protects `userdata` across `app\` upgrades)
- * - `<Drive>:\CustomDir`    -> `<Drive>:\Checode`
- */
-function deriveExeDataRoot(exeDir: string, fixedLetters: ReadonlySet<string>): string | undefined {
-	const letter = extractWindowsDriveLetter(exeDir);
-	if (letter === undefined || FORBIDDEN_LETTERS.has(letter)) return undefined;
-	if (fixedLetters.size > 0 && !fixedLetters.has(letter)) return undefined;
-	const resolvedExe = path.win32.resolve(exeDir);
-	const parent = path.win32.dirname(resolvedExe);
-	if (path.win32.basename(resolvedExe).toLowerCase() === "app") {
-		return parent;
-	}
-	return `${letter}:\\${APP_DIR_NAME}`;
+/** `<Drive>:\Checode\app` resolves to `<Drive>:\Checode` so app upgrades never touch `userdata\`. */
+export function deriveExeDataRoot(
+  exeDir: string,
+  fixedLetters?: ReadonlySet<string>,
+): string | undefined {
+  const letter = extractWindowsDriveLetter(exeDir);
+  if (letter === undefined || FORBIDDEN_LETTERS.has(letter)) return undefined;
+  if (fixedLetters !== undefined && fixedLetters.size > 0 && !fixedLetters.has(letter)) {
+    return undefined;
+  }
+  const resolvedExe = NodePath.win32.resolve(exeDir);
+  const parent = NodePath.win32.dirname(resolvedExe);
+  if (NodePath.win32.basename(resolvedExe).toLowerCase() === "app") {
+    return parent;
+  }
+  return `${letter}:\\${APP_DIR_NAME}`;
 }
 
-/**
- * Resolve the Checode data root. Priority:
- * 1. `CHECODE_DATA_HOME` (or `CHECODE_HOME` alias) — validated absolute & non-C.
- * 2. Sticky marker: fixed non-C drive already hosting `<drive>:\Checode\location.json`.
- * 3. Install drive affinity (`exeDir` on a fixed non-C drive -> single-root `<drive>:\Checode`).
- * 4. Fixed non-C drive with the most free space.
- * Throws `DataHomeError` instead of ever touching the C drive.
- */
+/** Resolves the strict non-C CheCode data home layout and creates its directory tree. */
 export function resolveDataHome(options?: {
-	env?: NodeJS.ProcessEnv | undefined;
-	exeDir?: string | undefined;
-	platform?: NodeJS.Platform | undefined;
-	/** Test hook: override fixed-drive enumeration. */
-	probeDrives?: (() => DriveCandidate[]) | undefined;
+  env?: NodeJS.ProcessEnv | undefined;
+  exeDir?: string | undefined;
+  platform?: NodeJS.Platform | undefined;
+  probeDrives?: (() => DriveCandidate[]) | undefined;
 }): DataHomeLayout {
-	const env = options?.env ?? process.env;
-	const platform = options?.platform ?? process.platform;
-	const probe = options?.probeDrives ?? listDataDrives;
+  const env = options?.env ?? process.env;
+  const platform = options?.platform ?? defaultPlatform();
+  const probe = options?.probeDrives ?? (() => listDataDrives(platform));
 
-	const fromEnv = env["CHECODE_DATA_HOME"] ?? env["CHECODE_HOME"];
-	if (fromEnv !== undefined && fromEnv.trim().length > 0) {
-		return materialize(fromEnv, "env", platform);
-	}
+  const fromEnv = env["CHECODE_DATA_HOME"] ?? env["CHECODE_HOME"];
+  if (fromEnv !== undefined && fromEnv.trim().length > 0) {
+    return materialize(fromEnv, "env", platform);
+  }
 
-	const drives = [...probe()].filter((d) => !FORBIDDEN_LETTERS.has(d.letter.toUpperCase()));
-	const fixedSet = new Set(drives.map((d) => d.letter.toUpperCase()));
+  const drives = [...probe()].filter((d) => !FORBIDDEN_LETTERS.has(d.letter.toUpperCase()));
+  const fixedSet = new Set(drives.map((d) => d.letter.toUpperCase()));
 
-	const sticky = drives
-		.filter((drive) => fs.existsSync(`${drive.letter}:\\${APP_DIR_NAME}\\${LOCATION_MARKER}`))
-		.sort((a, b) => b.freeBytes - a.freeBytes)[0];
-	if (sticky !== undefined) {
-		return materialize(`${sticky.letter}:\\${APP_DIR_NAME}`, "sticky", platform);
-	}
+  const sticky = drives
+    .filter((drive) => NodeFS.existsSync(`${drive.letter}:\\${APP_DIR_NAME}\\${LOCATION_MARKER}`))
+    .sort((a, b) => b.freeBytes - a.freeBytes)[0];
+  if (sticky !== undefined) {
+    return materialize(`${sticky.letter}:\\${APP_DIR_NAME}`, "sticky", platform);
+  }
 
-	if (options?.exeDir !== undefined) {
-		const exeRoot = deriveExeDataRoot(options.exeDir, fixedSet);
-		if (exeRoot !== undefined) {
-			return materialize(exeRoot, "exe-drive", platform);
-		}
-	}
+  if (options?.exeDir !== undefined) {
+    const exeRoot = deriveExeDataRoot(options.exeDir, fixedSet);
+    if (exeRoot !== undefined) {
+      return materialize(exeRoot, "exe-drive", platform);
+    }
+  }
 
-	const bestDrive = drives.sort((a, b) => b.freeBytes - a.freeBytes)[0];
-	if (bestDrive !== undefined) {
-		return materialize(`${bestDrive.letter}:\\${APP_DIR_NAME}`, "auto-drive", platform);
-	}
+  const bestDrive = drives.sort((a, b) => b.freeBytes - a.freeBytes)[0];
+  if (bestDrive !== undefined) {
+    return materialize(`${bestDrive.letter}:\\${APP_DIR_NAME}`, "auto-drive", platform);
+  }
 
-	throw new DataHomeError(
-		"Checode found no fixed non-C data drive to store data on (the C drive is never written to). " +
-			"Set the CHECODE_DATA_HOME environment variable to a directory on a fixed data drive, " +
-			"e.g. CHECODE_DATA_HOME=D:\\Checode.",
-	);
+  throw new DataHomeError(
+    "Checode found no fixed non-C data drive to store data on (the C drive is never written to). " +
+      "Set CHECODE_DATA_HOME to a directory on a fixed data drive, e.g. CHECODE_DATA_HOME=D:\\Checode.",
+  );
+}
+
+let cachedWindowsAutoBaseDir: { readonly key: string; readonly value: string } | undefined;
+
+/**
+ * Resolves the default CheCode base directory across server, desktop, and providers:
+ * prefers `CHECODE_DATA_HOME`/`CHECODE_HOME`/`CHE_HOME`, then on Windows when `homeDirectory` is
+ * on `C:` selects sticky/exe-affinity/largest-free fixed `<Drive>:\Checode`, falling back to `<home>\.che` only on C-only hosts.
+ */
+export function resolveDefaultCheBaseDir(options: {
+  readonly homeDirectory: string;
+  readonly joinPath?: ((first: string, ...segments: string[]) => string) | undefined;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly exeDir?: string | undefined;
+  readonly probeDrives?: (() => DriveCandidate[]) | undefined;
+  readonly persistMarker?: boolean | undefined;
+}): string {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? defaultPlatform();
+  const joiner =
+    options.joinPath ?? (platform === "win32" ? NodePath.win32.join : NodePath.join);
+
+  for (const key of ["CHECODE_DATA_HOME", "CHECODE_HOME", "CHE_HOME"] as const) {
+    const configured = env[key]?.trim();
+    if (configured && configured.length > 0) {
+      return configured;
+    }
+  }
+
+  if (platform !== "win32") {
+    return joiner(options.homeDirectory, ".che");
+  }
+
+  const homeLetter = extractWindowsDriveLetter(options.homeDirectory);
+  if (options.probeDrives === undefined && homeLetter !== "C") {
+    return joiner(options.homeDirectory, ".che");
+  }
+
+  const exeDir =
+    options.exeDir ?? (process.execPath ? NodePath.win32.dirname(process.execPath) : undefined);
+  const cacheKey = `${options.homeDirectory}|${exeDir ?? ""}`;
+  if (options.probeDrives === undefined && cachedWindowsAutoBaseDir?.key === cacheKey) {
+    return cachedWindowsAutoBaseDir.value;
+  }
+
+  const probe = options.probeDrives ?? (() => listDataDrives(platform));
+  const drives = [...probe()].filter((d) => !FORBIDDEN_LETTERS.has(d.letter.toUpperCase()));
+  const fixedSet = new Set(drives.map((d) => d.letter.toUpperCase()));
+
+  let selected: { readonly path: string; readonly reason: DataHomeResolvedBy } | undefined;
+  const sticky = drives
+    .filter((drive) => NodeFS.existsSync(`${drive.letter}:\\${APP_DIR_NAME}\\${LOCATION_MARKER}`))
+    .sort((a, b) => b.freeBytes - a.freeBytes)[0];
+  if (sticky !== undefined) {
+    selected = { path: `${sticky.letter}:\\${APP_DIR_NAME}`, reason: "sticky" };
+  } else if (exeDir !== undefined) {
+    const exeRoot = deriveExeDataRoot(exeDir, fixedSet);
+    if (exeRoot !== undefined) {
+      selected = { path: exeRoot, reason: "exe-drive" };
+    }
+  }
+  if (selected === undefined) {
+    const best = drives.sort((a, b) => b.freeBytes - a.freeBytes)[0];
+    if (best !== undefined) {
+      selected = { path: `${best.letter}:\\${APP_DIR_NAME}`, reason: "auto-drive" };
+    }
+  }
+
+  if (selected !== undefined) {
+    if (options.persistMarker !== false) {
+      writeLocationMarkerBestEffort(selected.path, selected.reason, platform);
+    }
+    if (options.probeDrives === undefined) {
+      cachedWindowsAutoBaseDir = { key: cacheKey, value: selected.path };
+    }
+    return selected.path;
+  }
+
+  return joiner(options.homeDirectory, ".che");
+}
+
+/** Routes `~/.che/...` onto the active `baseDir` (e.g. `D:\Checode\accounts\...` on Windows). */
+export function expandCheHomePath(
+  value: string,
+  homeDirectory: string,
+  options?: {
+    readonly baseDir?: string | undefined;
+    readonly env?: NodeJS.ProcessEnv | undefined;
+    readonly platform?: NodeJS.Platform | undefined;
+  },
+): string {
+  if (!value) return value;
+  const platform = options?.platform ?? defaultPlatform();
+  const joiner =
+    platform === "win32" && /^[A-Za-z]:[\\/]/.test(homeDirectory)
+      ? NodePath.win32.join
+      : NodePath.join;
+
+  if (
+    value === "~/.che" ||
+    value === "~\\.che" ||
+    value.startsWith("~/.che/") ||
+    value.startsWith("~\\.che\\")
+  ) {
+    const effectiveBaseDir =
+      options?.baseDir?.trim() ||
+      resolveDefaultCheBaseDir({
+        homeDirectory,
+        joinPath: joiner,
+        env: options?.env,
+        platform,
+        persistMarker: false,
+      });
+    const suffix = value.slice("~/.che".length).replace(/^[\\/]+/, "");
+    return suffix.length === 0 ? effectiveBaseDir : joiner(effectiveBaseDir, suffix);
+  }
+
+  if (value === "~") return homeDirectory;
+  if (value.startsWith("~/") || value.startsWith("~\\")) {
+    return joiner(homeDirectory, value.slice(2));
+  }
+  return value;
+}
+
+/** Redirects temp & npm cache variables onto `<baseDir>/tmp` & `<baseDir>/cache/npm` on non-C Windows drives. */
+export function applyDataHomeTempEnvironment(
+  baseDir: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  if (!isNonSystemWindowsDrivePath(baseDir)) {
+    return baseEnv;
+  }
+  const tmpDir = NodePath.win32.join(baseDir, "tmp");
+  const npmCacheDir = NodePath.win32.join(baseDir, "cache", "npm");
+  try {
+    NodeFS.mkdirSync(tmpDir, { recursive: true });
+    NodeFS.mkdirSync(npmCacheDir, { recursive: true });
+  } catch {}
+  return {
+    ...baseEnv,
+    TMP: tmpDir,
+    TEMP: tmpDir,
+    TMPDIR: tmpDir,
+    NPM_CONFIG_CACHE: npmCacheDir,
+  };
+}
+
+const pathModuleFor = (root: string): typeof NodePath.posix =>
+  /^[A-Za-z]:[\\/]/.test(root) || root.startsWith("\\\\") ? NodePath.win32 : NodePath;
+
+export function managedProvidersRoot(baseDir: string): string {
+  return pathModuleFor(baseDir).join(baseDir, "providers");
+}
+
+export function managedProviderShimsDir(baseDir: string): string {
+  return pathModuleFor(baseDir).join(baseDir, "providers", "shims");
+}
+
+/** Prepends `<baseDir>/providers/shims` to `PATH` (when present) and redirects Windows temp off C:. */
+export function withInAppProviderEnvironment(
+  baseDir: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const next = { ...applyDataHomeTempEnvironment(baseDir, baseEnv) };
+  const shimsDir = managedProviderShimsDir(baseDir);
+  try {
+    if (NodeFS.statSync(shimsDir).isDirectory()) {
+      const isWinPath = /^[A-Za-z]:[\\/]/.test(baseDir);
+      const sep = isWinPath ? ";" : ":";
+      const pathKey = Object.keys(next).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+      const existing = next[pathKey] ?? "";
+      const parts = existing.split(sep).filter((entry) => entry.length > 0);
+      if (!parts.includes(shimsDir)) {
+        next[pathKey] = [shimsDir, ...parts].join(sep);
+      }
+    }
+  } catch {}
+  return next;
+}
+
+const MANAGED_BINARY_CANDIDATES: Readonly<Record<string, readonly string[]>> = {
+  claude: ["package/claude.exe", "package/claude", "package/cli.js", "claude.exe", "claude"],
+  codex: ["package/vendor/codex.exe", "package/vendor/codex", "codex.exe", "codex"],
+  kiro: ["kirocli/bin/kiro-cli.exe", "kirocli/bin/kiro-cli", "kiro-cli.exe", "kiro-cli"],
+  opencode: ["package/bin/opencode.exe", "package/bin/opencode", "opencode.exe", "opencode"],
+  gemini: ["package/bundle/gemini.js", "gemini.js"],
+};
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return NodeFS.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Resolves an Agent CLI binary installed in-app under `<baseDir>/providers/bin/<cliId>/versions/<ver>/`. */
+export function resolveManagedProviderExecutable(
+  baseDir: string,
+  cliId: "claude" | "codex" | "kiro" | "opencode" | "gemini",
+): string | undefined {
+  const p = pathModuleFor(baseDir);
+  const providersRoot = p.join(baseDir, "providers");
+  const recordsPath = p.join(providersRoot, "setup.json");
+  let version: string | undefined;
+  try {
+    const parsed = JSON.parse(NodeFS.readFileSync(recordsPath, "utf8")) as Record<
+      string,
+      { readonly version?: unknown }
+    >;
+    const rawVer = parsed[cliId]?.version;
+    if (typeof rawVer === "string" && SAFE_ID_PATTERN.test(rawVer) && !rawVer.includes("..")) {
+      version = rawVer;
+    }
+  } catch {
+    return undefined;
+  }
+  if (!version) return undefined;
+  const verRoot = p.join(providersRoot, "bin", cliId, "versions", version);
+  const candidates = MANAGED_BINARY_CANDIDATES[cliId] ?? [];
+  for (const rel of candidates) {
+    const direct = p.join(verRoot, ...rel.split("/"));
+    if (isRegularFile(direct)) return direct;
+  }
+  const targetNames = new Set(candidates.map((rel) => p.basename(rel).toLowerCase()));
+  const queue: Array<{ readonly dir: string; readonly depth: number }> = [{ dir: verRoot, depth: 0 }];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (current.depth >= 6) continue;
+    let entries: string[] = [];
+    try {
+      entries = NodeFS.readdirSync(current.dir);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = p.join(current.dir, entry);
+      if (isRegularFile(full)) {
+        if (targetNames.has(entry.toLowerCase())) return full;
+      } else {
+        queue.push({ dir: full, depth: current.depth + 1 });
+      }
+    }
+  }
+  return undefined;
+}
+
+function isCommandOnPath(
+  commandName: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string | undefined {
+  const rawPath = env["PATH"] ?? env["Path"] ?? env["path"] ?? "";
+  if (!rawPath) return undefined;
+  const sep = platform === "win32" ? ";" : ":";
+  const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ".com", ""] : [""];
+  const joiner = platform === "win32" ? NodePath.win32.join : NodePath.join;
+  for (const rawDir of rawPath.split(sep)) {
+    const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = joiner(dir, `${commandName}${ext}`);
+      if (isRegularFile(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+/** Discovers a locally installed CLI on PATH or well-known native installer directories. */
+export function discoverLocalProviderExecutable(
+  cliId: "claude" | "codex" | "kiro" | "opencode" | "gemini",
+  options?: {
+    readonly env?: NodeJS.ProcessEnv | undefined;
+    readonly homeDirectory?: string | undefined;
+    readonly platform?: NodeJS.Platform | undefined;
+  },
+): string | undefined {
+  const env = options?.env ?? process.env;
+  const platform = options?.platform ?? defaultPlatform();
+  const home = options?.homeDirectory ?? env["USERPROFILE"] ?? env["HOME"] ?? NodeOS.homedir();
+  const commandName = cliId === "kiro" ? "kiro-cli" : cliId;
+
+  const onPath = isCommandOnPath(commandName, env, platform);
+  if (onPath !== undefined) return onPath;
+
+  const localAppData = env["LOCALAPPDATA"]?.trim();
+  const appData = env["APPDATA"]?.trim();
+  const programFiles = env["ProgramFiles"]?.trim();
+
+  const fallbacks: string[] = [];
+  if (platform === "win32") {
+    if (cliId === "claude") {
+      if (home) fallbacks.push(NodePath.win32.join(home, ".local", "bin", "claude.exe"));
+      if (localAppData) fallbacks.push(NodePath.win32.join(localAppData, "Programs", "claude", "claude.exe"));
+      if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "claude.cmd"));
+    } else if (cliId === "codex") {
+      if (localAppData) fallbacks.push(NodePath.win32.join(localAppData, "OpenAI", "Codex", "bin", "codex.exe"));
+      if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "codex.cmd"));
+    } else if (cliId === "kiro") {
+      if (localAppData) fallbacks.push(NodePath.win32.join(localAppData, "Programs", "Kiro CLI", "bin", "kiro-cli.exe"));
+      if (programFiles) fallbacks.push(NodePath.win32.join(programFiles, "Kiro CLI", "bin", "kiro-cli.exe"));
+      if (home) {
+        fallbacks.push(NodePath.win32.join(home, ".kiro", "bin", "kiro-cli.exe"));
+        fallbacks.push(NodePath.win32.join(home, ".local", "bin", "kiro-cli.exe"));
+      }
+    } else if (cliId === "opencode") {
+      if (home) {
+        fallbacks.push(NodePath.win32.join(home, ".opencode", "bin", "opencode.exe"));
+        fallbacks.push(NodePath.win32.join(home, "scoop", "shims", "opencode.exe"));
+      }
+      if (localAppData) fallbacks.push(NodePath.win32.join(localAppData, "opencode", "bin", "opencode.exe"));
+      if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "opencode.cmd"));
+    } else if (cliId === "gemini") {
+      if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "gemini.cmd"));
+    }
+  } else {
+    if (cliId === "claude") {
+      if (home) {
+        fallbacks.push(NodePath.posix.join(home, ".local", "bin", "claude"));
+        fallbacks.push(NodePath.posix.join(home, ".claude", "local", "claude"));
+      }
+      fallbacks.push("/opt/homebrew/bin/claude", "/usr/local/bin/claude");
+    } else if (cliId === "codex") {
+      if (home) fallbacks.push(NodePath.posix.join(home, ".local", "bin", "codex"));
+      fallbacks.push("/opt/homebrew/bin/codex", "/usr/local/bin/codex");
+    } else if (cliId === "kiro") {
+      if (home) {
+        fallbacks.push(NodePath.posix.join(home, ".local", "bin", "kiro-cli"));
+        fallbacks.push(NodePath.posix.join(home, ".kiro", "bin", "kiro-cli"));
+      }
+      fallbacks.push("/opt/homebrew/bin/kiro-cli", "/usr/local/bin/kiro-cli");
+    } else if (cliId === "opencode") {
+      if (home) {
+        fallbacks.push(NodePath.posix.join(home, ".opencode", "bin", "opencode"));
+        fallbacks.push(NodePath.posix.join(home, ".local", "bin", "opencode"));
+      }
+      fallbacks.push("/opt/homebrew/bin/opencode", "/usr/local/bin/opencode");
+    } else if (cliId === "gemini") {
+      if (home) fallbacks.push(NodePath.posix.join(home, ".local", "bin", "gemini"));
+      fallbacks.push("/opt/homebrew/bin/gemini", "/usr/local/bin/gemini");
+    }
+  }
+
+  for (const candidate of fallbacks) {
+    if (isRegularFile(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/** Resolves custom `configuredPath` -> in-app `<baseDir>/providers/bin/...` -> local `PATH` / installer binary. */
+export function resolveEffectiveProviderBinary(input: {
+  readonly configuredPath: string;
+  readonly defaultCommand: string;
+  readonly cliId: "claude" | "codex" | "kiro" | "opencode" | "gemini";
+  readonly baseDir?: string | undefined;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly homeDirectory: string;
+  readonly platform?: NodeJS.Platform | undefined;
+}): string {
+  const expanded = expandCheHomePath(input.configuredPath.trim(), input.homeDirectory, {
+    baseDir: input.baseDir,
+    env: input.env,
+    platform: input.platform,
+  });
+  if (expanded.length > 0 && expanded !== input.defaultCommand) {
+    return expanded;
+  }
+  if (input.baseDir) {
+    const managed = resolveManagedProviderExecutable(input.baseDir, input.cliId);
+    if (managed !== undefined) {
+      return managed;
+    }
+  }
+  const env = input.env ?? process.env;
+  const platform = input.platform ?? defaultPlatform();
+  if (isCommandOnPath(input.defaultCommand, env, platform) !== undefined) {
+    return input.defaultCommand;
+  }
+  const offPathLocal = discoverLocalProviderExecutable(input.cliId, {
+    env,
+    homeDirectory: input.homeDirectory,
+    platform,
+  });
+  return offPathLocal ?? (expanded || input.defaultCommand);
 }

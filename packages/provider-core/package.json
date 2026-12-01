@@ -191,7 +191,10 @@
       "types": "./src/server/usageLimits.ts",
       "import": "./src/server/usageLimits.ts"
     },
-    "./server/providerAuthTerminal": "./src/server/providerAuthTerminal.ts"
+    "./server/providerAuthTerminal": {
+      "types": "./src/server/providerAuthTerminal.ts",
+      "import": "./src/server/providerAuthTerminal.ts"
+    }
   },
   "scripts": {
     "typecheck": "effect-tsgo tsrs --noEmit",

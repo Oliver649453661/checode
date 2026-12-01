@@ -1,4 +1,5 @@
 import * as Option from "effect/Option";
+import { resolveDefaultCheBaseDir } from "@cheche/shared/DataHome";
 
 export type JoinPath = (first: string, ...segments: string[]) => string;
 
@@ -16,7 +17,11 @@ export function resolveDesktopBaseDir(input: {
   readonly cheHome: Option.Option<string>;
 }): string {
   return Option.getOrElse(normalizeConfiguredBaseDir(input.cheHome), () =>
-    input.joinPath(input.homeDirectory, ".che"),
+    resolveDefaultCheBaseDir({
+      homeDirectory: input.homeDirectory,
+      joinPath: input.joinPath,
+      env: {},
+    }),
   );
 }
 

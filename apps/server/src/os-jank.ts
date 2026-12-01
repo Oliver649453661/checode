@@ -1,3 +1,9 @@
+import {
+  applyDataHomeTempEnvironment,
+  expandCheHomePath,
+  isNonSystemWindowsDrivePath,
+  resolveDefaultCheBaseDir,
+} from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import {
   buildEnvironmentCaptureCommand,
@@ -281,6 +287,16 @@ export const refreshWindowsPath = Effect.fn("refreshWindowsPath")(function* () {
 export const expandHomePath = Effect.fn(function* (input: string) {
   const { join } = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
+  const platform = yield* HostProcess.Platform;
+  const env = yield* HostProcess.Environment;
+  if (
+    input === "~/.che" ||
+    input === "~\\.che" ||
+    input.startsWith("~/.che/") ||
+    input.startsWith("~\\.che\\")
+  ) {
+    return expandCheHomePath(input, home, { env, platform });
+  }
   if (input === "~") {
     return home;
   }
@@ -292,8 +308,23 @@ export const expandHomePath = Effect.fn(function* (input: string) {
 
 export const resolveBaseDir = Effect.fn(function* (raw: string | undefined) {
   const { join, resolve } = yield* Path.Path;
-  if (!raw || raw.trim().length === 0) {
-    return join(yield* HostProcess.HomeDirectory, ".che");
+  const home = yield* HostProcess.HomeDirectory;
+  const platform = yield* HostProcess.Platform;
+  const env = yield* HostProcess.Environment;
+  const resolved =
+    !raw || raw.trim().length === 0
+      ? resolveDefaultCheBaseDir({
+          homeDirectory: home,
+          joinPath: join,
+          env,
+          platform,
+        })
+      : resolve(yield* expandHomePath(raw.trim()));
+  if (platform === "win32" && isNonSystemWindowsDrivePath(resolved)) {
+    const redirected = applyDataHomeTempEnvironment(resolved, env);
+    for (const key of ["TMP", "TEMP", "TMPDIR", "NPM_CONFIG_CACHE"] as const) {
+      if (redirected[key]) env[key] = redirected[key];
+    }
   }
-  return resolve(yield* expandHomePath(raw.trim()));
+  return resolved;
 });

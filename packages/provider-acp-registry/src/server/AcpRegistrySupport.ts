@@ -1551,11 +1551,16 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     );
     const packageEnvironment =
       distribution === "npx"
-        ? { ...withoutNpmPrefix(environment, platform), npm_config_prefix: packageRoot }
+        ? {
+            ...withoutNpmPrefix(environment, platform),
+            npm_config_prefix: packageRoot,
+            npm_config_cache: path.join(registryDirectory, "npm-cache"),
+          }
         : {
             ...environment,
             UV_TOOL_DIR: packageRoot,
             UV_TOOL_BIN_DIR: packageBinDirectory(agent, distribution),
+            UV_CACHE_DIR: path.join(registryDirectory, "uv-cache"),
           };
     if (Option.isSome(receipt)) {
       const installed = yield* discoverUvGlobalPackage(

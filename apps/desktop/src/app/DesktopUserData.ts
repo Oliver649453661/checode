@@ -34,6 +34,7 @@ export class DesktopUserDataInitializationError extends Schema.TaggedError<Deskt
 export const resolveUserDataPath = Effect.fn("desktop.userData.resolveUserDataPath")(
   function* (input: {
     readonly appDataDirectory: string;
+    readonly legacyAppDataDirectory?: string | undefined;
     readonly isDevelopment: boolean;
     readonly platform: NodeJS.Platform;
   }) {
@@ -59,11 +60,25 @@ export const resolveUserDataPath = Effect.fn("desktop.userData.resolveUserDataPa
     if (input.platform !== "win32") return destinationPath;
     const destinationState = path.join(destinationPath, "Local State");
     if (yield* inspect(destinationState)) return destinationPath;
-    const legacyState = path.join(legacyPath, "Local State");
-    const sourceState = (yield* inspect(legacyState))
-      ? legacyState
-      : path.join(input.appDataDirectory, "checode", "Local State");
-    if (!(yield* inspect(sourceState))) return destinationPath;
+    const candidateStates = [
+      path.join(legacyPath, "Local State"),
+      path.join(input.appDataDirectory, "checode", "Local State"),
+      ...(input.legacyAppDataDirectory && input.legacyAppDataDirectory !== input.appDataDirectory
+        ? [
+            path.join(input.legacyAppDataDirectory, names.current, "Local State"),
+            path.join(input.legacyAppDataDirectory, names.legacy, "Local State"),
+            path.join(input.legacyAppDataDirectory, "checode", "Local State"),
+          ]
+        : []),
+    ];
+    let sourceState: string | undefined;
+    for (const candidate of candidateStates) {
+      if (yield* inspect(candidate)) {
+        sourceState = candidate;
+        break;
+      }
+    }
+    if (!sourceState) return destinationPath;
     // Windows safeStorage keys live here. Copy only these preferences, never locked databases.
     const state = yield* fs
       .readFileString(sourceState)

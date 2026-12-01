@@ -18,7 +18,16 @@ $ErrorActionPreference = "Stop"
 
 $repo = "Oliver649453661/checode"
 $baseUrl = if ($env:CHECODE_RELEASE_BASE_URL) { $env:CHECODE_RELEASE_BASE_URL.TrimEnd("/") } else { "https://github.com/$repo/releases/download" }
-$cheHome = if ($env:CHECODE_HOME) { $env:CHECODE_HOME } else { Join-Path $HOME ".che" }
+$cheHome = if ($env:CHECODE_DATA_HOME) {
+  $env:CHECODE_DATA_HOME
+} elseif ($env:CHECODE_HOME) {
+  $env:CHECODE_HOME
+} else {
+  $fixedDrives = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" -ErrorAction SilentlyContinue | Where-Object { $_.DeviceID -match '^[D-Z]:$' })
+  $stickyDrive = $fixedDrives | Where-Object { Test-Path ($_.DeviceID + "\Checode\location.json") } | Sort-Object FreeSpace -Descending | Select-Object -First 1
+  $chosenDrive = if ($stickyDrive) { $stickyDrive } else { $fixedDrives | Sort-Object FreeSpace -Descending | Select-Object -First 1 }
+  if ($chosenDrive) { "$($chosenDrive.DeviceID)\Checode" } else { Join-Path $HOME ".che" }
+}
 $binDir = if ($env:CHECODE_INSTALL_BIN_DIR) { $env:CHECODE_INSTALL_BIN_DIR } else { Join-Path $HOME ".local\bin" }
 # Absolute, so PATH never gets a folder that changes with the working directory.
 $binDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($binDir)

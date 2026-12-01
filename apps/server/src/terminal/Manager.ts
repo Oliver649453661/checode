@@ -48,6 +48,7 @@ import { makeKeyedCoalescingWorker } from "@cheche/shared/KeyedCoalescingWorker"
 import * as KeyedLock from "@cheche/shared/KeyedLock";
 import { AgentScope } from "@cheche/shared/AgentScope";
 import { stripAppImageRuntimeEnv } from "@cheche/shared/appImageRuntimeEnv";
+import { applyDataHomeTempEnvironment } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { SpawnExecutableResolution, mergePathEntries } from "@cheche/shared/shell";
 
@@ -1808,6 +1809,8 @@ interface TerminalManagerOptions {
   ptyAdapter: PtyAdapter.PtyAdapter["Service"];
   shellResolver?: () => string;
   env?: NodeJS.ProcessEnv;
+  baseDir?: string;
+  managedProviderShimsDir?: string;
   managedBinaryCacheDir?: string;
   managedBinaryToolsDir?: string;
   subprocessInspector?: TerminalSubprocessInspector;
@@ -1908,6 +1911,8 @@ export const make = Effect.fn("TerminalManager.make")(function* (
         (cause) => new TerminalSubprocessCheckError({ cause, command: "resource-monitor" }),
       ),
     ),
+    baseDir,
+    managedProviderShimsDir: path.join(baseDir, "providers", "shims"),
     managedBinaryCacheDir: providerStatusCacheDir,
     managedBinaryToolsDir: path.join(baseDir, "tools"),
     registerTerminalProcesses: portDiscovery.registerTerminalProcesses,
@@ -3063,6 +3068,32 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
               yield* HostProcess.HomeDirectory,
               session.threadId,
             );
+            if (options.baseDir !== undefined) {
+              if (platform === "win32") {
+                Object.assign(terminalEnv, applyDataHomeTempEnvironment(options.baseDir, terminalEnv));
+              }
+            }
+            if (options.managedProviderShimsDir !== undefined) {
+              const hasShims = yield* fileSystem
+                .exists(options.managedProviderShimsDir)
+                .pipe(Effect.orElseSucceed(() => false));
+              if (hasShims) {
+                const pathKey =
+                  platform === "win32"
+                    ? (Object.keys(terminalEnv).find(
+                        (candidate) => candidate.toLowerCase() === "path",
+                      ) ?? "PATH")
+                    : "PATH";
+                const mergedShims = mergePathEntries(
+                  options.managedProviderShimsDir,
+                  terminalEnv[pathKey],
+                  platform,
+                );
+                if (mergedShims !== undefined) {
+                  terminalEnv[pathKey] = mergedShims;
+                }
+              }
+            }
             // Append managed install directories so agent commands resolve without shadowing user/system tools.
             if (
               options.managedBinaryCacheDir !== undefined &&

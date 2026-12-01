@@ -138,3 +138,32 @@ it.effect("retries on the next launch when a GPU cache cannot be removed", () =>
     assert.deepStrictEqual(writes, []);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "migrates Windows credential keys from legacy C-drive AppData into data-drive appDataDirectory read-only",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-v2-data-drive-" });
+      const legacyRoaming = path.join(root, "c-roaming");
+      const dataDriveAppData = path.join(root, "d-checode-appdata");
+      const state = '{"os_crypt":{"encrypted_key":"migrated-from-c"}}';
+      yield* fs.makeDirectory(path.join(legacyRoaming, "checode-v2"), { recursive: true });
+      yield* fs.writeFileString(path.join(legacyRoaming, "checode-v2", "Local State"), state);
+
+      const resolved = yield* resolveUserDataPath({
+        appDataDirectory: dataDriveAppData,
+        legacyAppDataDirectory: legacyRoaming,
+        isDevelopment: false,
+        platform: "win32",
+      });
+
+      assert.equal(resolved, path.join(dataDriveAppData, "checode-v2"));
+      assert.equal(yield* fs.readFileString(path.join(resolved, "Local State")), state);
+      assert.equal(
+        yield* fs.readFileString(path.join(legacyRoaming, "checode-v2", "Local State")),
+        state,
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

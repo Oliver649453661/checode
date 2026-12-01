@@ -1,34 +1,47 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFS from "node:fs";
-import * as NodePath from "node:path";
+import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
 import { ProviderDriverKind, type ProviderInstallState } from "@cheche/contracts";
 import {
   CLAUDE_RECIPE,
+  CODEX_RECIPE,
+  GEMINI_RECIPE,
   KIRO_RECIPE,
+  LifecycleError,
   OPENCODE_RECIPE,
+  binDir,
   createNodeRuntime,
   installRecipe,
   installedExecutable,
+  readInstallRecords,
+  removeRecipeInstallation,
+  resolveLatest,
   resolveRegistryMirrorOverride,
   versionDir,
-  binDir,
   type CliRecipe,
   type SetupDirs,
 } from "@cheche/provider-setup";
+import {
+  applyDataHomeTempEnvironment,
+  discoverLocalProviderExecutable,
+  managedProvidersRoot,
+  resolveDefaultCheBaseDir,
+} from "@cheche/shared/DataHome";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import * as Stream from "effect/Stream";
+import * as Schema from "effect/Schema";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 
-export class ManagedRecipeInstallationError {
-  readonly _tag = "ManagedRecipeInstallationError";
-  readonly operation: string;
-  readonly detail: string;
-  constructor(operation: string, detail: string) {
-    this.operation = operation;
-    this.detail = detail;
+export class ManagedRecipeInstallationError extends Schema.TaggedError<ManagedRecipeInstallationError>()(
+  "ManagedRecipeInstallationError",
+  {
+    operation: Schema.String,
+    detail: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return this.detail;
   }
 }
 
@@ -45,14 +58,32 @@ export function recipeForDriver(driver: ProviderDriverKind): CliRecipe | undefin
   }
 }
 
+export function recipeById(id: string): CliRecipe | undefined {
+  switch (id) {
+    case "claude":
+      return CLAUDE_RECIPE;
+    case "codex":
+      return CODEX_RECIPE;
+    case "kiro":
+      return KIRO_RECIPE;
+    case "opencode":
+      return OPENCODE_RECIPE;
+    case "gemini":
+      return GEMINI_RECIPE;
+    default:
+      return undefined;
+  }
+}
+
 export function defaultManagedProvidersRoot(baseDir?: string): string {
   const root =
-    baseDir ??
-    process.env.CHECODE_DATA_DIR?.trim() ??
-    process.env.CHECODE_HOME?.trim() ??
-    process.env.CHE_HOME?.trim() ??
-    NodePath.join(NodeOS.homedir(), ".che");
-  return NodePath.join(root, "providers");
+    baseDir?.trim() ||
+    process.env.CHECODE_DATA_DIR?.trim() ||
+    resolveDefaultCheBaseDir({
+      homeDirectory: NodeOS.homedir(),
+      persistMarker: false,
+    });
+  return managedProvidersRoot(root);
 }
 
 export function resolveManagedRecipeExecutable(
@@ -71,148 +102,231 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
   recipe: CliRecipe,
   baseDir?: string,
 ) {
-  const random = yield* SecureRandom.SecureRandom;
   const runtime = createNodeRuntime();
-  const dirs: SetupDirs = { providersRoot: defaultManagedProvidersRoot(baseDir) };
+  const effectiveBaseDir =
+    baseDir?.trim() ||
+    resolveDefaultCheBaseDir({
+      homeDirectory: NodeOS.homedir(),
+      persistMarker: false,
+    });
+  const dirs: SetupDirs = { providersRoot: managedProvidersRoot(effectiveBaseDir) };
   const installDir = binDir(dirs, recipe.id);
+  let latestOfferedVersion: string | null = null;
 
   const readInstalledState = (): ProviderInstallState => {
-    const recordsFile = NodePath.join(dirs.providersRoot, "setup.json");
-    let ver: string | null = null;
-    try {
-      const parsed = JSON.parse(NodeFS.readFileSync(recordsFile, "utf8")) as Record<
-        string,
-        { version?: string }
-      >;
-      ver = parsed[recipe.id]?.version ?? null;
-    } catch {}
-    const exe = installedExecutable(runtime, dirs, recipe) ?? null;
+    const records = readInstallRecords(runtime, dirs);
+    const ver = records[recipe.id]?.version ?? null;
+    const managedExe = installedExecutable(runtime, dirs, recipe) ?? null;
+    if (managedExe !== null && ver !== null) {
+      return {
+        driver,
+        operationId: null,
+        phase: "idle",
+        downloadedBytes: 0,
+        totalBytes: null,
+        version: latestOfferedVersion ?? ver,
+        installedVersion: ver,
+        source: "managed",
+        executablePath: managedExe,
+        installDirectory: installDir,
+        canRemove: true,
+        message: null,
+      };
+    }
+    const localExe =
+      recipe.id === "claude" ||
+      recipe.id === "codex" ||
+      recipe.id === "kiro" ||
+      recipe.id === "opencode" ||
+      recipe.id === "gemini"
+        ? (discoverLocalProviderExecutable(recipe.id) ?? null)
+        : null;
     return {
       driver,
       operationId: null,
       phase: "idle",
       downloadedBytes: 0,
       totalBytes: null,
-      version: ver,
-      installedVersion: exe ? ver : null,
-      source: exe ? "managed" : null,
-      executablePath: exe,
+      version: latestOfferedVersion,
+      installedVersion: null,
+      source: localExe ? "local" : null,
+      executablePath: localExe,
       installDirectory: installDir,
-      canRemove: Boolean(exe),
+      canRemove: false,
       message: null,
     };
   };
 
   const stateRef = yield* SubscriptionRef.make<ProviderInstallState>(readInstalledState());
-  let active: { id: string; fiber: Fiber.Fiber<void> } | undefined;
+  let active:
+    | { readonly id: string; readonly fiber: Fiber.Fiber<void> }
+    | undefined;
 
-  const start = Effect.gen(function* () {
-    const cur = yield* SubscriptionRef.get(stateRef);
-    if (cur.phase === "downloading" || cur.phase === "extracting" || cur.phase === "verifying") {
-      return cur;
-    }
-    const opBytes = yield* random.nextBytes(8);
-    const operationId = Buffer.from(opBytes).toString("hex");
-    const starting: ProviderInstallState = {
-      ...readInstalledState(),
-      operationId,
-      phase: "downloading",
-      downloadedBytes: 0,
-      totalBytes: null,
-      message: null,
-    };
-    yield* SubscriptionRef.set(stateRef, starting);
+  const checkForUpdate: Effect.Effect<void> = Effect.tryPromise({
+    try: () =>
+      resolveLatest(recipe, runtime, {
+        baseUrlOverride: resolveRegistryMirrorOverride(recipe.id, process.env),
+      }),
+    catch: () => undefined,
+  }).pipe(
+    Effect.flatMap((asset) => {
+      latestOfferedVersion = asset.version;
+      return SubscriptionRef.update(stateRef, (current) =>
+        current.phase === "downloading" ||
+        current.phase === "extracting" ||
+        current.phase === "verifying"
+          ? current
+          : { ...current, version: asset.version },
+      );
+    }),
+    Effect.ignore,
+  );
 
-    const fiber = yield* Effect.promise(async () => {
-      try {
-        const record = await installRecipe(recipe, runtime, dirs, {
-          baseUrlOverride: resolveRegistryMirrorOverride(recipe.id, process.env),
-          onProgress: (receivedBytes) => {
-            Effect.runSync(
-              SubscriptionRef.update(stateRef, (prev) =>
-                prev.operationId === operationId
-                  ? { ...prev, phase: "downloading", downloadedBytes: receivedBytes }
-                  : prev,
-              ),
-            );
-          },
-        });
-        const exe =
-          installedExecutable(runtime, dirs, recipe) ??
-          NodePath.join(versionDir(dirs, recipe.id, record.version), recipe.binaryPath);
-        Effect.runSync(
-          SubscriptionRef.set(stateRef, {
-            driver,
-            operationId: null,
-            phase: "idle",
-            downloadedBytes: 0,
-            totalBytes: null,
-            version: record.version,
-            installedVersion: record.version,
-            source: "managed",
-            executablePath: exe,
-            installDirectory: installDir,
-            canRemove: true,
-            message: null,
-          }),
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "Managed CLI installation failed.";
-        Effect.runSync(
-          SubscriptionRef.set(stateRef, {
-            ...readInstalledState(),
-            operationId: null,
-            phase: "failed",
-            message: msg,
-          }),
-        );
-      } finally {
-        if (active?.id === operationId) active = undefined;
+  const start: Effect.Effect<ProviderInstallState, ManagedRecipeInstallationError> = Effect.gen(
+    function* () {
+      const cur = yield* SubscriptionRef.get(stateRef);
+      if (
+        cur.phase === "downloading" ||
+        cur.phase === "extracting" ||
+        cur.phase === "verifying"
+      ) {
+        return cur;
       }
-    }).pipe(Effect.forkDaemon);
-
-    active = { id: operationId, fiber };
-    return starting;
-  });
-
-  const cancel = (operationId: string) =>
-    Effect.gen(function* () {
-      if (active && active.id === operationId) {
-        yield* Fiber.interrupt(active.fiber);
-        active = undefined;
-      }
-      const next: ProviderInstallState = {
+      const operationId = NodeCrypto.randomUUID().replaceAll("-", "").slice(0, 16);
+      const starting: ProviderInstallState = {
         ...readInstalledState(),
-        operationId: null,
-        phase: "cancelled",
+        operationId,
+        phase: "downloading",
+        downloadedBytes: 0,
+        totalBytes: null,
         message: null,
       };
-      yield* SubscriptionRef.set(stateRef, next);
-      return next;
-    });
+      yield* SubscriptionRef.set(stateRef, starting);
 
-  const remove = Effect.gen(function* () {
-    if (active) {
-      yield* Fiber.interrupt(active.fiber);
+      const services = yield* Effect.context<never>();
+      const runSync = Effect.runSyncWith(services);
+
+      const fiber = yield* Effect.tryPromise({
+        try: async (signal) => {
+          applyDataHomeTempEnvironment(effectiveBaseDir, process.env);
+          const record = await installRecipe(recipe, runtime, dirs, {
+            baseUrlOverride: resolveRegistryMirrorOverride(recipe.id, process.env),
+            signal,
+            onPhaseChange: (phase) => {
+              if (signal.aborted) return;
+              runSync(
+                SubscriptionRef.update(stateRef, (prev): ProviderInstallState =>
+                  prev.operationId === operationId ? { ...prev, phase } : prev,
+                ),
+              );
+            },
+            onProgress: (receivedBytes, totalBytes) => {
+              if (signal.aborted) return;
+              runSync(
+                SubscriptionRef.update(stateRef, (prev): ProviderInstallState =>
+                  prev.operationId === operationId
+                    ? { ...prev, phase: "downloading", downloadedBytes: receivedBytes, totalBytes }
+                    : prev,
+                ),
+              );
+            },
+          });
+          if (signal.aborted) return;
+          latestOfferedVersion = record.version;
+          const exe =
+            installedExecutable(runtime, dirs, recipe) ??
+            `${versionDir(dirs, recipe.id, record.version)}/${recipe.binaryPath}`;
+          runSync(
+            SubscriptionRef.set(stateRef, {
+              driver,
+              operationId,
+              phase: "succeeded",
+              downloadedBytes: 0,
+              totalBytes: null,
+              version: record.version,
+              installedVersion: record.version,
+              source: "managed",
+              executablePath: exe,
+              installDirectory: installDir,
+              canRemove: true,
+              message: null,
+            }),
+          );
+        },
+        catch: (cause) =>
+          new ManagedRecipeInstallationError({
+            operation: "install",
+            detail: cause instanceof Error ? cause.message : "Managed CLI installation failed.",
+            cause,
+          }),
+      }).pipe(
+        Effect.catch((err) =>
+          err.cause instanceof LifecycleError && err.cause.stage === "cancelled"
+            ? Effect.void
+            : SubscriptionRef.set(stateRef, {
+                ...readInstalledState(),
+                operationId: null,
+                phase: "failed",
+                message: err.detail,
+              }),
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (active?.id === operationId) active = undefined;
+          }),
+        ),
+        Effect.forkDetach,
+      );
+
+      active = { id: operationId, fiber };
+      return starting;
+    },
+  );
+
+  const cancel = Effect.fn("ManagedRecipeInstallation.cancel")(function* (
+    operationId: string,
+  ): Effect.fn.Return<ProviderInstallState, ManagedRecipeInstallationError> {
+    if (active && active.id === operationId) {
+      const fiberToCancel = active.fiber;
       active = undefined;
+      yield* Fiber.interrupt(fiberToCancel);
     }
-    runtime.fs.remove(installDir);
-    const recordsFile = NodePath.join(dirs.providersRoot, "setup.json");
-    try {
-      const parsed = JSON.parse(NodeFS.readFileSync(recordsFile, "utf8")) as Record<string, unknown>;
-      delete parsed[recipe.id];
-      NodeFS.writeFileSync(recordsFile, `${JSON.stringify(parsed, null, 2)}
-`);
-    } catch {}
-    const cleared = readInstalledState();
-    yield* SubscriptionRef.set(stateRef, cleared);
-    return cleared;
+    const next: ProviderInstallState = {
+      ...readInstalledState(),
+      operationId: null,
+      phase: "cancelled",
+      message: null,
+    };
+    yield* SubscriptionRef.set(stateRef, next);
+    return next;
+  });
+
+  const remove = Effect.fn("ManagedRecipeInstallation.remove")(function* (
+    _protectedBinaryPaths?: ReadonlyArray<string>,
+  ): Effect.fn.Return<void, ManagedRecipeInstallationError> {
+    if (active) {
+      const fiberToCancel = active.fiber;
+      active = undefined;
+      yield* Fiber.interrupt(fiberToCancel);
+    }
+    yield* Effect.try({
+      try: () => removeRecipeInstallation(runtime, dirs, recipe),
+      catch: (cause) =>
+        new ManagedRecipeInstallationError({
+          operation: "remove",
+          detail: "Could not remove the managed CLI runtime. Check for open processes and retry.",
+          cause,
+        }),
+    });
+    yield* SubscriptionRef.set(stateRef, readInstalledState());
   });
 
   return {
-    changes: stateRef.changes,
+    state: SubscriptionRef.get(stateRef),
+    changes: SubscriptionRef.changes(stateRef),
     start,
     cancel,
+    checkForUpdate,
     remove,
   };
 });

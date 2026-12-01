@@ -252,6 +252,7 @@ const ensureSymlink = Effect.fn("CodexHomeLayout.ensureSymlink")(function* (inpu
   readonly entryName: string;
 }): Effect.fn.Return<void, CodexShadowHomeError, Path.Path> {
   const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
   const target = path.join(input.sharedHomePath, input.entryName);
   const link = path.join(input.effectiveHomePath, input.entryName);
   const state = yield* readLinkState({
@@ -259,17 +260,27 @@ const ensureSymlink = Effect.fn("CodexHomeLayout.ensureSymlink")(function* (inpu
     linkPath: link,
   });
 
-  const createLink = (
-    process.platform === "win32"
+  const createLink =
+    platform === "win32"
       ? Effect.tryPromise({
           try: async () => {
             const st = await NodeFS.promises.stat(target).catch(() => undefined);
             if (st?.isDirectory()) {
               await NodeFS.promises.symlink(target, link, "junction");
             } else if (isShadowConfigFile(input.entryName)) {
-              await syncWindowsShadowConfig(input.sharedHomePath, input.effectiveHomePath, input.entryName);
-            } else {
-              await NodeFS.promises.copyFile(target, link).catch(() => undefined);
+              await syncWindowsShadowConfig(
+                input.sharedHomePath,
+                input.effectiveHomePath,
+                input.entryName,
+              );
+            } else if (st?.isFile()) {
+              const linkExists = await NodeFS.promises
+                .stat(link)
+                .then(() => true)
+                .catch(() => false);
+              if (!linkExists) {
+                await NodeFS.promises.copyFile(target, link).catch(() => undefined);
+              }
             }
           },
           catch: (cause) =>
@@ -284,22 +295,31 @@ const ensureSymlink = Effect.fn("CodexHomeLayout.ensureSymlink")(function* (inpu
             }),
         })
       : input.fileSystem.symlink(target, link).pipe(
-    Effect.catchTags({
-      PlatformError: (cause) =>
-        new CodexShadowHomeFileSystemError({
-          sharedHomePath: input.sharedHomePath,
-          effectiveHomePath: input.effectiveHomePath,
-          operation: "symlink",
-          path: link,
-          targetPath: target,
-          entryName: input.entryName,
-          cause,
-        }),
-    })
-  );
+          Effect.catchTags({
+            PlatformError: (cause) =>
+              new CodexShadowHomeFileSystemError({
+                sharedHomePath: input.sharedHomePath,
+                effectiveHomePath: input.effectiveHomePath,
+                operation: "symlink",
+                path: link,
+                targetPath: target,
+                entryName: input.entryName,
+                cause,
+              }),
+          }),
+        );
 
   if (state._tag === "NotSymlink") {
     if (!REPLACEABLE_SHARED_RUNTIME_ENTRIES.has(input.entryName)) {
+      if (platform === "win32") {
+        const isRegularShadowFile = yield* Effect.promise(async () => {
+          const st = await NodeFS.promises.lstat(link).catch(() => undefined);
+          return Boolean(st?.isFile());
+        });
+        if (isRegularShadowFile) {
+          return yield* createLink;
+        }
+      }
       return yield* new CodexShadowHomeEntryConflictError({
         sharedHomePath: input.sharedHomePath,
         effectiveHomePath: input.effectiveHomePath,

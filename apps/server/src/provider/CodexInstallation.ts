@@ -566,6 +566,9 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     Effect.orElseSucceed(() => null),
   );
   const resolve = Effect.fn("CodexInstallation.resolve")(function* () {
+    if (yield* fs.exists(activePath).pipe(Effect.orElseSucceed(() => false))) {
+      return yield* resolveManaged();
+    }
     const local = yield* resolveLocal();
     return local ?? (yield* resolveManaged());
   });
@@ -1011,8 +1014,10 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       canRemove = Option.isNone(remaining) || remaining.value.length > 0;
     }
     yield* SubscriptionRef.update(state, (current) => ({ ...current, canRemove }));
-    if (yield* reuseLocal()) return;
-    if (!(yield* fs.exists(activePath))) return;
+    if (!(yield* fs.exists(activePath))) {
+      if (yield* reuseLocal()) return;
+      return;
+    }
     const active = yield* readRecord(activePath, ActiveRelease);
     const installed = yield* completedRelease(active.version);
     const kept = yield* keptInstall(installed.version);

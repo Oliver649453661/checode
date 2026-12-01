@@ -8,6 +8,27 @@
   Var cheAppWasRunning
 !endif
 
+!macro preInit
+  # On fresh installs (when no prior InstallLocation exists), default $INSTDIR onto a fixed
+  # non-C data drive (<Drive>:\Checode\app) so binaries stay isolated in `app\` while user
+  # state (`userdata\`, `providers\`, `tools\`, `accounts\`, `worktrees\`) lives in `<Drive>:\Checode\`.
+  # Upgrades preserve existing $INSTDIR and replace only `app\`, never touching user data.
+  Push $0
+  Push $1
+  ${If} $InstDir == ""
+  ${AndIf} $IsPowerShellAvailable == 0
+    nsExec::ExecToStack /TIMEOUT=${POWERSHELL_TIMEOUT_MS} `"$PowerShellPath" -NoProfile -NonInteractive -C "$$fixed = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Where-Object { $$_.DeviceID -match '^[D-Z]:$$' }); $$sticky = $$fixed | Where-Object { Test-Path ($$_.DeviceID + '\Checode\location.json') } | Sort-Object FreeSpace -Descending | Select-Object -First 1; $$pick = if ($$sticky) { $$sticky } else { $$fixed | Sort-Object FreeSpace -Descending | Select-Object -First 1 }; if ($$pick) { [Console]::Write($$pick.DeviceID + '\Checode\app') }"`
+    Pop $0
+    Pop $1
+    ${If} $0 == 0
+    ${AndIf} $1 != ""
+      StrCpy $INSTDIR "$1"
+    ${EndIf}
+  ${EndIf}
+  Pop $1
+  Pop $0
+!macroend
+
 !macro customAppRunningMessages
   !ifndef BUILD_UNINSTALLER
     StrCpy $cheAppWasRunning 1

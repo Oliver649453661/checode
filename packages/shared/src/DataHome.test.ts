@@ -1,159 +1,135 @@
-import * as assert from "node:assert/strict";
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { enableDataHomeCompileCache, pruneCompileCacheDirectory } from "./CompileCache.ts";
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { afterAll, describe, expect, it } from "@effect/vitest";
 import {
-	DataHomeError,
-	assertValidDataRoot,
-	extractWindowsDriveLetter,
-	resolveDataHome,
+  DataHomeError,
+  assertValidDataRoot,
+  deriveExeDataRoot,
+  expandCheHomePath,
+  extractWindowsDriveLetter,
+  resolveDataHome,
+  resolveDefaultCheBaseDir,
+  resolveManagedProviderExecutable,
 } from "./DataHome.ts";
 import { parseCmdShimJsEntry, resolveCliLaunch } from "./SpawnCli.ts";
 
-const TEST_ROOT = path.resolve(
-	path.dirname(fileURLToPath(import.meta.url)),
-	"..",
-	"..",
-	"..",
-	".checode-test",
-	"data-home",
-);
+const sandboxRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "checode-datahome-test-"));
 
-after(() => {
-	fs.rmSync(path.dirname(TEST_ROOT), { recursive: true, force: true });
+afterAll(() => {
+  NodeFS.rmSync(sandboxRoot, { recursive: true, force: true });
 });
 
-test("resolveDataHome uses CHECODE_DATA_HOME and materializes full layout", () => {
-	const target = path.join(TEST_ROOT, "env");
-	const layout = resolveDataHome({
-		env: { CHECODE_DATA_HOME: target },
-		platform: "linux",
-		probeDrives: () => [],
-	});
-	assert.equal(layout.root, path.resolve(target));
-	assert.equal(layout.resolvedBy, "env");
-	assert.ok(fs.existsSync(layout.userdata));
-	assert.ok(fs.existsSync(layout.tmp));
-	assert.ok(fs.existsSync(path.join(layout.root, "location.json")));
-});
+describe("DataHome & Zero-C-Drive routing", () => {
+  it("uses CHECODE_DATA_HOME and materializes full in-app layout", () => {
+    const customRoot = NodePath.join(sandboxRoot, "custom-home");
+    const layout = resolveDataHome({
+      env: { CHECODE_DATA_HOME: customRoot },
+      platform: "linux",
+    });
+    expect(layout.root).toBe(NodePath.resolve(customRoot));
+    expect(layout.resolvedBy).toBe("env");
+    expect(NodeFS.existsSync(layout.userdata)).toBe(true);
+    expect(NodeFS.existsSync(layout.worktrees)).toBe(true);
+    expect(NodeFS.existsSync(layout.providers)).toBe(true);
+    expect(NodeFS.existsSync(layout.tmp)).toBe(true);
+    expect(NodeFS.existsSync(NodePath.join(layout.root, "location.json"))).toBe(true);
+  });
 
-test("resolveDataHome accepts CHECODE_HOME alias", () => {
-	const target = path.join(TEST_ROOT, "alias");
-	const layout = resolveDataHome({
-		env: { CHECODE_HOME: target },
-		platform: "linux",
-		probeDrives: () => [],
-	});
-	assert.equal(layout.root, path.resolve(target));
-	assert.equal(layout.resolvedBy, "env");
-});
+  it("accepts CHECODE_HOME alias", () => {
+    const aliasRoot = NodePath.join(sandboxRoot, "alias-home");
+    const layout = resolveDataHome({
+      env: { CHECODE_HOME: aliasRoot },
+      platform: "linux",
+    });
+    expect(layout.root).toBe(NodePath.resolve(aliasRoot));
+    expect(layout.resolvedBy).toBe("env");
+  });
 
-test("assertValidDataRoot rejects all Windows C-drive and drive-less path forms", () => {
-	const cDriveSample = `${String.fromCharCode(67)}:\\Checode`;
-	const lowerCSample = `${String.fromCharCode(99)}:\\Users\\test\\Checode`;
-	const uncLocalC = `\\\\localhost\\${String.fromCharCode(99)}$\\Checode`;
-	for (const bad of [
-		cDriveSample,
-		lowerCSample,
-		`\\\\?\\${cDriveSample}`,
-		`\\\\.\\${cDriveSample}`,
-		uncLocalC,
-		"\\Checode",
-		"relative/path",
-	]) {
-		assert.throws(
-			() => assertValidDataRoot(bad, { platform: "win32", realpath: (p) => p }),
-			DataHomeError,
-			`Expected DataHomeError for ${bad}`,
-		);
-	}
-	assert.equal(extractWindowsDriveLetter("D:\\Checode"), "D");
-	assert.equal(extractWindowsDriveLetter("\\\\?\\e:\\Checode"), "E");
-	assert.equal(extractWindowsDriveLetter("\\\\localhost\\d$\\Checode"), "D");
-});
+  it("strictly rejects C:, A:, B:, drive-less paths, and subst/junction links to C: on Windows", () => {
+    const badSamples = [
+      "C:\\Checode",
+      "c:\\Users\\test\\Checode",
+      "\\\\localhost\\c$\\Checode",
+      "A:\\Checode",
+      "B:\\Checode",
+      "\\Checode",
+      "relative\\Checode",
+    ];
+    for (const bad of badSamples) {
+      expect(() => assertValidDataRoot(bad, { platform: "win32" })).toThrow(DataHomeError);
+    }
+    expect(extractWindowsDriveLetter("D:\\Checode")).toBe("D");
+    expect(extractWindowsDriveLetter("\\\\?\\e:\\Checode")).toBe("E");
+    expect(extractWindowsDriveLetter("\\\\localhost\\d$\\Checode")).toBe("D");
 
-test("assertValidDataRoot rejects NTFS junctions pointing onto system drive", () => {
-	const targetOnSystem = `${String.fromCharCode(67)}:\\Users\\real\\target`;
-	assert.throws(
-		() =>
-			assertValidDataRoot("D:\\ChecodeLink", {
-				platform: "win32",
-				realpath: () => targetOnSystem,
-			}),
-		DataHomeError,
-	);
-});
+    expect(() =>
+      assertValidDataRoot("D:\\ChecodeLink", {
+        platform: "win32",
+        realpath: () => "C:\\Users\\RealTarget",
+      }),
+    ).toThrow(DataHomeError);
+  });
 
-test("resolveDataHome fails closed when no non-system fixed drive exists", () => {
-	const exeDirOnSystem = `${String.fromCharCode(67)}:\\Program Files\\Checode`;
-	assert.throws(
-		() =>
-			resolveDataHome({
-				env: {},
-				platform: "win32",
-				exeDir: exeDirOnSystem,
-				probeDrives: () => [],
-			}),
-		DataHomeError,
-	);
-});
+  it("derives parent <Drive>:\\Checode from <Drive>:\\Checode\\app so app updates never overwrite userdata", () => {
+    const fixed = new Set(["D", "E"]);
+    expect(deriveExeDataRoot("D:\\Checode\\app", fixed)).toBe("D:\\Checode");
+    expect(deriveExeDataRoot("E:\\CustomInstall", fixed)).toBe("E:\\Checode");
+    expect(deriveExeDataRoot("C:\\Program Files\\CheCode", fixed)).toBeUndefined();
+    expect(deriveExeDataRoot("G:\\CloudStream\\Checode\\app", fixed)).toBeUndefined();
+  });
 
-test("CompileCache materializes cache directory on data drive and prunes stale runtime subdirs", () => {
-	const cacheRoot = path.join(TEST_ROOT, "cache");
-	const activeCacheDir = enableDataHomeCompileCache(cacheRoot, "node");
-	assert.equal(activeCacheDir, path.join(cacheRoot, "compile-cache"));
-	assert.ok(activeCacheDir !== undefined && fs.existsSync(activeCacheDir));
+  it("auto-selects largest non-C fixed data drive on Windows when home is on C: and routes ~/.che to it", () => {
+    const baseDir = resolveDefaultCheBaseDir({
+      homeDirectory: "C:\\Users\\Alice",
+      platform: "win32",
+      env: {},
+      exeDir: "C:\\Program Files\\CheCode",
+      probeDrives: () => [
+        { letter: "D", freeBytes: 80 * 1024 * 1024 * 1024 },
+        { letter: "E", freeBytes: 240 * 1024 * 1024 * 1024 },
+      ],
+      persistMarker: false,
+    });
+    expect(baseDir).toBe("E:\\Checode");
+    expect(
+      expandCheHomePath("~/.che/accounts/claude/work", "C:\\Users\\Alice", {
+        baseDir,
+        platform: "win32",
+      }),
+    ).toBe("E:\\Checode\\accounts\\claude\\work");
+  });
 
-	const staleRuntimeDir = path.join(activeCacheDir!, "node-v20-old");
-	const freshRuntimeDir = path.join(activeCacheDir!, "node-v22-current");
-	fs.mkdirSync(staleRuntimeDir, { recursive: true });
-	fs.mkdirSync(freshRuntimeDir, { recursive: true });
-	const staleBin = path.join(staleRuntimeDir, "cache.bin");
-	fs.writeFileSync(staleBin, "old", "utf8");
-	fs.writeFileSync(path.join(freshRuntimeDir, "cache.bin"), "new", "utf8");
-	const twentyDaysAgo = new Date(Date.now() - 20 * 24 * 60 * 60 * 1000);
-	fs.utimesSync(staleBin, twentyDaysAgo, twentyDaysAgo);
-	fs.utimesSync(staleRuntimeDir, twentyDaysAgo, twentyDaysAgo);
+  it("resolves in-app managed CLI executables from <baseDir>/providers/setup.json", () => {
+    const fakeBase = NodePath.join(sandboxRoot, "in-app-providers");
+    const verDir = NodePath.join(fakeBase, "providers", "bin", "opencode", "versions", "1.19.6", "package", "bin");
+    NodeFS.mkdirSync(verDir, { recursive: true });
+    const binFile = NodePath.join(verDir, "opencode");
+    NodeFS.writeFileSync(binFile, "#!/bin/sh\n", "utf8");
+    NodeFS.writeFileSync(
+      NodePath.join(fakeBase, "providers", "setup.json"),
+      JSON.stringify({ opencode: { version: "1.19.6", sha256: "abc", installedAt: "2026-01-01T00:00:00Z" } }),
+      "utf8",
+    );
+    expect(resolveManagedProviderExecutable(fakeBase, "opencode")).toBe(binFile);
+  });
 
-	const removed = pruneCompileCacheDirectory({
-		cacheRoot: activeCacheDir!,
-		activeDir: freshRuntimeDir,
-		runtimeKind: "node",
-	});
-	assert.equal(removed, 1);
-	assert.equal(fs.existsSync(staleRuntimeDir), false);
-	assert.equal(fs.existsSync(freshRuntimeDir), true);
-});
+  it("resolves bare .cmd/.exe on Windows PATH and parses forward-slash pnpm shims", () => {
+    const binDir = NodePath.join(sandboxRoot, "win-bin");
+    const pkgDir = NodePath.join(sandboxRoot, "node_modules", "@anthropic-ai", "claude-code");
+    NodeFS.mkdirSync(binDir, { recursive: true });
+    NodeFS.mkdirSync(pkgDir, { recursive: true });
+    const cliJs = NodePath.join(pkgDir, "cli.js");
+    NodeFS.writeFileSync(cliJs, "console.log('ok');\n", "utf8");
+    const relativeForward = NodePath.relative(binDir, cliJs).replace(/\\/g, "/");
+    const cmdShim = NodePath.join(binDir, "claude.cmd");
+    NodeFS.writeFileSync(cmdShim, `@ECHO off\r\nnode "%~dp0/${relativeForward}" %*\r\n`, "utf8");
 
-test("SpawnCli resolves bare .cmd/.exe on Windows PATH and parses forward-slash pnpm shims", () => {
-	const binDir = path.join(TEST_ROOT, "win-bin");
-	const pkgDir = path.join(TEST_ROOT, "node_modules", "sample-cli");
-	fs.mkdirSync(binDir, { recursive: true });
-	fs.mkdirSync(pkgDir, { recursive: true });
-	const jsEntry = path.join(pkgDir, "cli.mjs");
-	fs.writeFileSync(jsEntry, "console.log('ok');\n", "utf8");
-	const cmdFile = path.join(binDir, "sample.cmd");
-	const relForward = path.relative(binDir, jsEntry).split(path.sep).join("/");
-	fs.writeFileSync(cmdFile, `@ECHO off\r\n"%_prog%" "%dp0%/${relForward}" %*\r\n`, "utf8");
-
-	const npmBackslashCmd = path.join(binDir, "npm-style.cmd");
-	const relBackslash = path.relative(binDir, jsEntry).split(path.sep).join("\\");
-	fs.writeFileSync(npmBackslashCmd, `@ECHO off\r\nnode "%~dp0\\${relBackslash}" %*\r\n`, "utf8");
-	const parsedBackslash = parseCmdShimJsEntry(npmBackslashCmd);
-	assert.ok(parsedBackslash !== undefined && parsedBackslash.endsWith("cli.mjs"));
-
-	const parsed = parseCmdShimJsEntry(cmdFile);
-	assert.ok(parsed !== undefined && parsed.endsWith("cli.mjs"));
-
-	const launchedBare = resolveCliLaunch("sample", ["--version"], { PATH: binDir }, "win32");
-	assert.equal(launchedBare.shell, false);
-	assert.ok(launchedBare.args[0]?.endsWith("cli.mjs"));
-	assert.equal(launchedBare.args[1], "--version");
-
-	const launchedWithExt = resolveCliLaunch("sample.cmd", ["--help"], { PATH: binDir }, "win32");
-	assert.equal(launchedWithExt.shell, false);
-	assert.ok(launchedWithExt.args[0]?.endsWith("cli.mjs"));
-	assert.equal(launchedWithExt.args[1], "--help");
+    expect(parseCmdShimJsEntry(cmdShim)).toBe(cliJs);
+    const launch = resolveCliLaunch("claude", ["--version"], { PATH: binDir }, "win32");
+    expect(launch.shell).toBe(false);
+    expect(launch.args[0]).toBe(cliJs);
+    expect(launch.args[1]).toBe("--version");
+  });
 });

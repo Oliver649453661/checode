@@ -28,7 +28,10 @@ import * as OpenCode2TextGeneration from "./v2/textGeneration.ts";
 import { makeOpenCodeTextGeneration } from "./textGeneration.ts";
 import * as ProviderLatestVersions from "@cheche/provider-core/server/ProviderLatestVersions";
 import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
-import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
+import {
+  resolveEffectiveProviderBinary,
+  withInAppProviderEnvironment,
+} from "@cheche/shared/DataHome";
 import { AgentScope } from "@cheche/shared/AgentScope";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { compareSemverVersions } from "@cheche/shared/semver";
@@ -287,7 +290,10 @@ export const OpenCodeDriver: ProviderDriver<
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
     const digest = yield* Digest.Digest;
     const host = yield* ProviderHost.ProviderHost;
-    const processEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const homeDirectory = yield* HostProcess.HomeDirectory;
+    const platform = yield* HostProcess.Platform;
+    const mergedEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const processEnv = withInAppProviderEnvironment(host.paths.baseDir, mergedEnv);
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -302,7 +308,15 @@ export const OpenCodeDriver: ProviderDriver<
     const effectiveConfig = {
       ...config,
       enabled,
-      binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
+      binaryPath: resolveEffectiveProviderBinary({
+        configuredPath: config.binaryPath,
+        defaultCommand: "opencode",
+        cliId: "opencode",
+        baseDir: host.paths.baseDir,
+        env: processEnv,
+        homeDirectory,
+        platform,
+      }),
       // The instance registry has already read a referenced password from its secret provider.
       serverPassword: settingsSecretLiteral(config.serverPassword),
     } satisfies OpenCodeSettings;

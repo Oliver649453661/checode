@@ -12361,7 +12361,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ]);
       assert.deepEqual((yield* store.getThreadShell(threadId))?.pendingBackgroundTasks, [
         {
-          taskId: "pull-request-watch:github.com/Oliver649453661/checode#7",
+          taskId: "pull-request-watch:github.com/oliver649453661/checode#7",
           description: "Watching pull request #7",
           kind: "monitor",
           awaited: true,

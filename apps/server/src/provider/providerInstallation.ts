@@ -68,7 +68,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
   const managedBaseDir = Option.isSome(serverConfigOpt) ? serverConfigOpt.value.baseDir : undefined;
   const recipeControllers = new Map<
     ProviderDriverKind,
-    Effect.Effect.Success<ReturnType<typeof makeManagedRecipeController>>
+    Effect.Success<ReturnType<typeof makeManagedRecipeController>>
   >();
   const getRecipeController = Effect.fn("ProviderInstallation.getRecipeController")(function* (
     driver: ProviderDriverKind,
@@ -81,7 +81,6 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     recipeControllers.set(driver, created);
     return created;
   });
-  // A start during a running install joins it, so one operation is checked once whichever instance asked.
   let accountCheckOperation: string | undefined;
 
   const readEntries = Effect.fn("ProviderInstallation.readEntries")(function* (
@@ -107,16 +106,23 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     managedOnly = false,
   ) {
     const instance = yield* instances.getInstance(instanceId);
-    const isCodex = instance?.driverKind === ProviderDriverKind.make("codex");
-    const recipeCtrl = instance ? yield* getRecipeController(instance.driverKind) : undefined;
-    if (instance?.driverKind !== ANTIGRAVITY && !isCodex && !recipeCtrl) {
+    if (!instance) {
       return yield* new ProviderSetupError({
         instanceId,
         operation,
         detail: "Managed installation is not available for this provider instance.",
       });
     }
-    if (recipeCtrl && instance) {
+    const isCodex = instance.driverKind === ProviderDriverKind.make("codex");
+    const recipeCtrl = yield* getRecipeController(instance.driverKind);
+    if (instance.driverKind !== ANTIGRAVITY && !isCodex && !recipeCtrl) {
+      return yield* new ProviderSetupError({
+        instanceId,
+        operation,
+        detail: "Managed installation is not available for this provider instance.",
+      });
+    }
+    if (recipeCtrl) {
       return { installation: recipeCtrl, driver: instance.driverKind };
     }
     const installation = isCodex ? codexInstallation : antigravityInstallation;
@@ -162,35 +168,31 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     ) =>
       new ProviderSetupError({ instanceId, operation: error.operation, detail: error.detail });
 
-  // Every instance without a custom executable runs the one managed runtime, so an install
-  // replaces the runtime behind all of their model lists, not only the instance that asked.
-  const checkManagedRuntimeInstances = Effect.fn(
-    "ProviderInstallation.checkManagedRuntimeInstances",
-  )(function* (instanceId: ProviderInstanceId) {
+  const refreshManagedDriverInstances = Effect.fn(
+    "ProviderInstallation.refreshManagedDriverInstances",
+  )(function* (instanceId: ProviderInstanceId, driver: ProviderDriverKind) {
     const entries = yield* readEntries(instanceId, "install");
     for (const instance of yield* instances.listInstances) {
-      if (instance.driverKind !== ANTIGRAVITY || !instance.enabled || !instance.refreshModels) {
+      if (instance.driverKind !== driver || !instance.enabled) {
         continue;
       }
-      const config = yield* decodeAntigravitySettings(
-        entries[instance.instanceId]?.config ?? {},
-      ).pipe(Effect.option);
-      if (Option.isNone(config) || config.value.binaryPath) continue;
-      yield* instance.refreshModels().pipe(Effect.ignore({ log: true }));
-      yield* providers.refreshInstance(instance.instanceId);
+      if (driver === ANTIGRAVITY) {
+        if (!instance.refreshModels) continue;
+        const config = yield* decodeAntigravitySettings(
+          entries[instance.instanceId]?.config ?? {},
+        ).pipe(Effect.option);
+        if (Option.isNone(config) || config.value.binaryPath) continue;
+        yield* instance.refreshModels().pipe(Effect.ignore({ log: true }));
+      }
+      yield* providers.refreshInstance(instance.instanceId).pipe(Effect.ignore({ log: true }));
     }
   });
 
   const start = Effect.fn("ProviderInstallation.start")(function* (input: ProviderSetupInput) {
     const { installation, driver } = yield* requireInstance(input.instanceId, "install", true);
     const started = yield* installation.start.pipe(Effect.mapError(failure(input.instanceId)));
-    if (
-      driver === ANTIGRAVITY &&
-      started.operationId !== null &&
-      accountCheckOperation !== started.operationId
-    ) {
+    if (started.operationId !== null && accountCheckOperation !== started.operationId) {
       accountCheckOperation = started.operationId;
-      // Installation outlives the request and may finish while every client is disconnected.
       yield* installation.changes.pipe(
         Stream.filter(
           (state) =>
@@ -204,7 +206,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
           Option.isSome(result) &&
           result.value.operationId === started.operationId &&
           result.value.phase === "succeeded"
-            ? checkManagedRuntimeInstances(input.instanceId)
+            ? refreshManagedDriverInstances(input.instanceId, driver)
             : Effect.void,
         ),
         Effect.ignore({ log: true }),
@@ -223,8 +225,6 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       .pipe(Effect.mapError(failure(input.instanceId)));
   });
 
-  // Watching an installation is when its owner can act on an update, so the
-  // lookup runs then, in the background, unless update checks are off.
   const subscribe = (input: ProviderSetupInput) =>
     Stream.unwrap(
       requireInstance(input.instanceId, "observe-install").pipe(

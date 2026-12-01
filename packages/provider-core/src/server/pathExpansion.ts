@@ -1,18 +1,24 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodePath from "node:path";
+import { expandCheHomePath } from "@cheche/shared/DataHome";
 
 // Spawned processes lack shell expansion and would treat literal ~/ paths as relative.
-export function expandHomePath(value: string, home: string): string {
-  if (!value) return value;
-  if (value === "~") return home;
-  if (value.startsWith("~/") || value.startsWith("~\\")) {
-    return NodePath.join(home, value.slice(2));
-  }
-  return value;
+export function expandHomePath(value: string, home: string, baseDir?: string): string {
+  return expandCheHomePath(value, home, baseDir ? { baseDir } : undefined);
 }
 
-const HOME_PATH_VARIABLES = new Set(["CODEX_HOME", "CLAUDE_CONFIG_DIR", "GROK_HOME"]);
+const HOME_PATH_VARIABLES = new Set([
+  "CODEX_HOME",
+  "CLAUDE_CONFIG_DIR",
+  "GROK_HOME",
+  "KIRO_HOME",
+  "GEMINI_CLI_HOME",
+]);
 
-export function expandHomeVariable(name: string, value: string, home: string): string {
-  return HOME_PATH_VARIABLES.has(name) ? expandHomePath(value, home) : value;
+export function expandHomeVariable(
+  name: string,
+  value: string,
+  home: string,
+  baseDir?: string,
+): string {
+  return HOME_PATH_VARIABLES.has(name) ? expandHomePath(value, home, baseDir) : value;
 }

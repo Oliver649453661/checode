@@ -1,12 +1,16 @@
 import { ProviderDriverKind, TextGenerationError } from "@cheche/contracts";
 import { KiroSettings } from "../settings.ts";
+import {
+  resolveEffectiveProviderBinary,
+  withInAppProviderEnvironment,
+} from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import type * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
+import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
@@ -14,7 +18,6 @@ import {
 } from "@cheche/provider-core/server/driver";
 import { ProviderDriverError } from "@cheche/provider-core/server/errors";
 import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
-import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
 import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdentity";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@cheche/provider-core/server/maintenanceResolver";
 import { makeManagedServerProvider } from "@cheche/provider-core/server/managedProvider";
@@ -33,8 +36,6 @@ import {
 
 const DRIVER_KIND = ProviderDriverKind.make("kiro");
 const decodeKiroSettings = Schema.decodeSync(KiroSettings);
-// Kiro updates itself in the background (`kiro-cli update` reports only), so
-// Che offers no one-click update.
 const MAINTENANCE = makeManualOnlyProviderMaintenanceCapabilities({
   provider: DRIVER_KIND,
   packageName: null,
@@ -82,10 +83,14 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
   }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const crypto = yield* SecureRandom.SecureRandom;
-    const processEnv = yield* mergeProviderInstanceEnvironment(
+    const host = yield* ProviderHost.ProviderHost;
+    const homeDirectory = yield* HostProcess.HomeDirectory;
+    const platform = yield* HostProcess.Platform;
+    const mergedEnv = yield* mergeProviderInstanceEnvironment(
       environment,
       yield* HostProcess.Environment,
     );
+    const processEnv = withInAppProviderEnvironment(host.paths.baseDir, mergedEnv);
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -100,7 +105,15 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
     const effectiveConfig = {
       ...config,
       enabled,
-      binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
+      binaryPath: resolveEffectiveProviderBinary({
+        configuredPath: config.binaryPath,
+        defaultCommand: "kiro-cli",
+        cliId: "kiro",
+        baseDir: host.paths.baseDir,
+        env: processEnv,
+        homeDirectory,
+        platform,
+      }),
     } satisfies KiroSettings;
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<KiroSettings>>({
@@ -121,14 +134,12 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
           new ProviderDriverError({
             driver: DRIVER_KIND,
             instanceId,
-            // The cause keeps the failure; the detail reaches the snapshot, so it stays fixed.
             detail: "Failed to build Kiro snapshot.",
             cause,
           }),
       ),
     );
 
-    // "Kiro default" selects the default the snapshot read from Kiro's model list.
     const orchestrationAdapter = yield* makeKiroAdapterV2Driver(
       snapshot.getSnapshot.pipe(Effect.map((current) => kiroDefaultModelId(current.models))),
     )

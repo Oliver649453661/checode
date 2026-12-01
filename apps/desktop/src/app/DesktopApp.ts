@@ -1,6 +1,7 @@
 import * as Cause from "effect/Cause";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -42,6 +43,10 @@ import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
 import * as DesktopWslBackend from "../wsl/DesktopWslBackend.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
+import {
+  applyDataHomeTempEnvironment,
+  isNonSystemWindowsDrivePath,
+} from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { msg } from "gt-i18n";
 import { m } from "../i18n/messages.ts";
@@ -361,6 +366,7 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (backendStarted: bool
 
 const startup = Effect.gen(function* () {
   const appIdentity = yield* DesktopAppIdentity.DesktopAppIdentity;
+  const fileSystem = yield* FileSystem.FileSystem;
   const applicationMenu = yield* DesktopApplicationMenu.DesktopApplicationMenu;
   const electronApp = yield* ElectronApp.ElectronApp;
   const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
@@ -399,6 +405,18 @@ const startup = Effect.gen(function* () {
   }
   const userDataPath = yield* appIdentity.resolveUserDataPath;
   yield* electronApp.setPath("userData", userDataPath);
+  if (environment.platform === "win32" && isNonSystemWindowsDrivePath(environment.baseDir)) {
+    const tmpDir = environment.path.join(environment.baseDir, "tmp");
+    const crashDir = environment.path.join(environment.baseDir, "logs", "crashes");
+    yield* fileSystem.makeDirectory(tmpDir, { recursive: true }).pipe(Effect.ignore);
+    yield* fileSystem.makeDirectory(crashDir, { recursive: true }).pipe(Effect.ignore);
+    yield* fileSystem.makeDirectory(environment.logDir, { recursive: true }).pipe(Effect.ignore);
+    yield* electronApp.setPath("sessionData", userDataPath);
+    yield* electronApp.setPath("temp", tmpDir);
+    yield* electronApp.setPath("logs", environment.logDir);
+    yield* electronApp.setPath("crashDumps", crashDir);
+    applyDataHomeTempEnvironment(environment.baseDir, process.env);
+  }
   yield* logStartupInfo("runtime logging configured", { logDir: environment.logDir });
   yield* desktopSettings.load;
 
