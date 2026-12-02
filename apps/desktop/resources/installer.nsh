@@ -128,8 +128,12 @@
   ${If} $hasPerUserInstallation == "0"
   ${AndIf} $hasPerMachineInstallation == "0"
   ${AndIf} $2 == ""
-  ${AndIf} $IsPowerShellAvailable == 0
-    nsExec::ExecToStack /TIMEOUT=${POWERSHELL_TIMEOUT_MS} `"$PowerShellPath" -NoProfile -NonInteractive -C "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $$fixed = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Where-Object { $$_.DeviceID -match '^[D-Z]:$$' }); $$sticky = @($$fixed | Where-Object { Test-Path ($$_.DeviceID + '\Checode\location.json') } | ForEach-Object { $$ts = [DateTimeOffset]::MaxValue; try { $$m = Get-Content -Raw ($$_.DeviceID + '\Checode\location.json') | ConvertFrom-Json; if ($$m.createdAt) { $$ts = [DateTimeOffset]::Parse([string]$$m.createdAt) } } catch {}; [PSCustomObject]@{ Drive = $$_; CreatedAt = $$ts; Letter = $$_.DeviceID } } | Sort-Object CreatedAt, Letter | Select-Object -First 1); $$pick = if ($$sticky.Count -gt 0) { $$sticky[0].Drive } else { $$fixed | Sort-Object FreeSpace -Descending | Select-Object -First 1 }; if ($$pick) { [Console]::Write($$pick.DeviceID + '\Checode\app') }"`
+    # electron-builder probes PowerShell later, when it checks for a running app.
+    StrCpy $2 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    ${IfNot} ${FileExists} "$2"
+      StrCpy $2 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+    ${EndIf}
+    nsExec::ExecToStack /TIMEOUT=${POWERSHELL_TIMEOUT_MS} `"$2" -NoProfile -NonInteractive -C "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $$ErrorActionPreference = 'Stop'; $$fixed = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Where-Object { $$_.DeviceID -match '^[D-Z]:$$' }); $$sticky = @($$fixed | Where-Object { Test-Path ($$_.DeviceID + '\Checode\location.json') } | ForEach-Object { $$ts = [DateTimeOffset]::MaxValue; try { $$m = Get-Content -Raw ($$_.DeviceID + '\Checode\location.json') | ConvertFrom-Json; if ($$m.createdAt) { $$ts = [DateTimeOffset]::Parse([string]$$m.createdAt) } } catch {}; [PSCustomObject]@{ Drive = $$_; CreatedAt = $$ts; Letter = $$_.DeviceID } } | Sort-Object CreatedAt, Letter | Select-Object -First 1); $$pick = if ($$sticky.Count -gt 0) { $$sticky[0].Drive } else { $$fixed | Sort-Object FreeSpace -Descending | Select-Object -First 1 }; if ($$pick) { [Console]::Write($$pick.DeviceID + '\Checode\app') }"`
     Pop $0
     Pop $1
     ${If} $0 == 0
