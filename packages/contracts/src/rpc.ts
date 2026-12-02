@@ -195,6 +195,20 @@ import {
   ReviewDiffPreviewResult,
 } from "./review.ts";
 import { KeybindingsConfigError } from "./keybindings.ts";
+import {
+  ListReviewNotes,
+  SaveReviewNotes,
+  DeliverReviewNotes,
+  ReviewDeliveryError,
+  SharedReviewNote,
+} from "./worktreeReview.ts";
+import {
+  FanoutError,
+  FanoutLaunchFailure,
+  FanoutResults,
+  FanoutResultsRequest,
+  RegisterFanoutGroup,
+} from "./fanout.ts";
 import { OrchestrationSearchThreadsError } from "./threadSearch.ts";
 import {
   ProviderMcpSignInCompleteInput,
@@ -335,6 +349,10 @@ import {
   TerminalCloseInput,
   TerminalError,
   TerminalMetadataStreamEvent,
+  ForkTerminalAvailability,
+  ForkTerminalInput,
+  ForkTerminalResult,
+  ForkTerminalError,
   TerminalOpenInput,
   TerminalResizeInput,
   TerminalSessionSnapshot,
@@ -429,6 +447,9 @@ import {
 import { UsagePricing, UsageReadError, UsageSummary, UsageSummaryInput } from "./usage.ts";
 import {
   StorageCleanupReport,
+  WorktreeCleanupPreview,
+  WorktreeCleanupResult,
+  ApplyWorktreeCleanup,
   DatabaseReclaimError,
   DatabaseStorageStatus,
   ServerSettings,
@@ -573,6 +594,8 @@ export const WS_METHODS = {
   reviewGetDiffPreview: "review.getDiffPreview",
   reviewGetDiffFileContents: "review.getDiffFileContents",
 
+  terminalInspectCodexFork: "terminal.inspectCodexFork",
+  terminalForkCodex: "terminal.forkCodex",
   terminalOpen: "terminal.open",
   terminalAttach: "terminal.attach",
   terminalObserve: "terminal.observe",
@@ -614,6 +637,14 @@ export const WS_METHODS = {
   serverCommitDesktopUpdate: "server.commitDesktopUpdate",
   serverUpsertKeybinding: "server.upsertKeybinding",
   serverRemoveKeybinding: "server.removeKeybinding",
+  reviewListNotes: "review.listNotes",
+  reviewSaveNotes: "review.saveNotes",
+  reviewDeliverNotes: "review.deliverNotes",
+  fanoutRegister: "fanout.register",
+  fanoutRecordFailure: "fanout.recordFailure",
+  fanoutResults: "fanout.results",
+  serverPreviewWorktreeCleanup: "server.previewWorktreeCleanup",
+  serverApplyWorktreeCleanup: "server.applyWorktreeCleanup",
   serverRunStorageCleanup: "server.runStorageCleanup",
   serverGetStorageCleanupReport: "server.getStorageCleanupReport",
   serverGetDatabaseStorage: "server.getDatabaseStorage",
@@ -979,8 +1010,49 @@ const WsToolsListRpc = Rpc.make(WS_METHODS.toolsList, {
   error: Schema.Union([AgentToolsListError, ServerSettingsError, EnvironmentAuthorizationError]),
 });
 
-const WsServerRunStorageCleanupRpc = Rpc.make(WS_METHODS.serverRunStorageCleanup, {
+const WsReviewListNotesRpc = Rpc.make(WS_METHODS.reviewListNotes, {
+  payload: ListReviewNotes,
+  success: Schema.Array(SharedReviewNote),
+  error: Schema.Union([ReviewDeliveryError, EnvironmentAuthorizationError]),
+});
+const WsReviewSaveNotesRpc = Rpc.make(WS_METHODS.reviewSaveNotes, {
+  payload: SaveReviewNotes,
+  success: Schema.Array(SharedReviewNote),
+  error: Schema.Union([ReviewDeliveryError, EnvironmentAuthorizationError]),
+});
+const WsReviewDeliverNotesRpc = Rpc.make(WS_METHODS.reviewDeliverNotes, {
+  payload: DeliverReviewNotes,
+  success: Schema.Void,
+  error: Schema.Union([ReviewDeliveryError, EnvironmentAuthorizationError]),
+});
+const WsFanoutRegisterRpc = Rpc.make(WS_METHODS.fanoutRegister, {
+  payload: RegisterFanoutGroup,
+  success: Schema.Void,
+  error: Schema.Union([FanoutError, EnvironmentAuthorizationError]),
+});
+const WsFanoutRecordFailureRpc = Rpc.make(WS_METHODS.fanoutRecordFailure, {
+  payload: FanoutLaunchFailure,
+  success: Schema.Void,
+  error: Schema.Union([FanoutError, EnvironmentAuthorizationError]),
+});
+const WsFanoutResultsRpc = Rpc.make(WS_METHODS.fanoutResults, {
+  payload: FanoutResultsRequest,
+  success: Schema.NullOr(FanoutResults),
+  error: Schema.Union([FanoutError, EnvironmentAuthorizationError]),
+});
+
+const WsServerPreviewWorktreeCleanupRpc = Rpc.make(WS_METHODS.serverPreviewWorktreeCleanup, {
   payload: Schema.Struct({}),
+  success: WorktreeCleanupPreview,
+  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+});
+const WsServerApplyWorktreeCleanupRpc = Rpc.make(WS_METHODS.serverApplyWorktreeCleanup, {
+  payload: ApplyWorktreeCleanup,
+  success: WorktreeCleanupResult,
+  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+});
+const WsServerRunStorageCleanupRpc = Rpc.make(WS_METHODS.serverRunStorageCleanup, {
+  payload: Schema.Struct({ filesOnly: Schema.optionalKey(Schema.Boolean) }),
   success: StorageCleanupReport,
   error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
 });
@@ -2033,6 +2105,16 @@ const WsReviewGetDiffFileContentsRpc = Rpc.make(WS_METHODS.reviewGetDiffFileCont
   error: Schema.Union([ReviewDiffPreviewError, EnvironmentAuthorizationError]),
 });
 
+const WsTerminalInspectCodexForkRpc = Rpc.make(WS_METHODS.terminalInspectCodexFork, {
+  payload: ForkTerminalInput,
+  success: ForkTerminalAvailability,
+  error: Schema.Union([ForkTerminalError, EnvironmentAuthorizationError]),
+});
+const WsTerminalForkCodexRpc = Rpc.make(WS_METHODS.terminalForkCodex, {
+  payload: ForkTerminalInput,
+  success: ForkTerminalResult,
+  error: Schema.Union([ForkTerminalError, EnvironmentAuthorizationError]),
+});
 const WsTerminalOpenRpc = Rpc.make(WS_METHODS.terminalOpen, {
   payload: TerminalOpenInput,
   success: TerminalSessionSnapshot,
@@ -2619,6 +2701,14 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerCommitDesktopUpdateRpc,
   WsServerUpsertKeybindingRpc,
   WsServerRemoveKeybindingRpc,
+  WsReviewListNotesRpc,
+  WsReviewSaveNotesRpc,
+  WsReviewDeliverNotesRpc,
+  WsFanoutRegisterRpc,
+  WsFanoutRecordFailureRpc,
+  WsFanoutResultsRpc,
+  WsServerPreviewWorktreeCleanupRpc,
+  WsServerApplyWorktreeCleanupRpc,
   WsServerRunStorageCleanupRpc,
   WsServerGetStorageCleanupReportRpc,
   WsServerGetDatabaseStorageRpc,
@@ -2787,6 +2877,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsReviewGetBranchCommitsRpc,
   WsReviewGetDiffPreviewRpc,
   WsReviewGetDiffFileContentsRpc,
+  WsTerminalInspectCodexForkRpc,
+  WsTerminalForkCodexRpc,
   WsTerminalOpenRpc,
   WsTerminalAttachRpc,
   WsTerminalObserveRpc,

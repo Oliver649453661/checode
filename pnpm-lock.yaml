@@ -2086,6 +2086,9 @@ importers:
       '@cheche/shared':
         specifier: workspace:*
         version: link:../shared
+      tar:
+        specifier: 7.5.22
+        version: 7.5.22
     devDependencies:
       '@types/node':
         specifier: 24.12.4

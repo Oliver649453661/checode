@@ -18,6 +18,7 @@ import {
   type AtomCommand,
   createAtomCommandScheduler,
   createEnvironmentRpcCommand,
+  createEnvironmentRpcQueryAtomFamily,
   createEnvironmentSubscriptionAtomFamily,
   isAtomCommandInterrupted,
   runAtomCommand,
@@ -144,6 +145,15 @@ export function createTerminalEnvironmentAtoms<R, E>(
     }),
   };
   return {
+    inspectCodexFork: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "terminal:inspect-codex-fork",
+      tag: WS_METHODS.terminalInspectCodexFork,
+      staleTimeMs: 0,
+    }),
+    forkCodexTerminal: createEnvironmentRpcCommand(runtime, {
+      label: "terminal:fork-codex",
+      tag: WS_METHODS.terminalForkCodex,
+    }),
     ...atoms,
     createSession: (options: TerminalSessionOptions) => createTerminalSession(atoms, options),
   };

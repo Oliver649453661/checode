@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
+import { pathForRoot as pathFor } from "@cheche/shared/NodePath";
 import type { ReleaseAsset } from "./Types.ts";
 
 const SAFE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -11,9 +11,6 @@ const SHA512_HEX_LENGTH = 128;
 const hostPlatform = (): NodeJS.Platform => NodeOS.platform();
 // oxlint-disable-next-line checode/no-global-process-runtime -- Default host values when caller omits explicit platform/arch.
 const hostArch = (): string => NodeOS.arch();
-
-const pathFor = (target: string): typeof NodePath.posix =>
-  /^[A-Za-z]:[\\/]/.test(target) || target.startsWith("\\\\") ? NodePath.win32 : NodePath;
 
 export interface CliRecipe {
   readonly id: string;

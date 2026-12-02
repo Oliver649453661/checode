@@ -32,12 +32,37 @@ function withWindowsResolution(input: {
   return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
       Effect.provideService(HostProcess.Platform, "win32"),
-      Effect.provideService(SpawnExecutableResolution, async () => input.resolvedCommand),
+      Effect.provideService(SpawnExecutableResolution, () => input.resolvedCommand),
       Effect.provideService(ClaudeExecutableFileCheck, (filePath) => existing.has(filePath)),
     );
 }
 
 describe("resolveClaudeSdkExecutablePath", () => {
+  it.effect("uses a Windows installation found outside PATH, including an npm launcher", () =>
+    Effect.gen(function* () {
+      const env = { LOCALAPPDATA: "D:\\profile\\Local", APPDATA: "D:\\profile\\Roaming" };
+      const native = NodePath.win32.join(env.LOCALAPPDATA, "Programs", "claude", "claude.exe");
+      const npm = NodePath.win32.join(env.APPDATA, "npm");
+      const shim = NodePath.win32.join(npm, "claude.cmd");
+      const cli = NodePath.win32.join(
+        npm,
+        "node_modules",
+        "@anthropic-ai",
+        "claude-code",
+        "cli.js",
+      );
+      for (const [files, target] of [
+        [[native], native],
+        [[shim, cli], cli],
+      ] as const) {
+        expect(
+          yield* resolveClaudeSdkExecutablePath("claude", env).pipe(
+            withWindowsResolution({ resolvedCommand: undefined, existingFiles: files }),
+          ),
+        ).toBe(target);
+      }
+    }),
+  );
   it.effect("follows an npm launcher shim to the packaged native binary", () =>
     Effect.gen(function* () {
       expect(
@@ -119,20 +144,21 @@ describe("claudeProgramReader", () => {
     const fileSystem = yield* FileSystem.FileSystem;
     const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "claude-program-" });
     const bin = NodePath.join(root, "bin");
-    const link = NodePath.join(bin, "claude");
+    const isWindows = process.platform === "win32";
     const version = (name: string) => {
-      const file = NodePath.join(root, "versions", name);
-      NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
+      const dir = NodePath.join(root, "versions", name);
+      const file = NodePath.join(dir, isWindows ? "claude.exe" : "claude");
+      NodeFS.mkdirSync(dir, { recursive: true });
       NodeFS.writeFileSync(file, "#!/bin/sh\n", { mode: 0o755 });
-      return file;
+      return dir;
     };
-    NodeFS.mkdirSync(bin);
-    NodeFS.symlinkSync(version("1.0.0"), link);
+    // Directory junctions work on Windows without elevated symlink privileges.
+    NodeFS.symlinkSync(version("1.0.0"), bin, isWindows ? "junction" : "dir");
     return {
       bin,
       update: () => {
-        NodeFS.unlinkSync(link);
-        NodeFS.symlinkSync(version("1.0.1"), link);
+        NodeFS.unlinkSync(bin);
+        NodeFS.symlinkSync(version("1.0.1"), bin, isWindows ? "junction" : "dir");
       },
     };
   });

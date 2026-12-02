@@ -335,6 +335,9 @@ function runAgent(): void {
         session.cancel = () => controller.abort();
         let ended: "cancelled" | undefined;
         try {
+          const feedbackDelay = Number(process.env.CHECODE_METRICS_REPLAY_DELAY_MS ?? 0);
+          if (feedbackDelay > 0 && JSON.stringify(params.prompt).includes("mixed-feedback-"))
+            await sleep(Math.min(feedbackDelay, 5000), controller.signal);
           if (turn !== undefined) ended = await playTurn(sessionId, turn, controller.signal);
         } finally {
           session.cancel = undefined;

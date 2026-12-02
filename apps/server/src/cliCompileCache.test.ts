@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Resolves the real CLI entrypoint for subprocess tests.
 import * as NodeURL from "node:url";
+import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -12,11 +13,16 @@ it.live("loads the CLI with its cache settings only when the command needs it", 
     const fs = yield* FileSystem.FileSystem;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-cli-cache-test-" });
+    const tmp = `${root}/tmp`;
+    yield* fs.makeDirectory(tmp, { recursive: true });
     const report = `
       import { getCompileCacheDir, registerHooks } from 'node:module';
       registerHooks({ resolve(specifier, context, nextResolve) {
         if (specifier === './binMain.ts') console.error('LOADED_CLI_MAIN');
-        if (specifier === './binCli.ts') console.error('CACHE=' + (getCompileCacheDir() ?? 'disabled'));
+        if (specifier === './binCli.ts') {
+          console.error('CACHE=' + (getCompileCacheDir() ?? 'disabled'));
+          console.error('TEMP=' + process.env.TEMP);
+        }
         return nextResolve(specifier, context);
       } });
     `;
@@ -38,6 +44,13 @@ it.live("loads the CLI with its cache settings only when the command needs it", 
             env: {
               XDG_CACHE_HOME: `${root}/cache`,
               CHECODE_HOME: `${root}/home`,
+              CHECODE_DATA_HOME: undefined,
+              CHE_HOME: undefined,
+              HOME: root,
+              USERPROFILE: root,
+              TMP: tmp,
+              TEMP: tmp,
+              TMPDIR: tmp,
               NODE_COMPILE_CACHE: undefined,
               NODE_DISABLE_COMPILE_CACHE: undefined,
               APPIMAGE: "",
@@ -56,11 +69,26 @@ it.live("loads the CLI with its cache settings only when the command needs it", 
       );
     }, Effect.scoped);
     const normal = yield* run({});
-    expect(normal.exitCode).toBe(0);
+    expect(normal.exitCode, normal.stderr).toBe(0);
     expect(normal.stderr).toContain("LOADED_CLI_MAIN");
+    const windows = process.platform === "win32";
+    const canCache = !windows || isNonSystemWindowsDrivePath(root);
+    const cacheDir = windows
+      ? `${root}/home/cache/compile-cache`
+      : `${root}/cache/checode/compile-cache`;
     expect(normal.stderr.replaceAll("\\", "/")).toContain(
-      `CACHE=${root}/cache/checode/compile-cache`.replaceAll("\\", "/"),
+      canCache ? `CACHE=${cacheDir}`.replaceAll("\\", "/") : "CACHE=disabled",
     );
+    if (windows && canCache) {
+      const explicit = `${root}/separate`;
+      for (const args of [["--base-dir", explicit], [`--base-dir=${explicit}`]]) {
+        const result = yield* run({}, [...args, "--help"]);
+        expect(result.exitCode, result.stderr).toBe(0);
+        const output = result.stderr.replaceAll("\\", "/");
+        expect(output).toContain(`CACHE=${explicit}/cache/compile-cache`.replaceAll("\\", "/"));
+        expect(output).toContain(`TEMP=${tmp}`.replaceAll("\\", "/"));
+      }
+    }
     const launcher = yield* run({ CHECODE_HOME: "" }, ["__service-launcher"]);
     expect(launcher.exitCode).toBe(1);
     expect(launcher.stderr).toContain("[service-launcher] CHECODE_HOME is required");
@@ -77,14 +105,13 @@ it.live("loads the CLI with its cache settings only when the command needs it", 
     expect(launcherFlags.exitCode).toBe(1);
     expect(launcherFlags.stderr).toContain("LOADED_CLI_MAIN");
     expect(launcherFlags.stderr).toContain("[service-launcher] CHECODE_HOME is required");
-    const cacheDir = `${root}/cache/checode/compile-cache`;
     yield* fs.makeDirectory(`${cacheDir}/v24.0.0-x64-legacy-1000`, { recursive: true });
     yield* fs.writeFileString(`${cacheDir}/v24.0.0-x64-legacy-1000/0123abcd`, "stale");
     yield* fs.makeDirectory(`${cacheDir}/server`, { recursive: true });
     const appImage = yield* run({ APPIMAGE: `${root}/CheCode.AppImage` });
     expect(appImage.exitCode).toBe(0);
     expect(appImage.stderr).toContain("CACHE=disabled");
-    expect((yield* fs.readDirectory(cacheDir)).toSorted()).toEqual(["server"]);
+    if (canCache) expect((yield* fs.readDirectory(cacheDir)).toSorted()).toEqual(["server"]);
     const existing = yield* run({ NODE_COMPILE_CACHE: `${root}/explicit` });
     expect(existing.exitCode).toBe(0);
     expect(existing.stderr.replaceAll("\\", "/")).toContain(
@@ -94,7 +121,10 @@ it.live("loads the CLI with its cache settings only when the command needs it", 
     expect(disabled.exitCode).toBe(0);
     expect(disabled.stderr).toContain("CACHE=disabled");
     yield* fs.writeFileString(`${root}/blocked`, "not a directory");
-    const unavailable = yield* run({ XDG_CACHE_HOME: `${root}/blocked` });
+    const unavailable = yield* run({
+      XDG_CACHE_HOME: `${root}/blocked`,
+      CHECODE_HOME: `${root}/blocked`,
+    });
     expect(unavailable.exitCode).toBe(0);
     expect(unavailable.stderr).toContain("CACHE=disabled");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

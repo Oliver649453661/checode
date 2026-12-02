@@ -240,6 +240,29 @@ const TerminalSessionInput = Schema.Struct({
 });
 export type TerminalSessionInput = Schema.Codec.Encoded<typeof TerminalSessionInput>;
 
+export const ForkTerminalInput = Schema.Struct({
+  threadId: TrimmedNonEmptyString,
+  runId: TrimmedNonEmptyString,
+});
+export const ForkTerminalAvailability = Schema.Struct({
+  available: Schema.Boolean,
+  reason: Schema.NullOr(Schema.String),
+  cwd: Schema.NullOr(Schema.String),
+  account: Schema.NullOr(Schema.String),
+});
+export const ForkTerminalResult = Schema.Struct({
+  terminalId: Schema.String,
+  nativeId: Schema.String,
+});
+export class ForkTerminalError extends Schema.TaggedError<ForkTerminalError>()(
+  "ForkTerminalError",
+  { detail: Schema.String },
+) {
+  override get message() {
+    return this.detail;
+  }
+}
+
 export const TerminalOpenInput = Schema.Struct({
   ...TerminalSessionInput.fields,
   cwd: TrimmedNonEmptyStringSchema,

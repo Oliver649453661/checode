@@ -1,3 +1,4 @@
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { ProjectId, type ProjectTrackedFolder } from "@cheche/contracts";
@@ -13,6 +14,25 @@ import * as TaskFolderStore from "./TaskFolderStore.ts";
 import * as WorkspaceFolders from "./WorkspaceFolders.ts";
 
 const projectId = ProjectId.make("project:workspace-folders");
+
+it.effect(
+  "merges discovered and saved Windows folder spellings once, keeping the original names",
+  () =>
+    Effect.gen(function* () {
+      const api = { path: "F:\\project\\api", name: "api", discovered: true };
+      const tools = { path: "F:/shared/tools", name: "Build tools" };
+      const merged = WorkspaceFolders.mergeProjectFolders(
+        yield* Path.Path,
+        [api],
+        [
+          { path: "f:/Project/api/", name: "Saved api" },
+          tools,
+          { path: "F:\\shared\\TOOLS", name: "Also tools" },
+        ],
+      );
+      assert.deepEqual(merged, [api, tools]);
+    }).pipe(Effect.provide(NodePath.layerWin32)),
+);
 
 const layerFor = (project?: {
   readonly workspaceRoot: string;

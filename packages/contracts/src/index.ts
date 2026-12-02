@@ -49,6 +49,8 @@ export * from "./peerLink.ts";
 export * from "./threadMetadataMcp.ts";
 export * from "./threadPullRequest.ts";
 export * from "./threadSearch.ts";
+export * from "./fanout.ts";
+export * from "./worktreeReview.ts";
 export * from "./threadTags.ts";
 export * from "./threadTitle.ts";
 export * from "./cheProjectFile.ts";

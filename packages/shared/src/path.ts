@@ -65,6 +65,20 @@ export function normalizeProjectPathForComparison(value: string): string {
   return normalized;
 }
 
+/** Root threads share the project checkout. Linked worktrees compare with the host path's case rules. */
+export function sameProjectWorktree(
+  left: { readonly projectId: string; readonly worktreePath: string | null },
+  right: { readonly projectId: string; readonly worktreePath: string | null },
+): boolean {
+  if (left.projectId !== right.projectId) return false;
+  if (left.worktreePath === null || right.worktreePath === null)
+    return left.worktreePath === right.worktreePath;
+  return (
+    normalizeProjectPathForComparison(left.worktreePath) ===
+    normalizeProjectPathForComparison(right.worktreePath)
+  );
+}
+
 // Windows refuses these as file names, with or without an extension.
 const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/;
 

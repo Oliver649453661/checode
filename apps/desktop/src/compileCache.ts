@@ -3,18 +3,13 @@ import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import {
-  applyDataHomeTempEnvironment,
   isNonSystemWindowsDrivePath,
   pruneCompileCacheDirectory,
   resolveDefaultCheBaseDir,
 } from "@cheche/shared/DataHome";
 import { enablePreparedServerCache } from "../../../scripts/lib/server-compile-cache.ts";
 
-type CompileCacheModule = typeof NodeModule & {
-  readonly getCompileCacheDir?: () => string | undefined;
-};
-
-// Redirect temp & V8 compile cache onto the data drive on Windows before any runtime module loads.
+// Enable the V8 cache before the desktop module graph loads.
 try {
   // oxlint-disable-next-line checode/no-global-process-runtime -- Loads before any Effect runtime.
   const platform = process.platform;
@@ -23,12 +18,6 @@ try {
     platform,
     persistMarker: false,
   });
-  if (platform === "win32" && isNonSystemWindowsDrivePath(baseDir)) {
-    const redirected = applyDataHomeTempEnvironment(baseDir, process.env);
-    for (const key of ["TMP", "TEMP", "TMPDIR", "NPM_CONFIG_CACHE"] as const) {
-      if (redirected[key]) process.env[key] = redirected[key];
-    }
-  }
   if (!process.env.APPIMAGE || process.env.ELECTRON_RUN_AS_NODE === "1") {
     const directory =
       platform === "win32" && isNonSystemWindowsDrivePath(baseDir)
@@ -44,16 +33,14 @@ try {
       process.env.ELECTRON_RUN_AS_NODE === "1" &&
       enablePreparedServerCache(process.argv[1] ?? "", directory);
     if (!prepared && !process.env.APPIMAGE) {
-      const result = NodeModule.enableCompileCache(directory);
-      const activeDir =
-        (typeof result === "object" && result !== null && "directory" in result
-          ? (result as { readonly directory?: string }).directory
-          : undefined) ?? (NodeModule as CompileCacheModule).getCompileCacheDir?.();
-      pruneCompileCacheDirectory({
-        cacheRoot: directory,
-        activeDir,
-        runtimeKind: process.env.ELECTRON_RUN_AS_NODE === "1" ? "node" : "electron",
-      });
+      NodeModule.enableCompileCache(directory);
+      const activeDir = NodeModule.getCompileCacheDir?.();
+      if (activeDir)
+        pruneCompileCacheDirectory({
+          cacheRoot: directory,
+          activeDir,
+          runtimeKind: process.env.ELECTRON_RUN_AS_NODE === "1" ? "node" : "electron",
+        });
     }
   }
 } catch {}

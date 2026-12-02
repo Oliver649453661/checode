@@ -293,6 +293,7 @@ function makeHarness(options: HarnessOptions = {}) {
   const layerLaunch = ThreadLaunch.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
+        layerDatabase,
         layerExternalServices,
         layerLaunchThreads,
         layerReceipts,
@@ -1506,9 +1507,10 @@ it.effect.each(["stable", "upstream/release"])(
       const fs = yield* FileSystem.FileSystem;
       const git = yield* GitVcsDriver.GitVcsDriver;
       const directory = yield* fs.makeTempDirectoryScoped({ prefix: "launch-remote-base-" });
-      const cwd = `${directory}/repo`;
-      const remote = `${directory}/remote.git`;
-      const worktreePath = `${directory}/worktree`;
+      const paths = yield* Path.Path;
+      const cwd = paths.join(directory, "repo");
+      const remote = paths.join(directory, "remote.git");
+      const worktreePath = paths.join(directory, "worktree");
       yield* fs.makeDirectory(cwd);
       const command = (at: string, args: string[]) =>
         git.execute({ operation: "launch-test", cwd: at, args });
@@ -3247,11 +3249,19 @@ const withLayoutProject = <A, E>(
     ]) {
       yield* git.execute({ operation: "launch-test", cwd: shop, args });
     }
+    const recorder = path.join(shop, "create-layout.cjs");
+    yield* fileSystem.writeFileString(
+      recorder,
+      [
+        'require("node:fs").appendFileSync(require("node:path").resolve("..", "ran"), "create\\n");',
+        'require("node:child_process").execFileSync("git", ["worktree", "add", "-q", "-b", process.env.Che_WORKTREE_BRANCH, process.env.Che_WORKTREE_PROJECT_PATH]);',
+      ].join("\n"),
+    );
     yield* fileSystem.writeFileString(
       path.join(shop, "che.json"),
       JSON.stringify({
         worktreeLayout: {
-          create: `echo create >> "${ran}" && git worktree add -q -b "$Che_WORKTREE_BRANCH" "$Che_WORKTREE_PROJECT_PATH"`,
+          create: "node create-layout.cjs",
         },
       }),
     );

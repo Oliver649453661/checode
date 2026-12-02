@@ -9827,14 +9827,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             function* (threadInput) {
               const threadId = yield* getNativeThreadId(threadInput.sourceProviderThread);
               const boundary = yield* resolveCodexForkBoundary(threadInput);
-              const stdioMcpServers = yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd);
+              const standalone = threadInput.destination === "native-terminal";
+              const stdioMcpServers = standalone
+                ? []
+                : yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd);
               const fork = client.request("thread/fork", {
                 threadId,
                 excludeTurns: true,
                 ...(boundary.lastTurnId === undefined ? {} : { lastTurnId: boundary.lastTurnId }),
                 ...codexThreadRuntimeParams({
-                  threadId: threadInput.targetThreadId,
-                  mcpSession: yield* mcpSessions.read(threadInput.targetThreadId),
+                  threadId: standalone ? null : threadInput.targetThreadId,
+                  mcpSession: standalone
+                    ? undefined
+                    : yield* mcpSessions.read(threadInput.targetThreadId),
                   stdioMcpServers,
                   ...(threadInput.modelSelection === undefined
                     ? {}

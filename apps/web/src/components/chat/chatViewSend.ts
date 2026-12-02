@@ -81,6 +81,8 @@ export function draftSendState(routeKey: string) {
  */
 export async function startFanoutThread(input: {
   readonly retryKey: string;
+  readonly memberThreadId?: ThreadId | undefined;
+  readonly onFailure?: ((message: string) => void) | undefined;
   readonly model: string;
   readonly uncertainSubmissions: Map<string, ThreadId>;
   readonly start: (threadId: ThreadId) => Promise<AtomCommandResult<unknown, unknown>>;
@@ -88,10 +90,10 @@ export async function startFanoutThread(input: {
 }): Promise<boolean> {
   const { retryKey, uncertainSubmissions } = input;
   const uncertainThreadId = uncertainSubmissions.get(retryKey);
-  const targetThreadId = uncertainThreadId ?? newThreadId();
+  const targetThreadId = input.memberThreadId ?? uncertainThreadId ?? newThreadId();
   let requestMayHaveStarted = false;
   try {
-    if (uncertainThreadId) {
+    if (uncertainThreadId && !input.memberThreadId) {
       throw new Error(
         m(
           msg(
@@ -111,7 +113,8 @@ export async function startFanoutThread(input: {
     }
     return true;
   } catch (error) {
-    if (requestMayHaveStarted && !uncertainSubmissions.has(retryKey)) {
+    input.onFailure?.(error instanceof Error ? error.message : String(error));
+    if (!input.memberThreadId && requestMayHaveStarted && !uncertainSubmissions.has(retryKey)) {
       uncertainSubmissions.set(retryKey, targetThreadId);
     }
     const retainedThreadId = uncertainSubmissions.get(retryKey);

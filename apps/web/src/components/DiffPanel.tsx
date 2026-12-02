@@ -1,4 +1,5 @@
 import { T, useGT, useMessages, Var } from "gt-react";
+import { SharedReviewNotes } from "./diffs/SharedReviewNotes";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { useAtomValue } from "@effect/atom-react";
 import type { FileDiffContentsLoader, FileDiffMetadata } from "@pierre/diffs";
@@ -1618,6 +1619,12 @@ export default function DiffPanel({
 
   return (
     <DiffPanelShell mode={mode} header={headerRow}>
+      {routeThreadRef && (
+        <SharedReviewNotes
+          key={routeThreadRef.environmentId + ":" + routeThreadRef.threadId}
+          source={routeThreadRef}
+        />
+      )}
       {!activeThread ? (
         <div className="flex flex-1 items-center justify-center px-5 text-center text-xs text-muted-foreground/70">
           <T>Select a thread to inspect turn diffs.</T>

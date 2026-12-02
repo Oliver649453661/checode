@@ -9,8 +9,11 @@ import {
   type ProviderSetupInput,
 } from "@cheche/contracts";
 import { resolveCommandPath } from "@cheche/shared/shell";
+import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -66,21 +69,17 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
   const scope = yield* Effect.scope;
   const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const managedBaseDir = Option.isSome(serverConfigOpt) ? serverConfigOpt.value.baseDir : undefined;
-  const recipeControllers = new Map<
-    ProviderDriverKind,
-    Effect.Success<ReturnType<typeof makeManagedRecipeController>>
-  >();
-  const getRecipeController = Effect.fn("ProviderInstallation.getRecipeController")(function* (
-    driver: ProviderDriverKind,
-  ) {
-    const existing = recipeControllers.get(driver);
-    if (existing) return existing;
-    const recipe = recipeForDriver(driver);
-    if (!recipe) return undefined;
-    const created = yield* makeManagedRecipeController(driver, recipe, managedBaseDir);
-    recipeControllers.set(driver, created);
-    return created;
-  });
+  const recipeControllers = yield* Cache.makeWith(
+    Effect.fn("ProviderInstallation.getRecipeController")(function* (driver: ProviderDriverKind) {
+      const recipe = recipeForDriver(driver);
+      if (recipe) return yield* makeManagedRecipeController(driver, recipe, managedBaseDir);
+      return undefined;
+    }),
+    {
+      capacity: Infinity,
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
+    },
+  );
   const watchedOperations = new Set<string>();
 
   const readEntries = Effect.fn("ProviderInstallation.readEntries")(function* (
@@ -114,7 +113,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       });
     }
     const isCodex = instance.driverKind === ProviderDriverKind.make("codex");
-    const recipeCtrl = yield* getRecipeController(instance.driverKind);
+    const recipeCtrl = yield* Cache.get(recipeControllers, instance.driverKind);
     if (instance.driverKind !== ANTIGRAVITY && !isCodex && !recipeCtrl) {
       return yield* new ProviderSetupError({
         instanceId,

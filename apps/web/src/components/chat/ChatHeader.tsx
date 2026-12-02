@@ -46,6 +46,10 @@ import { useClientSettings } from "../../hooks/useSettings";
 import { GuestShareIndicator } from "./GuestShareControls";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
+import { CodexTerminalAction } from "./CodexTerminalAction";
+import { isFanoutMemberThreadId } from "@cheche/contracts";
+import { FanoutComparison } from "./FanoutComparison";
+
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
   activeThreadId: ThreadId;
@@ -409,6 +413,20 @@ export const ChatHeader = memo(function ChatHeader({
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
+      {isServerThread && (
+        <CodexTerminalAction
+          key={activeThreadEnvironmentId + ":" + activeThreadId}
+          source={activeThreadRef}
+        />
+      )}
+      {isServerThread && isFanoutMemberThreadId(activeThreadId) && (
+        <FanoutComparison
+          key={activeThreadEnvironmentId + ":" + activeThreadId}
+          environmentId={activeThreadEnvironmentId}
+          threadId={activeThreadId}
+          onOpen={onOpenThread}
+        />
+      )}
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
     </div>
   );

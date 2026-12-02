@@ -1,3 +1,6 @@
+import { useAtomValue } from "@effect/atom-react";
+import type { EnvironmentThread } from "@cheche/client-runtime/state/shell";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { scopedThreadKey, scopeThreadRef } from "@cheche/client-runtime/environment";
 import { sideThreadKindOf } from "@cheche/client-runtime/side-thread";
 import { formatSubagentDisplayTitle } from "@cheche/client-runtime/state/subagent-display";
@@ -27,7 +30,11 @@ import {
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
 import { useEnvironmentScope } from "../../state/session";
 import { useEnvironmentShellStatus } from "../../state/shell";
-import { threadEnvironment, useEnvironmentThread } from "../../state/threads";
+import {
+  environmentThreadDetails,
+  threadEnvironment,
+  useEnvironmentThread,
+} from "../../state/threads";
 import {
   isThreadRouteSnapshotAuthoritative,
   resolveThreadRouteRenderState,
@@ -46,6 +53,17 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
  * composer or the read-only bar, as it does on the main screen. The tab names it and closes it,
  * so only a side chat, which has actions of its own, gets a header.
  */
+function lastAssistantText(thread: EnvironmentThread | null) {
+  const items = thread?.projection.turnItems;
+  if (!items) return null;
+  for (let index = items.length - 1; index >= 0; index--) {
+    const item = items[index];
+    if (item?.type === "assistant_message" && /\S/.test(item.text)) return item.text;
+  }
+  return null;
+}
+const hasAssistantReply = (thread: EnvironmentThread | null) => lastAssistantText(thread) !== null;
+
 export default function SideThreadPane(props: {
   /** The thread whose panel shows the tab. */
   readonly parentRef: ScopedThreadRef;
@@ -97,17 +115,8 @@ export default function SideThreadPane(props: {
   const [deleting, setDeleting] = useState(false);
   // Closing an unused side chat deletes it, which would leave the link unreadable.
   const canAddToChat = shell !== null && shell.latestUserMessageAt !== null;
-  const latestAssistantReply = (() => {
-    const items = projection?.turnItems;
-    if (!items?.length) return null;
-    for (let index = items.length - 1; index >= 0; index -= 1) {
-      const item = items[index];
-      if (item?.type === "assistant_message" && item.text.trim().length > 0) {
-        return item.text.trim();
-      }
-    }
-    return null;
-  })();
+  const detailAtom = environmentThreadDetails.threadAtom(threadRef);
+  const hasLatestAssistantReply = useAtomValue(detailAtom, hasAssistantReply);
   const addToChat = () => {
     if (!canAddToChat) return;
     useComposerDraftStore
@@ -117,6 +126,7 @@ export default function SideThreadPane(props: {
       });
   };
   const insertLatestReplyToParent = () => {
+    const latestAssistantReply = lastAssistantText(appAtomRegistry.get(detailAtom))?.trim();
     if (!latestAssistantReply) return;
     const store = useComposerDraftStore.getState();
     const existing = store.getComposerDraft(parentRef)?.prompt ?? "";
@@ -187,14 +197,14 @@ export default function SideThreadPane(props: {
               <Button
                 variant="ghost"
                 size="xs"
-                aria-disabled={!latestAssistantReply || undefined}
+                aria-disabled={!hasLatestAssistantReply || undefined}
                 onClick={insertLatestReplyToParent}
               >
                 <T>Insert reply</T>
               </Button>
             }
             label={
-              latestAssistantReply
+              hasLatestAssistantReply
                 ? gt("Inserts the latest side-chat reply into the main composer.")
                 : gt("Available after the assistant replies.")
             }

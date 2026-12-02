@@ -98,7 +98,7 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
   const installDir = binDir(dirs, recipe.id);
   let latestOfferedVersion: string | null = null;
 
-  sweepStaleProviderStaging(runtime, dirs, recipe.id);
+  yield* Effect.promise(() => sweepStaleProviderStaging(runtime, dirs, recipe.id));
 
   const readInstalledState = (): ProviderInstallState => {
     const records = readInstallRecords(runtime, dirs);

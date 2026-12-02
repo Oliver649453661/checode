@@ -10,18 +10,15 @@
 !endif
 
 !ifndef BUILD_UNINSTALLER
-  # Normalize $INSTDIR BEFORE file extraction, shortcut creation, or InstallLocation registry writes:
-  # 1. Strip trailing backslashes.
-  # 2. Walk the entire ancestor chain of $INSTDIR to catch DataHome roots (`<Drive>:\Checode` or any dir
-  #    holding `location.json` / `userdata`), protected DataHome subdirectories at ANY nesting depth
-  #    (e.g. `D:\Checode\userdata\projects`, `D:\Checode\accounts\codex`), and NTFS reparse points / junctions
-  #    (`0x0400`), redirecting safely onto `<DataRoot>\app`.
+  # Resolve the application folder before extraction, shortcuts and registry writes.
+  # A portable layout owns app, data and dev-data as siblings, even after its root is renamed.
   !macro checodeNormalizeInstDir
     Push $0
     Push $1
     Push $2
     Push $3
     Push $4
+    Push $5
 
     # Trim trailing backslash unless drive root (e.g. D:\)
     StrLen $0 "$INSTDIR"
@@ -44,32 +41,19 @@
       ${EndIf}
     ${EndIf}
 
-    # Walk $INSTDIR and all of its ancestors from leaf to drive root:
-    # - Track if we pass through any protected DataHome subtree (`userdata`, `providers`, `accounts`,
-    #   `worktrees`, `service`, `cache`, `tmp`, `logs`) or any reparse point (`0x0400`) targeting DataHome.
-    # - Locate the enclosing DataHome root (`location.json`, sibling `userdata`, or folder named `Checode`)
-    #   and redirect onto `<DataRoot>\app` (unless $INSTDIR is already `<DataRoot>\app`).
+    # Prefer the marked portable root over a flat DataHome nested inside it. For older
+    # layouts without a receipt, keep the nearest DataHome or the parent of a protected subtree.
     StrCpy $3 "$INSTDIR"
     StrCpy $4 ""
+    StrCpy $5 ""
     checodeWalkLoop:
       StrLen $0 "$3"
       ${If} $0 <= 3
         Goto checodeWalkDone
       ${EndIf}
-
-      # Reparse-point / junction check (FILE_ATTRIBUTE_REPARSE_POINT = 0x0400) at every ancestor level
-      System::Call 'kernel32::GetFileAttributesW(w "$3")i.r0'
-      ${If} $0 != -1
-        IntOp $1 $0 & 0x0400
-        ${If} $1 != 0
-          ${If} ${FileExists} "$3\location.json"
-          ${OrIf} ${FileExists} "$3\userdata\*.*"
-          ${OrIf} ${FileExists} "$3\accounts\*.*"
-          ${OrIf} ${FileExists} "$3\worktrees\*.*"
-            StrCpy $INSTDIR "$3\app"
-            Goto checodeWalkDone
-          ${EndIf}
-        ${EndIf}
+      ${If} ${FileExists} "$3\.checode-layout"
+        StrCpy $5 "$3"
+        Goto checodeWalkDone
       ${EndIf}
 
       ${GetFileName} "$3" $1
@@ -89,16 +73,14 @@
         ${EndIf}
       ${EndIf}
 
-      # Check if current node $3 is itself a DataHome root
-      ${If} $1 == "Checode"
-      ${OrIf} ${FileExists} "$3\location.json"
-      ${OrIf} ${FileExists} "$3\userdata\*.*"
-      ${OrIf} ${FileExists} "$3\accounts\*.*"
-      ${OrIf} ${FileExists} "$3\worktrees\*.*"
-        ${If} "$INSTDIR" != "$3\app"
-          StrCpy $INSTDIR "$3\app"
+      ${If} $5 == ""
+        ${If} $1 == "Checode"
+        ${OrIf} ${FileExists} "$3\location.json"
+        ${OrIf} ${FileExists} "$3\userdata\*.*"
+        ${OrIf} ${FileExists} "$3\accounts\*.*"
+        ${OrIf} ${FileExists} "$3\worktrees\*.*"
+          StrCpy $5 "$3"
         ${EndIf}
-        Goto checodeWalkDone
       ${EndIf}
 
       ${If} $2 == ""
@@ -109,11 +91,13 @@
       Goto checodeWalkLoop
 
     checodeWalkDone:
-    ${If} $4 != ""
-    ${AndIf} "$INSTDIR" != "$4\app"
+    ${If} $5 != ""
+      StrCpy $INSTDIR "$5\app"
+    ${ElseIf} $4 != ""
       StrCpy $INSTDIR "$4\app"
     ${EndIf}
 
+    Pop $5
     Pop $4
     Pop $3
     Pop $2
@@ -188,13 +172,9 @@
 
 !ifdef BUILD_UNINSTALLER
   !macro customRemoveFiles
-    # Safe app-only removal:
-    # 1. Never recursively delete a DataHome root (`location.json` / `userdata` / `accounts` / `worktrees` / `providers`).
-    # 2. If $INSTDIR is an NTFS reparse point / junction (0x0400), remove only the link stub, never the target tree.
-    # 3. Verify CheCode installation ownership marker (`.checode-app-install` or `${APP_FILENAME}.exe`) before
-    #    any recursive delete so unrelated user directories can never be wiped.
-    # 4. On full uninstall (not upgrade), clean up the user's Scheduled Task ONLY when both Task Principal UserId
-    #    and executable/base-dir path match this installation instance.
+    # A legacy install location may name the layout root. Remove or roll back its verified
+    # app directory and unlink junctions in place.
+    Push $INSTDIR
     Push $0
     Push $1
 
@@ -207,6 +187,7 @@
       System::Call 'kernel32::SetEnvironmentVariable(t "CHECODE_UNINSTALL_DIR", p 0)'
     ${EndIf}
 
+    checodeInspectRemoveDir:
     System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR")i.r0'
     ${If} $0 != -1
       IntOp $1 $0 & 0x0400
@@ -217,16 +198,17 @@
       ${EndIf}
     ${EndIf}
 
-    ${If} ${FileExists} "$INSTDIR\location.json"
+    ${If} ${FileExists} "$INSTDIR\.checode-layout"
+    ${OrIf} ${FileExists} "$INSTDIR\location.json"
     ${OrIf} ${FileExists} "$INSTDIR\userdata\*.*"
     ${OrIf} ${FileExists} "$INSTDIR\accounts\*.*"
     ${OrIf} ${FileExists} "$INSTDIR\worktrees\*.*"
     ${OrIf} ${FileExists} "$INSTDIR\providers\*.*"
-      DetailPrint "Refusing recursive delete on DataHome directory $INSTDIR; preserving userdata, accounts, providers, and worktrees."
+      DetailPrint "Preserving CheCode data at $INSTDIR."
       ${If} ${FileExists} "$INSTDIR\app\.checode-app-install"
       ${OrIf} ${FileExists} "$INSTDIR\app\${APP_FILENAME}.exe"
-        SetOutPath $TEMP
-        RMDir /r "$INSTDIR\app"
+        StrCpy $INSTDIR "$INSTDIR\app"
+        Goto checodeInspectRemoveDir
       ${EndIf}
       Goto checodeRemoveDone
     ${EndIf}
@@ -249,6 +231,7 @@
         Pop $R0
         Pop $1
         Pop $0
+        Pop $INSTDIR
         Abort `Can't rename "$INSTDIR" to "$PLUGINSDIR\old-install".`
       ${EndIf}
     ${EndIf}
@@ -259,6 +242,7 @@
     checodeRemoveDone:
     Pop $1
     Pop $0
+    Pop $INSTDIR
   !macroend
 !endif
 

@@ -29,6 +29,7 @@ import { HttpClient, HttpClientResponse, HttpServer, HttpServerResponse } from "
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
 
+import { measureMixedInteraction, mixedTerminalProgram } from "./mixed-load.ts";
 import { DOM_CENSUS, Census, ProbeReading, RENDER_PROBE, rendersOf } from "./probes.ts";
 import {
   CASES,
@@ -159,8 +160,10 @@ interface Seeded {
   readonly origin: string;
   readonly environmentId: string;
   readonly pairingUrl: string;
-  readonly threads: Readonly<Record<ThreadName, string>>;
+  readonly threadId: (name: ThreadName) => string;
   readonly fixtureUrl: string;
+  readonly mixedThreadIds: readonly string[];
+  readonly serverReadyMs: number;
   /** The working thread's status from the server, `running` while its replayed turn streams. */
   readonly workingStatus: Effect.Effect<string, MetricsError>;
 }
@@ -174,6 +177,8 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
   checkout: string,
   root: string,
   longTurns: number,
+  mixedStreams = 0,
+  feedbackDelayMs = 0,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -187,7 +192,9 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
   yield* prepareHome(baseDir);
   // Every run shares one headless-shell install, so only the first run downloads it.
   yield* fs.makeDirectory(path.join(root, "tools"), { recursive: true });
-  yield* fs.symlink(path.join(root, "tools"), path.join(baseDir, "tools"));
+  const windows = (yield* HostProcess.Platform) === "win32";
+  if (windows) yield* fs.makeDirectory(path.join(baseDir, "tools"), { recursive: true });
+  else yield* fs.symlink(path.join(root, "tools"), path.join(baseDir, "tools"));
   const settingsFile = path.join(baseDir, "userdata/settings.json");
   const settings = yield* fs.readFileString(settingsFile).pipe(Effect.flatMap(decodeSettings));
   const providerInstances = yield* decodeObject(settings.providerInstances);
@@ -210,30 +217,38 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
     }),
   );
 
-  const forge = yield* serveFakeGitHub({ detail: pullRequestDetail() });
+  const forge = mixedStreams ? null : yield* serveFakeGitHub({ detail: pullRequestDetail() });
   const project = path.join(home, "project");
   const git = (args: ReadonlyArray<string>) => run("git", args, { cwd: project });
   const author = ["-c", "user.email=bench@checode.dev", "-c", "user.name=bench"];
   yield* fs.makeDirectory(path.join(project, "src"), { recursive: true });
   yield* fs.writeFileString(path.join(project, "README.md"), "# bench\n");
-  for (let index = 0; index < DIFF_FILES; index++) {
+  for (let index = 0; index < (mixedStreams ? 1 : DIFF_FILES); index++) {
     yield* fs.writeFileString(
       path.join(project, `src/module${index}.ts`),
       sourceFile(index, "before"),
     );
   }
   yield* git(["-c", "init.defaultRefFormat=files", "init", "-q", "-b", "main"]);
+  if (mixedStreams > 0)
+    yield* fs.writeFileString(path.join(project, "mixed-output.cjs"), mixedTerminalProgram);
   yield* git(["add", "."]);
   yield* git([...author, "commit", "-qm", "init"]);
   // The feature branch commits these, so its diff against main is the Diff case's weight.
-  for (let index = 0; index < DIFF_FILES; index++) {
+  for (let index = 0; index < (mixedStreams ? 1 : DIFF_FILES); index++) {
     yield* fs.writeFileString(
       path.join(project, `src/module${index}.ts`),
       sourceFile(index, "after"),
     );
   }
-  yield* forge.setupProject(project);
+  if (forge) yield* forge.setupProject(project);
 
+  const localAppData = path.join(home, "AppData", "Local");
+  const appData = path.join(home, "AppData", "Roaming");
+  if (windows) {
+    yield* fs.makeDirectory(localAppData, { recursive: true });
+    yield* fs.makeDirectory(appData, { recursive: true });
+  }
   const dropped = new Set(["CHECODE_HOME", "XDG_CONFIG_HOME", "VITE_HTTP_URL", "VITE_WS_URL"]);
   const env: Record<string, string> = {
     ...Object.fromEntries(
@@ -243,17 +258,28 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
     ),
     HOME: home,
     USERPROFILE: home,
-    PATH: [path.join(baseDir, "bin"), hostEnvironment.PATH ?? ""].join(":"),
+    ...(windows
+      ? {
+          LOCALAPPDATA: localAppData,
+          APPDATA: appData,
+          PSModuleAnalysisCachePath: path.join(localAppData, "ModuleAnalysisCache"),
+        }
+      : {}),
+    PATH: [path.join(baseDir, "bin"), hostEnvironment.PATH ?? hostEnvironment.Path ?? ""].join(
+      windows ? ";" : ":",
+    ),
     OTEL_SDK_DISABLED: "true",
+    ...(mixedStreams ? { CHECODE_METRICS_REPLAY_DELAY_MS: String(feedbackDelayMs) } : {}),
     CHECODE_DEV_SEED: "0",
     CHECODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
     ...SCENARIO_MACHINE_ENV,
-    ...forge.env,
+    ...forge?.env,
     // The fake GitHub's proxy only tunnels its host; the Browser case's headless shell downloads direct.
-    NO_PROXY: `${forge.env.NO_PROXY},storage.googleapis.com`,
-    no_proxy: `${forge.env.no_proxy},storage.googleapis.com`,
+    NO_PROXY: `${forge?.env.NO_PROXY ?? "127.0.0.1,localhost,::1"},storage.googleapis.com`,
+    no_proxy: `${forge?.env.no_proxy ?? "127.0.0.1,localhost,::1"},storage.googleapis.com`,
   };
   const port = yield* freePort;
+  const serverStart = yield* nowMs;
   const child = yield* spawner.spawn(
     ChildProcess.make(
       node,
@@ -264,14 +290,14 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
         extendEnv: false,
         forceKillAfter: Duration.seconds(10),
         stdin: "ignore",
-        stdout: "ignore",
+        stdout: "pipe",
         stderr: "pipe",
       },
     ),
   );
   const pid = Number(child.pid);
   const stderr = yield* Ref.make("");
-  yield* child.stderr.pipe(
+  yield* Stream.merge(child.stdout, child.stderr).pipe(
     Stream.decodeText(),
     Stream.runForEach((chunk) => Ref.update(stderr, (text) => (text + chunk).slice(-8_000))),
     Effect.ignore,
@@ -280,6 +306,11 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
       // Replay agents and the server's headless shell run below the server.
+      if (windows) {
+        if (!(yield* child.isRunning)) return;
+        yield* output("taskkill.exe", ["/PID", String(pid), "/T", "/F"]);
+        return;
+      }
       const spawned = yield* descendantsOf(pid).pipe(Effect.orElseSucceed(() => []));
       yield* child
         .kill({ killSignal: "SIGTERM", forceKillAfter: Duration.seconds(10) })
@@ -293,6 +324,15 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
     Effect.flatMap(HttpClientResponse.filterStatusOk),
     Effect.timeout(Duration.seconds(1)),
     Effect.retry({ schedule: Schedule.spaced(Duration.millis(200)), times: 600 }),
+    Effect.raceFirst(
+      child.exitCode.pipe(
+        Effect.flatMap((code) =>
+          Effect.fail(
+            new MetricsError({ message: "Server exited during startup with code " + code }),
+          ),
+        ),
+      ),
+    ),
     Effect.catch((cause) =>
       Effect.gen(function* () {
         // Kept out of the message, which logs print; the file survives the run's temp home.
@@ -312,6 +352,7 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
     Effect.mapError(() => new MetricsError({ message: "server never recorded its runtime state" })),
   );
 
+  const serverReadyMs = (yield* nowMs) - serverStart;
   const cli = (args: ReadonlyArray<string>, allowExit: ReadonlyArray<number> = [0]) =>
     run(node, ["src/bin.ts", ...args, "--base-dir", baseDir], {
       cwd: serverDir,
@@ -373,7 +414,7 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
     ["device", "bench-heavy", 3],
   ];
   const ids = yield* Effect.forEach(
-    plan,
+    mixedStreams ? plan.filter(([name]) => name === "hub" || name === "short") : plan,
     ([name, model, turns]) =>
       Effect.map(thread(`Bench ${name}`, model, turns), (id) => [name, id] as const),
     { concurrency: 4 },
@@ -392,7 +433,26 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
     "bench-stream",
     "--json",
   ]).pipe(Effect.flatMap(({ stdout }) => threadIdOf(stdout)));
-  const threads = Object.fromEntries([...ids, ["working", working]]) as Record<ThreadName, string>;
+  const extraStreams = yield* Effect.forEach(
+    Array.from({ length: Math.max(0, mixedStreams - 1) }, (_, i) => i + 2),
+    (i) =>
+      cli([
+        "thread",
+        "start",
+        project,
+        "Start",
+        "--title",
+        `Mixed stream ${i}`,
+        "--provider",
+        "devReplay",
+        "--model",
+        "bench-stream",
+        "--json",
+      ]).pipe(Effect.flatMap(({ stdout }) => threadIdOf(stdout))),
+    { concurrency: 3 },
+  );
+  const threads = new Map<ThreadName, string>(ids);
+  threads.set("working", working);
   // Its output carries a pairing token, so errors name only its exit and length.
   const pair = yield* cli(["pair", "--label", "client-metrics"]).pipe(
     Effect.mapError(
@@ -417,7 +477,13 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
     origin,
     environmentId,
     pairingUrl,
-    threads,
+    threadId: (name) => {
+      const id = threads.get(name);
+      if (!id) throw new MetricsError({ message: "Unseeded thread: " + name });
+      return id;
+    },
+    mixedThreadIds: mixedStreams ? [working, ...extraStreams] : [],
+    serverReadyMs,
     fixtureUrl: yield* serveFixturePage,
     workingStatus: cli(["thread", "show", working, "--messages", "0", "--json"]).pipe(
       Effect.flatMap(({ stdout }) => decodeThreadShown(stdout)),
@@ -657,7 +723,7 @@ const isThreadPath = (path: string, threadId: string) =>
   decodeURIComponent(path).endsWith(`/${threadId}`);
 
 const rowKeyOf = (seeded: Seeded, name: ThreadName) =>
-  `${seeded.environmentId}:${seeded.threads[name]}`;
+  `${seeded.environmentId}:${seeded.threadId(name)}`;
 
 /** Opens a thread the way a person does: pointer onto its sidebar row, rest, press, release. */
 const clickRow = Effect.fn("clientMetrics.clickRow")(function* (
@@ -700,7 +766,7 @@ const clickRow = Effect.fn("clientMetrics.clickRow")(function* (
   if (!read.clicked) {
     return yield* new MetricsError({ message: `switch to ${name}: the page saw no click` });
   }
-  if (!isThreadPath(read.at, h.seeded.threads[name])) {
+  if (!isThreadPath(read.at, h.seeded.threadId(name))) {
     return yield* new MetricsError({
       message: `switch to ${name}: the click left the page at ${read.at}`,
     });
@@ -711,7 +777,7 @@ const clickRow = Effect.fn("clientMetrics.clickRow")(function* (
 
 const onThread = Effect.fn("clientMetrics.onThread")(function* (h: Harness, name: ThreadName) {
   const at = evaluate(h.page, "location.pathname", Schema.String);
-  const opened = (path: string) => isThreadPath(path, h.seeded.threads[name]);
+  const opened = (path: string) => isThreadPath(path, h.seeded.threadId(name));
   if (opened(yield* at)) return;
   yield* clickRow(h, name, { kind: "plain" });
   const now = yield* at;
@@ -1009,7 +1075,7 @@ const openPanel = Effect.fn("clientMetrics.openPanel")(function* (
   const { page, seeded } = h;
   const label = PANEL_LAUNCHERS[name]!;
   yield* browserPromise(`open the ${name} panel`, async () => {
-    await page.goto(`${seeded.origin}/${seeded.environmentId}/${seeded.threads[name]}`);
+    await page.goto(`${seeded.origin}/${seeded.environmentId}/${seeded.threadId(name)}`);
     await page.waitForSelector("[data-timeline-row-id]", { timeout: 60_000 });
     await page
       .getByRole("button", { name: /^Toggle right panel/ })
@@ -1246,7 +1312,7 @@ const measurePass = Effect.fn("clientMetrics.measurePass")(function* (options: M
 
   // A fresh document, so round 0 visits every thread for the first time in this page.
   yield* browserPromise("reload on the hub thread", async () => {
-    await page.goto(`${seeded.origin}/${seeded.environmentId}/${seeded.threads.hub}`);
+    await page.goto(`${seeded.origin}/${seeded.environmentId}/${seeded.threadId("hub")}`);
     await page.waitForSelector("[data-timeline-row-id]", { timeout: 60_000 });
     await page.waitForTimeout(3_000);
     await page.evaluate(INSTALL_PROBES);
@@ -1879,6 +1945,76 @@ const noiseCommand = Command.make(
   ),
 );
 
+const mixedCommand = Command.make(
+  "mixed",
+  {
+    replayDelayMs: Flag.Int("replay-delay-ms").pipe(
+      Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 5000 }))),
+      Flag.withDefault(0),
+    ),
+    inputStallMs: Flag.Int("input-stall-ms").pipe(
+      Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 250 }))),
+      Flag.withDefault(0),
+    ),
+    streams: Flag.Int("streams").pipe(
+      Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 25 }))),
+      Flag.withDefault(2),
+    ),
+    samples: Flag.Int("samples").pipe(
+      Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 2, maximum: 64 }))),
+      Flag.withDefault(16),
+    ),
+    checkout: Flag.String("checkout").pipe(Flag.optional),
+    browser: Flag.String("browser").pipe(
+      Flag.optional,
+      Flag.withDescription("Installed Chromium executable."),
+    ),
+    skipBuild: Flag.Boolean("skip-build").pipe(Flag.withDefault(false)),
+    out: Flag.String("out").pipe(Flag.optional),
+  },
+  Effect.fn("clientMetrics.mixed")(function* (input) {
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const checkout = path.resolve(
+      Option.getOrElse(input.checkout, () => path.resolve(import.meta.dirname, "../../..")),
+    );
+    const root = path.join(checkout, "node_modules", ".cache", "client-metrics");
+    yield* fs.makeDirectory(root, { recursive: true });
+    if (!input.skipBuild) yield* buildWeb(checkout, true);
+    const seeded = yield* startSeededApp(checkout, root, 1, input.streams, input.replayDelayMs);
+    const browser = yield* Effect.acquireRelease(
+      browserPromise("launch Chromium", () =>
+        chromium.launch({
+          headless: true,
+          ...(Option.isSome(input.browser) ? { executablePath: input.browser.value } : {}),
+          args: ["--disable-background-timer-throttling", "--disable-renderer-backgrounding"],
+        }),
+      ),
+      (b) => Effect.promise(() => b.close()).pipe(Effect.ignore),
+    );
+    const result = yield* browserPromise("mixed load", () =>
+      measureMixedInteraction(browser, seeded, input.samples, input.inputStallMs),
+    );
+    const output = encodeJson({
+      ...result,
+      replayDelayMs: input.replayDelayMs,
+      inputStallMs: input.inputStallMs,
+      serverReadyMs: seeded.serverReadyMs,
+    });
+    if (Option.isSome(input.out)) yield* fs.writeFileString(input.out.value, output + "\n");
+    yield* Console.log(output);
+    if (!result.valid)
+      return yield* new MetricsError({
+        message:
+          "Inactive background streams or missing foreground signals; see the run's sample counts.",
+      });
+  }, Effect.scoped),
+).pipe(
+  Command.withDescription(
+    "Measure foreground interaction under live terminal and replay-chat load.",
+  ),
+);
+
 const summaryCommand = Command.make(
   "summary",
   { file: Argument.String("file").pipe(Argument.withDescription("A result JSON.")) },
@@ -1912,7 +2048,14 @@ Interactions (each a few measured steps inside one thread):
 
 Trust a change only from \`ab\` on one machine; calibrate floors with \`noise\` on A/A runs.`,
   ),
-  Command.withSubcommands([runCommand, abCommand, compareCommand, noiseCommand, summaryCommand]),
+  Command.withSubcommands([
+    runCommand,
+    abCommand,
+    compareCommand,
+    noiseCommand,
+    summaryCommand,
+    mixedCommand,
+  ]),
 );
 
 if (import.meta.main) {

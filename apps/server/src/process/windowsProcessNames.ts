@@ -1,0 +1,95 @@
+import * as HostProcess from "@cheche/shared/HostProcess";
+import { windowsSystem32Path } from "@cheche/shared/windowsSystem";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+import type * as ProcessRunner from "../processRunner.ts";
+import { ResourceMonitorBinary } from "../resourceTelemetry/ResourceMonitorBinary.ts";
+
+const encodePids = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.Number)));
+const decodeNative = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Array(Schema.Tuple([Schema.Number, Schema.String, Schema.NullOr(Schema.Number)])),
+  ),
+);
+type Image = { readonly name: string; readonly startedAt: number | null };
+
+export const makeWindowsProcessNameReader = Effect.fn("WindowsProcessNames.make")(function* (
+  runner: ProcessRunner.ProcessRunner["Service"],
+) {
+  const binary = yield* Effect.serviceOption(ResourceMonitorBinary);
+  const nativePath = yield* Effect.cached(
+    Option.isSome(binary)
+      ? Effect.option(binary.value.resolve)
+      : Effect.succeed(Option.none<string>()),
+  );
+  const tasklist = windowsSystem32Path(yield* HostProcess.Environment, "tasklist.exe");
+  let cached = new Map<number, Image>();
+  let expiresAt = 0;
+  let nativeUnsupported = false;
+  let retryNativeAt = 0;
+  let checkedPids: ReadonlySet<number> = new Set();
+  return Effect.fn("WindowsProcessNames.read")(function* (pids: ReadonlySet<number>) {
+    if (pids.size === 0) return new Map<number, Image>();
+    const now = yield* Clock.currentTimeMillis;
+    if (expiresAt > now && [...pids].every((pid) => checkedPids.has(pid))) return cached;
+    const next = new Map<number, Image>();
+    const options = { timeout: Duration.seconds(2), maxOutputBytes: 4 * 1024 * 1024 };
+    const native =
+      nativeUnsupported || now < retryNativeAt ? Option.none<string>() : yield* nativePath;
+    if (Option.isSome(native)) {
+      const result = yield* runner
+        .run({
+          ...options,
+          command: native.value,
+          args: ["--process-names"],
+          stdin: encodePids([...pids]),
+        })
+        .pipe(Effect.option);
+      if (Option.isNone(result)) {
+        retryNativeAt = now + 60_000;
+        return next;
+      }
+      const rows = decodeNative(result.value.stdout);
+      if (Option.isSome(rows) && (result.value.code === null || result.value.code === 0)) {
+        for (const [pid, name, startedAt] of rows.value) {
+          if (!pids.has(pid)) continue;
+          const previous = cached.get(pid);
+          next.set(
+            pid,
+            startedAt !== null && previous?.startedAt === startedAt
+              ? previous
+              : { name: name.replace(/\.exe$/i, ""), startedAt },
+          );
+        }
+      } else {
+        // Older helpers speak only the telemetry protocol. Use the system snapshot on the next poll.
+        nativeUnsupported = true;
+        return next;
+      }
+    } else {
+      const result = yield* runner
+        .run({ ...options, command: tasklist, args: ["/FO", "CSV", "/NH"] })
+        .pipe(Effect.option);
+      if (Option.isNone(result) || (result.value.code !== null && result.value.code !== 0))
+        return next;
+      for (const line of result.value.stdout.split(/\r?\n/)) {
+        const match = /^"((?:[^"]|"")+)","(\d+)"/.exec(line.trim());
+        if (match && !match[1]!.includes("\uFFFD") && pids.has(Number(match[2]))) {
+          next.set(Number(match[2]), {
+            name: match[1]!.replace(/""/g, '"').replace(/\.exe$/i, ""),
+            startedAt: null,
+          });
+        }
+      }
+    }
+    // Never carry a PID's previous name across snapshots. Coalesce only immediate readers.
+    checkedPids = new Set(pids);
+    cached = next;
+    expiresAt = now + 1_000;
+    return next;
+  });
+});

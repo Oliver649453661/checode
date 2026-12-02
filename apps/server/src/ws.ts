@@ -1,3 +1,4 @@
+import * as Digest from "effect/crypto/Digest";
 import {
   AgentToolsListError,
   GitCommandError,
@@ -212,6 +213,9 @@ import * as ManagedProviders from "./policy/managedProviders.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import { invalidateSettingsSecrets } from "./sourceControl/sourceControlHostSecrets.ts";
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
+import { makeCodexContinuation } from "./terminal/CodexContinuation.ts";
+import { makeReviewNoteDelivery } from "./review/ReviewNoteDelivery.ts";
+import { makeFanoutGroups } from "./orchestration-v2/FanoutGroups.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts";
@@ -1591,6 +1595,9 @@ export const layerWsRpc = (
       const config = yield* ServerConfig.ServerConfig;
       const lifecycleEvents = yield* ServerLifecycleEvents.ServerLifecycleEvents;
       const storageCleanup = yield* StorageCleanup.StorageCleanup;
+      const fanout = makeFanoutGroups(sql, threadManagement.getThreadShell);
+      const codexContinuation = yield* makeCodexContinuation;
+      const reviewNotes = makeReviewNoteDelivery(sql, threadManagement, yield* Digest.Digest);
       const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
       const hostEnvironment = yield* HostProcess.Environment;
@@ -2843,7 +2850,16 @@ export const layerWsRpc = (
           Effect.fnUntraced(function* (rule) {
             return yield* keybindings.removeKeybindingRule(rule);
           }),
-        [WS_METHODS.serverRunStorageCleanup]: () => storageCleanup.runNow,
+        [WS_METHODS.reviewListNotes]: ({ threadId }) => reviewNotes.list(threadId),
+        [WS_METHODS.reviewSaveNotes]: reviewNotes.save,
+        [WS_METHODS.reviewDeliverNotes]: reviewNotes.deliver,
+        [WS_METHODS.fanoutRegister]: fanout.register,
+        [WS_METHODS.fanoutRecordFailure]: fanout.recordFailure,
+        [WS_METHODS.fanoutResults]: (input) => fanout.results(input.threadId),
+        [WS_METHODS.serverPreviewWorktreeCleanup]: () => storageCleanup.previewWorktrees,
+        [WS_METHODS.serverApplyWorktreeCleanup]: (input) => storageCleanup.applyWorktrees(input),
+        [WS_METHODS.serverRunStorageCleanup]: (input) =>
+          input.filesOnly ? storageCleanup.runFiles : storageCleanup.runNow,
         [WS_METHODS.serverGetStorageCleanupReport]: () => storageCleanup.reports,
         [WS_METHODS.serverGetDatabaseStorage]: () => databaseStorage.status,
         [WS_METHODS.serverReclaimDatabaseSpace]: () => databaseStorage.requestReclaim,
@@ -3534,6 +3550,8 @@ export const layerWsRpc = (
         [WS_METHODS.reviewGetBranchCommits]: (input) => review.getBranchCommits(input),
         [WS_METHODS.reviewGetDiffPreview]: (input) => review.getDiffPreview(input),
         [WS_METHODS.reviewGetDiffFileContents]: (input) => review.getDiffFileContents(input),
+        [WS_METHODS.terminalInspectCodexFork]: codexContinuation.inspect,
+        [WS_METHODS.terminalForkCodex]: codexContinuation.open,
         [WS_METHODS.terminalOpen]: (input) =>
           prepareTerminalLaunch(input).pipe(
             Effect.flatMap((launch) =>

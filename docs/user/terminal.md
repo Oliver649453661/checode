@@ -14,6 +14,10 @@ Example for Git Bash on Windows (PowerShell, then fully quit and reopen CheCode)
 
 > Note: Use `bin\bash.exe`, not `git-bash.exe`. Remove with `$null` to restore the default.
 
+## Continue a Codex conversation in a terminal
+
+For a completed run on an existing Codex CLI instance, open **Continue in terminal** in the thread header. The host shows the account and working directory and checks that Codex can fork the recorded turn. **Open terminal copy** starts an independent native session in the integrated terminal. A retry for the same completed run reopens its confirmed copy. Pending approvals or an unconfirmed fork are shown before launch. The project session importer can bring an eligible terminal conversation back into a chat.
+
 ## Scrollback and navigation
 
 Each terminal retains up to **5,000 lines** and **8 MiB** of scrollback on the server.

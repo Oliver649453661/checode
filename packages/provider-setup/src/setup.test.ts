@@ -120,6 +120,9 @@ function mockRuntime(overrides: Partial<LifecycleRuntime>): LifecycleRuntime {
     },
     spawn: async () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
     hashFile: async () => "",
+    extractTarGz: async () => {
+      throw new Error("unexpected extraction");
+    },
     ...overrides,
   };
 }
@@ -320,6 +323,51 @@ NodeTest.describe("cross-platform paths, install safety & launchCommand", () => 
 NodeTest.describe(
   "transactional provider installation, WAL crash recovery, unified locks & pre-extract guards",
   () => {
+    NodeTest.it("rejects a pending buffered write and close after a filesystem error", async () => {
+      const writer = createNodeRuntime().fs.writeStream(
+        NodePath.join(TEST_ROOT, "absent-parent", "download"),
+      );
+      await NodeAssert.rejects(writer.write(Buffer.alloc(4 * 1024 * 1024)), /ENOENT/);
+      await NodeAssert.rejects(writer.end(), /ENOENT/);
+    });
+
+    NodeTest.it("sweeps interrupted downloads while keeping live and unrelated files", async () => {
+      const dirs = { providersRoot: NodePath.join(TEST_ROOT, "interrupted-download") };
+      const tmp = NodePath.join(dirs.providersRoot, "tmp");
+      NodeFS.mkdirSync(tmp, { recursive: true });
+      const abandoned = "opencode-1.5.0-99999998-deadbeef.tar.gz";
+      const keep = [
+        `opencode-1.5.0-${process.pid}-12345678.tar.gz`,
+        "claude-1.0.0-99999998-abcdef01.tar.gz",
+        "notes.zip",
+      ];
+      for (const name of [abandoned, ...keep])
+        NodeFS.writeFileSync(NodePath.join(tmp, name), "part");
+      const runtime = createNodeRuntime();
+      NodeAssert.equal(
+        await sweepStaleProviderStaging(runtime, dirs, "opencode", { isPidAlive: () => false }),
+        1,
+      );
+      NodeAssert.deepEqual(NodeFS.readdirSync(tmp).sort(), keep.sort());
+    });
+
+    NodeTest.it(
+      "finishes cleanup when a streaming extraction is cancelled or truncated",
+      async () => {
+        const root = NodePath.join(TEST_ROOT, "incomplete-archive");
+        NodeFS.mkdirSync(root, { recursive: true });
+        const archive = NodePath.join(TEST_ROOT, "incomplete.tgz");
+        const normal = buildTarGz([{ name: "readme.txt", content: "ordinary fixture" }]);
+        NodeFS.writeFileSync(archive, normal);
+        const runtime = createNodeRuntime();
+        await NodeAssert.rejects(
+          runtime.extractTarGz(archive, root, 1024, AbortSignal.abort()),
+          /cancelled/i,
+        );
+        NodeFS.writeFileSync(archive, normal.subarray(0, Math.floor(normal.length / 2)));
+        await NodeAssert.rejects(runtime.extractTarGz(archive, root, 1024));
+      },
+    );
     NodeTest.it(
       "rejects insecure non-HTTPS mirrors and missing/malformed integrity digests",
       async () => {
@@ -366,7 +414,7 @@ NodeTest.describe(
         );
         NodeFS.mkdirSync(staleDir, { recursive: true });
         NodeFS.writeFileSync(NodePath.join(staleDir, "leftover.txt"), "stale");
-        NodeAssert.equal(sweepStaleProviderStaging(realRt, dirs, "opencode"), 1);
+        NodeAssert.equal(await sweepStaleProviderStaging(realRt, dirs, "opencode"), 1);
         NodeAssert.equal(NodeFS.existsSync(staleDir), false);
 
         const opencodeTarGz = buildTarGz([
@@ -407,12 +455,33 @@ NodeTest.describe(
             );
           }) as typeof fetch,
           hashFile: async () => digestHex,
-          spawn: async (spawnInput) => {
+          extractTarGz: async (...args) => {
             if (cliName === "opencode") opencodeExtracts += 1;
             else claudeExtracts += 1;
-            return realRt.spawn(spawnInput);
+            return realRt.extractTarGz(...args);
           },
         });
+
+        const lateFailure = makeTestRt("opencode");
+        const openWriter = lateFailure.fs.writeStream;
+        lateFailure.fs = {
+          ...lateFailure.fs,
+          writeStream(file) {
+            const writer = openWriter(file);
+            return {
+              write: writer.write,
+              end: async () => {
+                await writer.end();
+                throw new Error("failed to flush download");
+              },
+            };
+          },
+        };
+        await NodeAssert.rejects(
+          installRecipe(OPENCODE_RECIPE, lateFailure, dirs, { platform: "linux", arch: "x64" }),
+          /failed to flush download/,
+        );
+        NodeAssert.equal(opencodeExtracts, 0);
 
         await Promise.all([
           installRecipe(OPENCODE_RECIPE, makeTestRt("opencode"), dirs, {
@@ -483,13 +552,12 @@ NodeTest.describe(
             );
           }) as typeof fetch,
           hashFile: async () => digestHex,
-          spawn: async (spawnInput) => {
+          extractTarGz: async (...args) => {
             events.push("install-extract-start");
             markExtractStarted();
             await slowGate;
-            const out = await realRt.spawn(spawnInput);
+            await realRt.extractTarGz(...args);
             events.push("install-extract-done");
-            return out;
           },
         };
 
@@ -573,7 +641,7 @@ NodeTest.describe(
               platform: "linux",
               arch: "x64",
             }),
-          /unsafe tar entry type/i,
+          /unsafe tar entry type|TAR_ENTRY_INVALID: linkpath required/i,
         );
 
         // Declared uncompressed size > 8x maxDownloadBytes
@@ -593,8 +661,8 @@ NodeTest.describe(
           /Truncated tar archive|exceeds cap/i,
         );
 
-        // Zero extraction subprocesses were spawned!
         NodeAssert.equal(spawnCalls, 0);
+        NodeAssert.equal(readInstallRecords(realRt, dirs)["opencode"], undefined);
       },
     );
 
@@ -691,7 +759,23 @@ NodeTest.describe(
           }),
         );
 
-        sweepStaleProviderStaging(realRt, dirs, "opencode", { isPidAlive: () => false });
+        const recoveryLocks: string[] = [];
+        const recoveryRt: LifecycleRuntime = {
+          ...realRt,
+          fs: {
+            ...realRt.fs,
+            exclusiveCreateFile(file, contents) {
+              const acquired = realRt.fs.exclusiveCreateFile!(file, contents);
+              if (acquired) recoveryLocks.push(NodePath.basename(file));
+              return acquired;
+            },
+          },
+        };
+        await Promise.all([
+          sweepStaleProviderStaging(recoveryRt, dirs, "opencode", { isPidAlive: () => false }),
+          sweepStaleProviderStaging(recoveryRt, dirs, "opencode", { isPidAlive: () => false }),
+        ]);
+        NodeAssert.deepEqual(recoveryLocks, ["opencode.lock", "setup-json.lock"]);
         NodeAssert.equal(
           NodeFS.existsSync(NodePath.join(v1Target, "package", "bin", "opencode")),
           true,
@@ -701,7 +785,11 @@ NodeTest.describe(
 
         // 3. Simulate a crashed process at stage "records-committed" (target & setup.json succeeded, shim missing)
         //    -> sweepStaleProviderStaging MUST roll forward and write the missing shim!
-        NodeFS.unlinkSync(NodePath.join(shimsDir(dirs), "opencode"));
+        const shim = NodePath.join(
+          shimsDir(dirs),
+          process.platform === "win32" ? "opencode.cmd" : "opencode",
+        );
+        NodeFS.unlinkSync(shim);
         NodeFS.writeFileSync(
           NodePath.join(locksFolder, "opencode.txn.json"),
           JSON.stringify({
@@ -721,8 +809,8 @@ NodeTest.describe(
             updatedAtMs: 1_700_000_000_000,
           }),
         );
-        sweepStaleProviderStaging(realRt, dirs, "opencode", { isPidAlive: () => false });
-        NodeAssert.equal(NodeFS.existsSync(NodePath.join(shimsDir(dirs), "opencode")), true);
+        await sweepStaleProviderStaging(realRt, dirs, "opencode", { isPidAlive: () => false });
+        NodeAssert.equal(NodeFS.existsSync(shim), true);
         NodeAssert.equal(NodeFS.existsSync(NodePath.join(locksFolder, "opencode.txn.json")), false);
       },
     );

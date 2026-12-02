@@ -2,6 +2,8 @@ import { msg } from "gt-react";
 import { thrownErrorMessage } from "@cheche/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import {
+  CommandId,
+  MessageId,
   type EnvironmentId,
   type ModelSelection,
   type RuntimeMode,
@@ -11,6 +13,9 @@ import { scopeThreadRef } from "@cheche/client-runtime/environment";
 import { settlePromise, squashAtomCommandFailure } from "@cheche/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@cheche/client-runtime/state/shell";
 import { useNavigate } from "@tanstack/react-router";
+import { useServerConfigs } from "../../state/entities";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { finishFanoutDraft, reserveFanoutDraft } from "./fanoutDraft";
 import { newMessageId } from "~/lib/utils";
 import { collapseExpandedComposerCursor } from "../../composer-logic";
 import {
@@ -81,6 +86,10 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     setThreadError,
   } = input;
   const navigate = useNavigate();
+  const groupsSupported =
+    useServerConfigs().get(environmentId)?.environment.capabilities.fanoutResults === true;
+  const register = useAtomCommand(threadEnvironment.registerFanout);
+  const recordFailure = useAtomCommand(threadEnvironment.recordFanoutFailure);
   const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
     reportFailure: false,
   });
@@ -127,6 +136,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     let releasedComposer = false;
     let canRestoreDraft = () => false;
     let startedCount = 0;
+    let firstComparedThread: ThreadId | undefined;
     // Anything thrown here (an attachment the server can no longer take)
     // fails every selection; the draft restore below still runs.
     const sendResult = await settlePromise(async () => {
@@ -158,9 +168,42 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
           clearedDraftSnapshot &&
         appAtomRegistry.get(fanoutSelectionsAtom) === submittedSelections;
       setThreadError(threadId, null);
+      const reservation = groupsSupported
+        ? await reserveFanoutDraft(
+            routeThreadKey,
+            JSON.stringify([
+              project.id,
+              branch,
+              startFromOrigin,
+              runtimeMode,
+              worktreeRepositories,
+              sendSnapshot.messageText,
+              context?.records.map((record) =>
+                "attachmentId" in record ? { ...record, attachmentId: record.contextId } : record,
+              ),
+              sendSnapshot.attachments.map((a) => a.id),
+            ]),
+            project.id,
+            branch,
+            selections,
+            createdAt,
+          )
+        : null;
+      if (reservation) {
+        const saved = await register({ environmentId, input: reservation.group });
+        if (saved._tag === "Failure") throw squashAtomCommandFailure(saved);
+      }
       const starts = Promise.all(
         targets.map(async (target) => {
+          const member = reservation?.group.members.find(
+            (m) => JSON.stringify(m.selection) === JSON.stringify(target.selection),
+          );
+          let failure: string | undefined;
           const started = await startFanoutThread({
+            memberThreadId: member?.threadId,
+            onFailure: (detail) => {
+              failure = detail;
+            },
             retryKey: JSON.stringify([
               routeThreadKey,
               target.selection.instanceId,
@@ -175,9 +218,14 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
               return startThreadTurn({
                 environmentId,
                 input: {
+                  ...(member
+                    ? { commandId: CommandId.make(`fanout-start:${member.threadId}`) }
+                    : {}),
                   threadId: targetThreadId,
                   message: {
-                    messageId: newMessageId(),
+                    messageId: member
+                      ? MessageId.make(`fanout-prompt:${member.threadId}`)
+                      : newMessageId(),
                     role: "user",
                     attachments,
                     ...withMessageContext({
@@ -198,7 +246,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                       interactionMode: DEFAULT_INTERACTION_MODE,
                       branch,
                       worktreePath: null,
-                      createdAt: createdAt,
+                      createdAt: reservation?.createdAt ?? createdAt,
                     },
                     prepareWorktree: {
                       projectCwd: project.workspaceRoot,
@@ -209,7 +257,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                     },
                     runSetupScript: true,
                   },
-                  createdAt: createdAt,
+                  createdAt: reservation?.createdAt ?? createdAt,
                 },
               });
             },
@@ -219,18 +267,47 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                 params: buildThreadRouteParams(scopeThreadRef(environmentId, threadId)),
               }),
           });
-          if (started) startedCount += 1;
-          else failedSelections.push(target.selection);
+          if (started) {
+            startedCount += 1;
+            firstComparedThread ??= member?.threadId;
+          } else {
+            failedSelections.push(target.selection);
+            if (member && reservation && failure)
+              await recordFailure({
+                environmentId,
+                input: {
+                  groupId: reservation.group.groupId,
+                  threadId: member.threadId,
+                  detail: failure.slice(0, 1024),
+                },
+              });
+          }
         }),
       );
       sendInFlightRef.current = false;
       resetLocalDispatch();
       releasedComposer = true;
       await starts;
+      if (reservation && failedSelections.length === 0)
+        finishFanoutDraft(routeThreadKey, reservation.group.groupId);
       if (startedCount > 0) {
         toastManager.add(
           stackedThreadToast({
             type: "success",
+            ...(firstComparedThread
+              ? {
+                  actionProps: {
+                    children: m(msg("Open comparison thread")),
+                    onClick: () =>
+                      void navigate({
+                        to: "/$environmentId/$threadId",
+                        params: buildThreadRouteParams(
+                          scopeThreadRef(environmentId, firstComparedThread!),
+                        ),
+                      }),
+                  },
+                }
+              : {}),
             title: m(
               msg(
                 "{count, plural, one {Started {count} thread in background} other {Started {count} threads in background}}",

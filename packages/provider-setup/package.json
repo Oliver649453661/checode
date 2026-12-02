@@ -21,7 +21,8 @@
     "test": "node --test src/setup.test.ts"
   },
   "dependencies": {
-    "@cheche/shared": "workspace:*"
+    "@cheche/shared": "workspace:*",
+    "tar": "7.5.22"
   },
   "devDependencies": {
     "@types/node": "catalog:"

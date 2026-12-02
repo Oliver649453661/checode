@@ -545,6 +545,7 @@ const layerVcs = Layer.empty.pipe(
 const layerCheckpointStore = CheckpointStore.layer.pipe(Layer.provide(layerVcsDriverRegistry));
 
 const layerPortScanner = PortScanner.layer.pipe(
+  Layer.provide(ResourceMonitorBinary.layer),
   Layer.provide(ProcessRunner.layer),
   Layer.provide(layerBackground),
 );

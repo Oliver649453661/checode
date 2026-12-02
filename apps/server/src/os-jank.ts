@@ -1,9 +1,4 @@
-import {
-  applyDataHomeTempEnvironment,
-  expandCheHomePath,
-  isNonSystemWindowsDrivePath,
-  resolveDefaultCheBaseDir,
-} from "@cheche/shared/DataHome";
+import { expandCheHomePath, resolveCliDataRoot } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import {
   buildEnvironmentCaptureCommand,
@@ -307,24 +302,9 @@ export const expandHomePath = Effect.fn(function* (input: string) {
 });
 
 export const resolveBaseDir = Effect.fn(function* (raw: string | undefined) {
-  const { join, resolve } = yield* Path.Path;
-  const home = yield* HostProcess.HomeDirectory;
-  const platform = yield* HostProcess.Platform;
-  const env = yield* HostProcess.Environment;
-  const resolved =
-    !raw || raw.trim().length === 0
-      ? resolveDefaultCheBaseDir({
-          homeDirectory: home,
-          joinPath: join,
-          env,
-          platform,
-        })
-      : resolve(yield* expandHomePath(raw.trim()));
-  if (platform === "win32" && isNonSystemWindowsDrivePath(resolved)) {
-    const redirected = applyDataHomeTempEnvironment(resolved, env);
-    for (const key of ["TMP", "TEMP", "TMPDIR", "NPM_CONFIG_CACHE"] as const) {
-      if (redirected[key]) env[key] = redirected[key];
-    }
-  }
-  return resolved;
+  return resolveCliDataRoot(raw, {
+    homeDirectory: yield* HostProcess.HomeDirectory,
+    platform: yield* HostProcess.Platform,
+    env: yield* HostProcess.Environment,
+  });
 });

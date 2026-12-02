@@ -9,6 +9,7 @@ import {
   deriveExeDataRoot,
   expandCheHomePath,
   extractWindowsDriveLetter,
+  isNonSystemWindowsDrivePath,
   pruneCompileCacheDirectory,
   resolveConfiguredCheDataHomeEnv,
   resolveDataHome,
@@ -93,6 +94,8 @@ describe("DataHome & Zero-C-Drive routing", () => {
         { letter: "D", freeBytes: 80 * 1024 * 1024 * 1024 },
         { letter: "E", freeBytes: 240 * 1024 * 1024 * 1024 },
       ],
+      readLocationMarker: () => undefined,
+      isDriveMounted: () => true,
       persistMarker: false,
     });
     expect(baseDir).toBe("E:\\Checode");
@@ -174,6 +177,7 @@ describe("DataHome & Zero-C-Drive routing", () => {
         { letter: "E", freeBytes: 900 * 1024 * 1024 * 1024 },
       ],
       readLocationMarker: (letter) => markers[letter],
+      isDriveMounted: () => true,
       persistMarker: false,
     });
     const desktopOnDriveEResolved = resolveDefaultCheBaseDir({
@@ -186,10 +190,75 @@ describe("DataHome & Zero-C-Drive routing", () => {
         { letter: "E", freeBytes: 900 * 1024 * 1024 * 1024 },
       ],
       readLocationMarker: (letter) => markers[letter],
+      isDriveMounted: () => true,
       persistMarker: false,
     });
     expect(cliResolved).toBe("D:\\Checode");
     expect(desktopOnDriveEResolved).toBe("D:\\Checode");
+  });
+
+  // A real Windows data-home fixture must live on a non-system drive.
+  it.runIf(NodeOS.platform() === "win32" && isNonSystemWindowsDrivePath(sandboxRoot))(
+    "honors the saved root during read-only startup",
+    () => {
+      const homeDirectory = NodePath.join(sandboxRoot, "startup-profile");
+      const locatorFile = NodePath.join(homeDirectory, ".che", "locator.json");
+      const savedRoot = NodePath.join(sandboxRoot, "saved-root");
+      NodeFS.mkdirSync(savedRoot);
+      NodeFS.mkdirSync(NodePath.dirname(locatorFile), { recursive: true });
+      const record = JSON.stringify({ schemaVersion: 1, root: savedRoot });
+      NodeFS.writeFileSync(locatorFile, record);
+      const options = { homeDirectory, platform: "win32", env: {}, persistMarker: false } as const;
+
+      expect(resolveDefaultCheBaseDir({ ...options, isDriveMounted: () => true })).toBe(savedRoot);
+      expect(() => resolveDefaultCheBaseDir({ ...options, isDriveMounted: () => false })).toThrow(
+        /offline or disconnected/i,
+      );
+      expect(NodeFS.readFileSync(locatorFile, "utf8")).toBe(record);
+      NodeFS.renameSync(savedRoot, savedRoot + "-moved");
+      for (const persistMarker of [true, false]) {
+        expect(() => resolveDefaultCheBaseDir({ ...options, persistMarker })).toThrow(
+          /saved.*missing/i,
+        );
+      }
+      expect(NodeFS.existsSync(savedRoot)).toBe(false);
+    },
+  );
+
+  it("requires a recorded data directory to exist but allows a new explicit root", () => {
+    const parent = NodePath.join(sandboxRoot, "relocation");
+    const root = NodePath.join(parent, "data");
+    const locatorFile = NodePath.join(parent, "locator.json");
+    NodeFS.mkdirSync(root, { recursive: true });
+    NodeFS.writeFileSync(locatorFile, JSON.stringify({ schemaVersion: 1, root }));
+    const options = { platform: "linux", locatorFile, env: {} } as const;
+    expect(resolveDataHome(options).root).toBe(root);
+    NodeFS.renameSync(root, root + "-moved");
+    expect(() => resolveDataHome(options)).toThrow(/saved.*missing/i);
+    expect(NodeFS.existsSync(root)).toBe(false);
+    expect(resolveDataHome({ ...options, env: { CHECODE_DATA_HOME: root + "-new" } }).root).toBe(
+      root + "-new",
+    );
+  });
+
+  it("refuses to select a Windows data root when no eligible drive is available", () => {
+    const options = {
+      platform: "win32",
+      env: {},
+      exeDir: "D:\\Checode\\app",
+      probeDrives: () => [],
+      readLocationMarker: () => undefined,
+      isDriveMounted: () => false,
+    } as const;
+
+    expect(() => resolveDataHome(options)).toThrow(DataHomeError);
+    expect(() =>
+      resolveDefaultCheBaseDir({
+        ...options,
+        homeDirectory: "C:\\Users\\Alice",
+        persistMarker: false,
+      }),
+    ).toThrow(DataHomeError);
   });
 
   it("persists shared locator.json and blocks silent fallback to E: when primary drive D: goes offline without env vars", () => {
@@ -227,18 +296,6 @@ describe("DataHome & Zero-C-Drive routing", () => {
         probeDrives: () => [{ letter: "E", freeBytes: 500 * 1024 * 1024 * 1024 }],
       }),
     ).toThrow(/offline or disconnected/i);
-
-    // Once D: is reconnected, resolves cleanly back to D:\Checode
-    expect(
-      resolveDefaultCheBaseDir({
-        homeDirectory: "C:\\Users\\Alice",
-        platform: "win32",
-        env: {},
-        locatorFile,
-        isDriveMounted: () => true,
-        persistMarker: false,
-      }),
-    ).toBe("D:\\Checode");
   });
 
   it("throws a clear DataHomeError instead of creating an empty fallback DB when explicit Windows data drive is offline", () => {
@@ -286,7 +343,8 @@ describe("pruneCompileCacheDirectory & resolveWindowsServiceDir", () => {
       const staleDir = NodePath.join(tmp, "v22.0.0-stale");
       const activeDir = NodePath.join(tmp, "v22.23.5-active");
       const freshDir = NodePath.join(tmp, "v22.23.5-fresh");
-      for (const dir of [staleDir, activeDir, freshDir]) {
+      const preparedServerCache = NodePath.join(tmp, "server");
+      for (const dir of [staleDir, activeDir, freshDir, preparedServerCache]) {
         NodeFS.mkdirSync(dir, { recursive: true });
         NodeFS.writeFileSync(NodePath.join(dir, "cache.bin"), "x");
       }
@@ -295,6 +353,12 @@ describe("pruneCompileCacheDirectory & resolveWindowsServiceDir", () => {
       const twoDaysAgoSec = (nowMs - 2 * 24 * 60 * 60 * 1_000) / 1_000;
       NodeFS.utimesSync(NodePath.join(staleDir, "cache.bin"), twentyDaysAgoSec, twentyDaysAgoSec);
       NodeFS.utimesSync(staleDir, twentyDaysAgoSec, twentyDaysAgoSec);
+      NodeFS.utimesSync(
+        NodePath.join(preparedServerCache, "cache.bin"),
+        twentyDaysAgoSec,
+        twentyDaysAgoSec,
+      );
+      NodeFS.utimesSync(preparedServerCache, twentyDaysAgoSec, twentyDaysAgoSec);
       NodeFS.utimesSync(NodePath.join(activeDir, "cache.bin"), twentyDaysAgoSec, twentyDaysAgoSec);
       NodeFS.utimesSync(activeDir, twentyDaysAgoSec, twentyDaysAgoSec);
       NodeFS.utimesSync(NodePath.join(freshDir, "cache.bin"), twoDaysAgoSec, twoDaysAgoSec);
@@ -310,6 +374,7 @@ describe("pruneCompileCacheDirectory & resolveWindowsServiceDir", () => {
       expect(NodeFS.existsSync(staleDir)).toBe(false);
       expect(NodeFS.existsSync(activeDir)).toBe(true);
       expect(NodeFS.existsSync(freshDir)).toBe(true);
+      expect(NodeFS.existsSync(preparedServerCache)).toBe(true);
       expect(NodeFS.readFileSync(NodePath.join(activeDir, ".checode-runtime"), "utf8")).toBe(
         "node",
       );

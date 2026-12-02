@@ -2,7 +2,9 @@
 // @effect-diagnostics globalTimers:off -- Spawn timeout guard for non-Effect CLI probe/extract calls.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import { finished } from "node:stream/promises";
 import { killProcessTreeSync, spawnCli } from "@cheche/shared/SpawnCli";
+import { extractTarGz } from "./Archive.ts";
 import type { LifecycleRuntime, SetupFs, SpawnInput, SpawnResult } from "./Types.ts";
 
 /** Injectable fs surface (writes go strictly under the CheCode data root). */
@@ -51,13 +53,7 @@ export function createNodeFs(): SetupFs {
         return undefined;
       }
     },
-    readBytes: (targetPath) => {
-      try {
-        return NodeFS.readFileSync(targetPath);
-      } catch {
-        return undefined;
-      }
-    },
+    readBytes: (targetPath) => NodeFS.promises.readFile(targetPath),
     mkdir: (targetPath) => NodeFS.mkdirSync(targetPath, { recursive: true }),
     writeFile: (targetPath, data) => NodeFS.writeFileSync(targetPath, data),
     exclusiveCreateFile: (targetPath, data) => {
@@ -80,27 +76,18 @@ export function createNodeFs(): SetupFs {
     },
     writeStream: (targetPath) => {
       const stream = NodeFS.createWriteStream(targetPath, { highWaterMark: 4 * 1024 * 1024 });
-      let failure: Error | undefined;
-      stream.on("error", (error) => {
-        failure = error;
-      });
+      const closed = finished(stream, { cleanup: true });
+      // An open or write error can arrive before the caller reaches end().
+      void closed.catch(() => {});
       return {
         write: (chunk) =>
           new Promise<void>((resolve, reject) => {
-            if (failure !== undefined) {
-              reject(failure);
-              return;
-            }
-            if (stream.write(chunk)) resolve();
-            else stream.once("drain", () => resolve());
+            stream.write(chunk, (error) => (error ? reject(error) : resolve()));
           }),
-        end: () =>
-          new Promise<void>((resolve, reject) => {
-            stream.end(() => {
-              if (failure !== undefined) reject(failure);
-              else resolve();
-            });
-          }),
+        end: () => {
+          stream.end();
+          return closed;
+        },
       };
     },
     fileSize: (targetPath) => {
@@ -176,6 +163,7 @@ export function createNodeRuntime(): LifecycleRuntime {
     fs: createNodeFs(),
     fetch,
     spawn: nodeSpawnAdapter,
+    extractTarGz,
     hashFile: (targetPath, algorithm) =>
       new Promise((resolve, reject) => {
         const hash = NodeCrypto.createHash(algorithm);

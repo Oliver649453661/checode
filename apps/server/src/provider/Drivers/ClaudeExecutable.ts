@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { ProviderDriverKind } from "@cheche/contracts";
-import { claudeHomeBin } from "@cheche/provider-setup/Discovery";
+import { findOffPathProviderExecutable } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { parseCmdShimJsEntry } from "@cheche/shared/SpawnCli";
 import { SpawnExecutableResolution } from "@cheche/shared/shell";
@@ -76,32 +76,16 @@ export const resolveClaudeSdkExecutablePath = Effect.fn("resolveClaudeSdkExecuta
     }
 
     const resolveExecutable = yield* SpawnExecutableResolution;
-    if (platform !== "win32") {
-      if (isDefaultClaude) {
-        const resolvedPosix = yield* Effect.promise(async () =>
-          resolveExecutable("claude", platform, environment),
-        );
-        if (resolvedPosix) return resolvedPosix;
-        const nativePosix = claudeHomeBin(environment, platform);
-        if (nativePosix && isFile(nativePosix)) return nativePosix;
-      }
-      return binaryPath;
-    }
-
+    if (platform !== "win32" && !isDefaultClaude) return binaryPath;
+    const local = { env: environment, platform };
+    const onPath = yield* Effect.promise(async () =>
+      resolveExecutable(isDefaultClaude ? "claude" : binaryPath, platform, environment),
+    );
     const resolved =
-      (yield* Effect.promise(async () => resolveExecutable(binaryPath, platform, environment))) ??
+      onPath ??
+      (isDefaultClaude ? findOffPathProviderExecutable("claude", local, isFile) : undefined) ??
       binaryPath;
-    const extension = NodePath.win32.extname(resolved).toLowerCase();
-    if (!WINDOWS_SHIM_EXTENSIONS.has(extension)) {
-      if (resolved !== binaryPath || isFile(resolved)) {
-        return resolved;
-      }
-      if (isDefaultClaude) {
-        const nativeHome = claudeHomeBin(environment, "win32");
-        if (nativeHome && isFile(nativeHome)) return nativeHome;
-      }
-      return resolved;
-    }
+    if (platform !== "win32" || !isWindowsClaudeLauncherShimPath(resolved)) return resolved;
 
     const shimDirectory = NodePath.win32.dirname(resolved);
     for (const entrySegments of PACKAGE_ENTRY_CANDIDATES) {
@@ -116,8 +100,12 @@ export const resolveClaudeSdkExecutablePath = Effect.fn("resolveClaudeSdkExecuta
       return parsedShimJs;
     }
     if (isDefaultClaude) {
-      const nativeHome = claudeHomeBin(environment, "win32");
-      if (nativeHome && isFile(nativeHome)) return nativeHome;
+      const native = findOffPathProviderExecutable(
+        "claude",
+        local,
+        (candidate) => !isWindowsClaudeLauncherShimPath(candidate) && isFile(candidate),
+      );
+      if (native) return native;
     }
     yield* Effect.logWarning(
       "Claude launcher shim resolved but no known package entry was found next to it; the Claude Agent SDK cannot spawn launcher scripts directly.",
@@ -152,7 +140,11 @@ export const claudeProgramReader = Effect.fn("claudeProgramReader")(function* (
           return await NodeFS.promises.realpath(managed);
         }
       }
-      const resolved = await resolveExecutable(binaryPath, platform, environment);
+      const resolved =
+        (await resolveExecutable(isDefaultClaude ? "claude" : binaryPath, platform, environment)) ??
+        (isDefaultClaude
+          ? findOffPathProviderExecutable("claude", { env: environment, platform })
+          : undefined);
       return resolved === undefined ? undefined : await NodeFS.promises.realpath(resolved);
     } catch {
       return undefined;

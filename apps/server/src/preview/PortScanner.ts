@@ -8,7 +8,6 @@ import {
 } from "@cheche/contracts";
 import { signalProcessGroup } from "@cheche/provider-core/server/processGroup";
 import * as HostProcess from "@cheche/shared/HostProcess";
-import { windowsSystem32Path } from "@cheche/shared/windowsSystem";
 import { isLoopbackHost, LSOF_LOCAL_HOST_TOKENS } from "@cheche/shared/preview";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -27,6 +26,7 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ProcessLauncher from "../process/ProcessLauncher.ts";
+import { makeWindowsProcessNameReader } from "../process/windowsProcessNames.ts";
 import * as WindowsTcpListeners from "../process/windowsTcpListeners.ts";
 import * as ProcessRunner from "../processRunner.ts";
 
@@ -94,12 +94,8 @@ const POLL_INTERVAL = Duration.seconds(3);
 const LSOF_TIMEOUT_MS = 5_000;
 const PROC_FD_WALK_LIMIT = 50_000;
 const SOCKET_OWNER_ATTEMPTS = 3;
-const WINDOWS_LISTENER_TIMEOUT_MS = 5_000;
 const WEB_PROBE_TIMEOUT = Duration.seconds(1);
 const WEB_PROBE_CACHE_TTL_MS = Duration.toMillis(Duration.seconds(15));
-/** Bounds how long a cached Windows image name can outlive its process if Windows reuses the PID. */
-const WINDOWS_PROCESS_NAME_TTL_MS = Duration.toMillis(Duration.seconds(60));
-const WINDOWS_PROCESS_NAME_CONCURRENCY = 4;
 const WEB_PROBE_CONCURRENCY = 16;
 const NAVIGATION_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const PS_TIMEOUT_MS = 5_000;
@@ -291,14 +287,6 @@ const parsePortFromLsofName = (name: string): number | null => {
 
 const exitedWithError = (result: ProcessRunner.ProcessRunOutput): boolean =>
   result.code !== null && result.code !== 0;
-
-const parseTasklistProcessName = (raw: string, pid: number): string | null => {
-  for (const line of raw.split(/\r?\n/g)) {
-    const match = /^"([^"]*)","(\d+)"/.exec(line.trim());
-    if (match && Number(match[2]) === pid) return match[1]!.replace(/\.exe$/i, "") || null;
-  }
-  return null;
-};
 
 const discoveredWindowsListeners = (
   listeners: ReadonlyArray<WindowsTcpListeners.WindowsTcpListener>,
@@ -582,9 +570,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
   const webProbeCacheRef = yield* Ref.make<ReadonlyMap<string, WebProbeCacheEntry>>(new Map());
   const scanSemaphore = yield* Semaphore.make(1);
   const lsofMissingRef = yield* Ref.make(false);
-  const windowsProcessNamesRef = yield* Ref.make<
-    ReadonlyMap<number, { readonly name: string | null; readonly expiresAtMillis: number }>
-  >(new Map());
+  const readWindowsNames = yield* makeWindowsProcessNameReader(processRunner);
   const socketOwnersRef = yield* Ref.make<
     ReadonlyMap<string, { readonly pid: number; readonly processName: string | null }>
   >(new Map());
@@ -872,46 +858,12 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     return { discovered: servers.filter(isOwned), configured } satisfies WebProbeSnapshot;
   });
 
-  // tasklist costs 200-300ms per PID; query visible servers with bounded concurrency and cache names.
   const withWindowsProcessNames = Effect.fn("PortDiscovery.withWindowsProcessNames")(function* (
     snapshot: WebProbeSnapshot,
   ) {
     const servers = [...snapshot.discovered, ...snapshot.configured.values()];
     const pids = new Set(servers.flatMap((server) => (server.pid === null ? [] : [server.pid])));
-    const nowMillis = yield* Clock.currentTimeMillis;
-    const cached = [...(yield* Ref.get(windowsProcessNamesRef))].filter(
-      ([pid, entry]) => pids.has(pid) && entry.expiresAtMillis > nowMillis,
-    );
-    const cachedPids = new Set(cached.map(([pid]) => pid));
-    const expiresAtMillis = nowMillis + WINDOWS_PROCESS_NAME_TTL_MS;
-    const tasklist = windowsSystem32Path(yield* HostProcess.Environment, "tasklist.exe");
-    const fetched = yield* Effect.forEach(
-      [...pids].filter((pid) => !cachedPids.has(pid)),
-      (pid) =>
-        processRunner
-          .run({
-            command: tasklist,
-            args: ["/FO", "CSV", "/NH", "/FI", `PID eq ${pid}`],
-            timeout: Duration.millis(WINDOWS_LISTENER_TIMEOUT_MS),
-            maxOutputBytes: 64 * 1024,
-          })
-          .pipe(
-            Effect.map((result) =>
-              exitedWithError(result)
-                ? []
-                : [
-                    [
-                      pid,
-                      { name: parseTasklistProcessName(result.stdout, pid), expiresAtMillis },
-                    ] as const,
-                  ],
-            ),
-            Effect.orElseSucceed(() => []),
-          ),
-      { concurrency: WINDOWS_PROCESS_NAME_CONCURRENCY },
-    );
-    const names = new Map([...cached, ...fetched.flat()]);
-    yield* Ref.set(windowsProcessNamesRef, names);
+    const names = yield* readWindowsNames(pids);
     const withName = (server: DiscoveredLocalServer): DiscoveredLocalServer =>
       server.pid === null || server.processName !== null
         ? server

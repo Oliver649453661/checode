@@ -1,3 +1,4 @@
+import { MobileSharedReview } from "./MobileSharedReview";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { TextInputWrapper } from "expo-paste-input";
 import type { EnvironmentId, ThreadId } from "@cheche/contracts";
@@ -180,6 +181,15 @@ export function ReviewCommentComposerSheet(props: ReviewCommentComposerSheetProp
           ) : undefined
         }
       >
+        <MobileSharedReview
+          environmentId={environmentId}
+          threadId={threadId}
+          draft={
+            target && commentText.trim() && attachments.length === 0
+              ? reviewCommentComposerDraft(target, commentText).records[0]
+              : undefined
+          }
+        />
         {!target ? (
           <View className="rounded-[22px] border border-border bg-card px-4 py-5">
             <Text className="text-base font-che-bold text-foreground">

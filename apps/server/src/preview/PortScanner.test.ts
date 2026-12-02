@@ -675,6 +675,7 @@ effectIt.effect.each([
 
 effectIt.effect("ignores a partial Windows netstat snapshot when one query exits nonzero", () => {
   let ipv6Fails = true;
+  let nameQueries = 0;
   const requests: string[] = [];
   const fetchFn = ((input: Parameters<typeof globalThis.fetch>[0]) => {
     requests.push(String(input));
@@ -687,15 +688,19 @@ effectIt.effect("ignores a partial Windows netstat snapshot when one query exits
         Layer.succeed(ProcessRunner.ProcessRunner, {
           run: (input) => {
             if (input.command === String.raw`C:\Windows\System32\tasklist.exe`) {
+              nameQueries++;
+              expect(input.args).toEqual(["/FO", "CSV", "/NH"]);
               return Effect.succeed(
-                processOutput('"node.exe","1234","Console","1","50,000 K"\r\n'),
+                processOutput(
+                  '"node.exe","1234","Console","1","50,000 K"\r\n"python.exe","2345","Console","1","80,000 K"\r\n',
+                ),
               );
             }
             const isIpv6 = input.args.includes("tcpv6");
             return Effect.succeed({
               stdout: isIpv6
                 ? ""
-                : "  TCP    127.0.0.1:5173         0.0.0.0:0              LISTENING       1234\r\n",
+                : "  TCP    127.0.0.1:5173         0.0.0.0:0              LISTENING       1234\r\n  TCP    127.0.0.1:8080         0.0.0.0:0              LISTENING       2345\r\n",
               stderr: "",
               code: isIpv6 && ipv6Fails ? ChildProcessSpawner.ExitCode(1) : null,
               timedOut: false,
@@ -718,13 +723,15 @@ effectIt.effect("ignores a partial Windows netstat snapshot when one query exits
     yield* scanner.registerTerminalProcesses({
       threadId: "scanner-thread",
       terminalId: "scanner-terminal",
-      processIds: [1234],
+      processIds: [1234, 2345],
     });
     expect(yield* scanner.scan()).toEqual([]);
     ipv6Fails = false;
     expect(yield* scanner.scan()).toMatchObject([
       { port: 5173, pid: 1234, processName: "node", url: "http://localhost:5173" },
+      { port: 8080, pid: 2345, processName: "python", url: "http://localhost:8080" },
     ]);
+    expect(nameQueries).toBe(1);
     expect(requests).toEqual([]);
   }).pipe(Effect.provide(layer));
 });
@@ -895,8 +902,7 @@ effectIt.effect.each(["linux", "darwin"] as const)(
     const agentPort = 43_124;
     const otherPort = 43_125;
     // The agent CLI has the thread in its environment too; its own port is not a server.
-    const agentListener =
-      `p4242\ncnode\nn127.0.0.1:${agentPort}\n` + `p4300\ncagy\nn127.0.0.1:43126\n`;
+    const agentListener = `p4242\ncnode\nn127.0.0.1:${agentPort}\np4300\ncagy\nn127.0.0.1:43126\n`;
     const otherListener = `p5000\ncpostgres\nn127.0.0.1:${otherPort}\n`;
     let lsofStdout = otherListener;
     let lsofFails = false;

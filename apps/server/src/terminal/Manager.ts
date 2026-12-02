@@ -48,7 +48,6 @@ import { makeKeyedCoalescingWorker } from "@cheche/shared/KeyedCoalescingWorker"
 import * as KeyedLock from "@cheche/shared/KeyedLock";
 import { AgentScope } from "@cheche/shared/AgentScope";
 import { stripAppImageRuntimeEnv } from "@cheche/shared/appImageRuntimeEnv";
-import { applyDataHomeTempEnvironment } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { SpawnExecutableResolution, mergePathEntries } from "@cheche/shared/shell";
 
@@ -197,6 +196,11 @@ export class TerminalManager extends Context.Service<
       input: TerminalOpenInput,
     ) => Effect.Effect<TerminalSessionSnapshot, TerminalError>;
 
+    /** Server-selected executable and argv, kept out of the public terminal.open payload. */
+    readonly openProgram: (
+      input: TerminalOpenInput,
+      program: ShellCandidate,
+    ) => Effect.Effect<TerminalSessionSnapshot, TerminalError>;
     readonly getShell: (input: TerminalObserveInput) => Effect.Effect<string, TerminalError>;
 
     /**
@@ -318,6 +322,7 @@ interface TerminalStartInput {
 }
 
 interface TerminalSessionState {
+  readonly program?: ShellCandidate | undefined;
   threadId: string;
   terminalId: string;
   cwd: string;
@@ -1809,7 +1814,6 @@ interface TerminalManagerOptions {
   ptyAdapter: PtyAdapter.PtyAdapter["Service"];
   shellResolver?: () => string;
   env?: NodeJS.ProcessEnv;
-  baseDir?: string;
   managedProviderShimsDir?: string;
   managedBinaryCacheDir?: string;
   managedBinaryToolsDir?: string;
@@ -1911,7 +1915,6 @@ export const make = Effect.fn("TerminalManager.make")(function* (
         (cause) => new TerminalSubprocessCheckError({ cause, command: "resource-monitor" }),
       ),
     ),
-    baseDir,
     managedProviderShimsDir: path.join(baseDir, "providers", "shims"),
     managedBinaryCacheDir: providerStatusCacheDir,
     managedBinaryToolsDir: path.join(baseDir, "tools"),
@@ -3052,15 +3055,17 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       increment(terminalSessionsTotal, { lifecycle: eventType }).pipe(
         Effect.andThen(
           Effect.gen(function* () {
-            const shellCandidates = yield* resolveShellCandidates(
-              shellResolver,
-              platform,
-              baseEnv,
-              session.runtimeEnv?.CHECODE_TERMINAL_SHELL ?? baseEnv.CHECODE_TERMINAL_SHELL,
-            ).pipe(
-              Effect.provideService(FileSystem.FileSystem, fileSystem),
-              withShellPreparationTimeout,
-            );
+            const shellCandidates = session.program
+              ? [session.program]
+              : yield* resolveShellCandidates(
+                  shellResolver,
+                  platform,
+                  baseEnv,
+                  session.runtimeEnv?.CHECODE_TERMINAL_SHELL ?? baseEnv.CHECODE_TERMINAL_SHELL,
+                ).pipe(
+                  Effect.provideService(FileSystem.FileSystem, fileSystem),
+                  withShellPreparationTimeout,
+                );
             const terminalEnv = createTerminalSpawnEnv(
               baseEnv,
               session.runtimeEnv,
@@ -3068,14 +3073,6 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
               yield* HostProcess.HomeDirectory,
               session.threadId,
             );
-            if (options.baseDir !== undefined) {
-              if (platform === "win32") {
-                Object.assign(
-                  terminalEnv,
-                  applyDataHomeTempEnvironment(options.baseDir, terminalEnv),
-                );
-              }
-            }
             if (options.managedProviderShimsDir !== undefined) {
               const hasShims = yield* fileSystem
                 .exists(options.managedProviderShimsDir)
@@ -3498,6 +3495,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
   const openWithWorkspaceLease = Effect.fn("terminal.openLocked")(function* (
     requestedInput: TerminalOpenInput,
+    program?: ShellCandidate,
   ) {
     const terminalId = requestedInput.terminalId;
     yield* assertValidCwd(requestedInput.cwd);
@@ -3518,6 +3516,19 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           if (canEvictSession(session)) yield* evictInactiveSessionsIfNeeded();
         }),
     );
+    if (!program && terminalId.startsWith("che-codex-fork-")) {
+      if (existing?.program) return existing;
+      return yield* new TerminalSessionLookupError({ threadId: input.threadId, terminalId });
+    }
+    if (
+      program &&
+      existing &&
+      (existing.program?.shell !== program.shell ||
+        (existing.program.args?.length ?? 0) !== (program.args?.length ?? 0) ||
+        existing.program.args?.some((arg, index) => arg !== program.args?.[index]))
+    ) {
+      return yield* new TerminalSessionLookupError({ threadId: input.threadId, terminalId });
+    }
     if (!existing) {
       yield* flushPersist(input.threadId, terminalId);
       const inherited = yield* readHistory(input.threadId, terminalId);
@@ -3533,6 +3544,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       const cols = input.cols ?? DEFAULT_OPEN_COLS;
       const rows = input.rows ?? DEFAULT_OPEN_ROWS;
       const session: TerminalSessionState = {
+        program,
         threadId: input.threadId,
         terminalId,
         cwd: input.cwd,
@@ -3644,10 +3656,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return liveSession;
   });
 
-  const openLocked = (input: TerminalOpenInput, supportsSnapshotSequenceState?: boolean) =>
+  const openLocked = (
+    input: TerminalOpenInput,
+    supportsSnapshotSequenceState?: boolean,
+    program?: ShellCandidate,
+  ) =>
     withWorkspaceLease(
       path.resolve(input.worktreePath ?? input.cwd),
-      openWithWorkspaceLease(input).pipe(
+      openWithWorkspaceLease(input, program).pipe(
         Effect.scoped,
         Effect.map((session) => snapshot(session, supportsSnapshotSequenceState)),
       ),
@@ -3659,6 +3675,15 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       resolveLaunchInputEnvironment(input).pipe(Effect.flatMap(openLocked)),
     );
 
+  const openProgram = Effect.fn("terminal.openProgram")(
+    (input: TerminalOpenInput, program: ShellCandidate) =>
+      withThreadLock(
+        input.threadId,
+        resolveLaunchInputEnvironment(input).pipe(
+          Effect.flatMap((resolved) => openLocked(resolved, undefined, program)),
+        ),
+      ),
+  );
   const getShell = Effect.fn("terminal.getShell")(function* (input: TerminalObserveInput) {
     const session = yield* requireSession(input.threadId, input.terminalId);
     if (session.status !== "running" || session.shell === null) {
@@ -4333,6 +4358,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
   return TerminalManager.of({
     open,
+    openProgram,
     getShell,
     attachStream,
     attachOutputStream,

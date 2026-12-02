@@ -25,6 +25,7 @@ import {
   createAtomCommandScheduler,
   createEnvironmentCommand,
   createEnvironmentRpcCommand,
+  createEnvironmentRpcQueryAtomFamily,
   environmentConnectionAtom,
 } from "./runtime.ts";
 import { waitForTitleRegenerationOutcome } from "./threadTitleRegeneration.ts";
@@ -631,6 +632,19 @@ export function createThreadEnvironmentAtoms<R, E>(
       ),
   };
   return {
+    registerFanout: createEnvironmentRpcCommand(runtime, {
+      label: "fanout:register",
+      tag: WS_METHODS.fanoutRegister,
+    }),
+    recordFanoutFailure: createEnvironmentRpcCommand(runtime, {
+      label: "fanout:failure",
+      tag: WS_METHODS.fanoutRecordFailure,
+    }),
+    fanoutResults: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "fanout:results",
+      tag: WS_METHODS.fanoutResults,
+      staleTimeMs: 0,
+    }),
     ...commands,
     regenerateTitle,
     rowActionsAtom,

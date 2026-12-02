@@ -1393,6 +1393,33 @@ export const StorageCleanupReport = Schema.Struct({
 });
 export type StorageCleanupReport = typeof StorageCleanupReport.Type;
 
+export const WorktreeCleanupCandidate = Schema.Struct({
+  id: Schema.String,
+  threadId: Schema.NullOr(ThreadId),
+  path: Schema.String,
+  projectPath: Schema.NullOr(Schema.String),
+  branch: Schema.NullOr(Schema.String),
+  bytes: Schema.NullOr(Schema.Number),
+  eligible: Schema.Boolean,
+  reason: Schema.String,
+});
+export type WorktreeCleanupCandidate = typeof WorktreeCleanupCandidate.Type;
+export const WorktreeCleanupPreview = Schema.Struct({
+  planId: Schema.String,
+  candidates: Schema.Array(WorktreeCleanupCandidate),
+});
+export type WorktreeCleanupPreview = typeof WorktreeCleanupPreview.Type;
+export const ApplyWorktreeCleanup = Schema.Struct({
+  planId: Schema.String,
+  candidateIds: Schema.Array(Schema.String).check(Schema.isMinLength(1), Schema.isMaxLength(512)),
+});
+export type ApplyWorktreeCleanup = typeof ApplyWorktreeCleanup.Type;
+export const WorktreeCleanupResult = Schema.Struct({
+  status: Schema.Literals(["completed", "expired", "invalid-selection"]),
+  entries: Schema.Array(StorageCleanupReportEntry),
+});
+export type WorktreeCleanupResult = typeof WorktreeCleanupResult.Type;
+
 export const StorageCleanupSettings = Schema.Struct({
   worktreeKeepWhen: WorktreeKeepWhen.pipe(
     Schema.withDecodingDefault(Effect.succeed("uncommitted-changes")),

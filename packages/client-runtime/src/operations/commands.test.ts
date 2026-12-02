@@ -45,6 +45,7 @@ import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
 import {
   archiveThread,
+  forkSideChat,
   interruptThreadTurn,
   promoteQueuedRun,
   revertThreadCheckpoint,
@@ -485,6 +486,36 @@ describe("V2 environment commands", () => {
         ["message.dispatch", "command-lost-ack"],
       ]);
       expect(Exit.isSuccess(exit)).toBe(true);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("resumes a side-chat fork with the same command and target after a lost receipt", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      const healthy = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+      yield* SubscriptionRef.set(
+        supervisor.session,
+        Option.some({
+          ...healthy,
+          client: {
+            ...healthy.client,
+            [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
+              Effect.gen(function* () {
+                commands.push(command);
+                yield* SubscriptionRef.set(supervisor.session, Option.some(healthy));
+                return yield* Effect.interrupt;
+              }),
+          } as unknown as WsRpcProtocolClient,
+        }),
+      );
+      const targetThreadId = ThreadId.make("side-chat");
+      yield* forkSideChat({ sourceThreadId: v2ThreadId, targetThreadId }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      );
+      expect(commands).toHaveLength(2);
+      expect(commands[0]).toMatchObject({ type: "thread.fork", targetThreadId });
+      expect(commands[1]).toEqual(commands[0]);
     }).pipe(Effect.provide(layerTestRandom)),
   );
 

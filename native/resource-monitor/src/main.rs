@@ -848,6 +848,10 @@ mod windows_processes {
 
     /// Seconds since the Unix epoch, computed as sysinfo's `Process::start_time` is.
     pub fn start_time(pid: u32) -> Option<u64> {
+        start_time_millis(pid).map(|millis| millis / 1000)
+    }
+
+    pub fn start_time_millis(pid: u32) -> Option<u64> {
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
         let mut creation = FILETIME::default();
         let mut exit = FILETIME::default();
@@ -858,7 +862,7 @@ mod windows_processes {
         let _ = unsafe { CloseHandle(handle) };
         times.ok()?;
         let ticks = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
-        (ticks / 10_000_000).checked_sub(11_644_473_600)
+        (ticks / 10_000).checked_sub(11_644_473_600_000)
     }
 }
 
@@ -1136,7 +1140,23 @@ fn write_history(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn write_process_names() -> io::Result<()> {
+    let requested: HashSet<u32> = serde_json::from_reader(io::stdin().lock())?;
+    let rows: Vec<_> = windows_processes::list()
+        .into_iter()
+        .filter(|row| requested.contains(&row.pid))
+        .map(|row| (row.pid, row.name, windows_processes::start_time_millis(row.pid)))
+        .collect();
+    serde_json::to_writer(io::stdout().lock(), &rows)?;
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
+    #[cfg(target_os = "windows")]
+    if std::env::args().nth(1).as_deref() == Some("--process-names") {
+        return write_process_names();
+    }
     let mut writer = BufWriter::new(io::stdout().lock());
     write_event(
         &mut writer,

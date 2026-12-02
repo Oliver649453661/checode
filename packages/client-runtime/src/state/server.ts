@@ -1570,6 +1570,14 @@ export function createServerEnvironmentAtoms<R, E>(
 
   return {
     configValueAtom,
+    previewWorktreeCleanup: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:preview-worktree-cleanup",
+      tag: WS_METHODS.serverPreviewWorktreeCleanup,
+    }),
+    applyWorktreeCleanup: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:apply-worktree-cleanup",
+      tag: WS_METHODS.serverApplyWorktreeCleanup,
+    }),
     runStorageCleanup: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:run-storage-cleanup",
       tag: WS_METHODS.serverRunStorageCleanup,

@@ -1,3 +1,4 @@
+import { recordFanoutBases } from "./FanoutGroups.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -33,6 +34,8 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { isFanoutMemberThreadId } from "@cheche/contracts";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -294,6 +297,7 @@ function failureDetail(error: unknown): string {
 }
 
 const make = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
   const projects = yield* ProjectService.ProjectService;
   const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const cloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
@@ -949,6 +953,14 @@ const make = Effect.gen(function* () {
         branch = worktree.refName;
         createdWorktreePath = worktreePath;
         createdBranch = branch;
+        if (isFanoutMemberThreadId(threadId)) {
+          const comparisonFolder = yield* taskFolders
+            .find(worktreePath)
+            .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+          yield* recordFanoutBases(sql, threadId, worktreePath, comparisonFolder, (cwd) =>
+            git.resolveCommit({ cwd, revision: "HEAD" }),
+          ).pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+        }
         yield* setupTracker.update(threadId, (snapshot) => ({
           ...snapshot,
           worktreePath,

@@ -26,6 +26,8 @@ Open files from agent file links, the file picker, or the Diff pane to read or e
 
 Select lines in any diff or workspace file to leave a review comment. Comments attach to your composer as inline context chips so you can collect feedback across multiple files and send it to the agent in one message.
 
+**Share review notes** opens a review list shared by devices on the same environment. Add local draft notes, select the ones to deliver, and choose an accessible thread in the same project and worktree. The receiver gets one message with the original line selections. Edits made on another device after capture remain pending. On mobile, open **Worktree review notes** in the review comment sheet to save, edit or deliver a selection.
+
 ## Diff settings
 
 Configure defaults in **Settings → Diffs & pull requests**:

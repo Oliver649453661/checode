@@ -368,12 +368,20 @@ export const discoverFolders = Effect.fn("WorkspaceFolders.discover")(function* 
  * found ones give way when both do not fit.
  */
 export const mergeProjectFolders = (
+  path: Path.Path,
   discovered: ReadonlyArray<ProjectTrackedFolder>,
   trackedFolders: ReadonlyArray<ProjectTrackedFolder>,
 ): ReadonlyArray<ProjectTrackedFolder> => {
-  const found = new Set(discovered.map((folder) => folder.path));
+  const key = (folder: ProjectTrackedFolder) =>
+    path.sep === "\\" ? path.resolve(folder.path).toLowerCase() : folder.path;
+  const seen = new Set(discovered.map(key));
   const added = trackedFolders
-    .filter((folder) => folder.discovered !== true && !found.has(folder.path))
+    .filter((folder) => {
+      const id = key(folder);
+      if (folder.discovered || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    })
     .slice(0, PROJECT_TRACKED_FOLDERS_MAX);
   return [...discovered.slice(0, PROJECT_TRACKED_FOLDERS_MAX - added.length), ...added];
 };
@@ -390,7 +398,11 @@ export const projectFolders = Effect.fn("WorkspaceFolders.projectFolders")(funct
   never,
   FileSystem.FileSystem | Path.Path
 > {
-  return mergeProjectFolders(yield* discoverFolders(project.workspaceRoot), project.trackedFolders);
+  return mergeProjectFolders(
+    yield* Path.Path,
+    yield* discoverFolders(project.workspaceRoot),
+    project.trackedFolders,
+  );
 });
 
 /** Whether two tracked lists name the same folders in the same order. */

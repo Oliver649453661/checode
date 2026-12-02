@@ -7,7 +7,6 @@ import {
   DESKTOP_READINESS_PROOF_PATH,
   isValidDesktopReadinessProof,
 } from "@cheche/shared/desktopReadinessProof";
-import { applyDataHomeTempEnvironment, isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -578,9 +577,6 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       cwd: environment.backendCwd,
       env: {
         ...backendChildEnvPatch(),
-        ...(environment.platform === "win32" && isNonSystemWindowsDrivePath(environment.baseDir)
-          ? applyDataHomeTempEnvironment(environment.baseDir, {})
-          : {}),
         ELECTRON_RUN_AS_NODE: "1",
         CHECODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         CHECODE_CLI_PATH: Option.getOrUndefined(input.cliPath),

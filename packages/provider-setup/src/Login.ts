@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeCrypto from "node:crypto";
-import * as NodePath from "node:path";
+import { pathForRoot as pathFor } from "@cheche/shared/NodePath";
 import type { CliRecipe, Launch } from "./Recipes.ts";
 import { parseVersionOutput } from "./Versions.ts";
 import {
@@ -9,9 +9,6 @@ import {
   type ProfileDirs,
   type SpawnResult,
 } from "./Types.ts";
-
-const pathFor = (target: string): typeof NodePath.posix =>
-  /^[A-Za-z]:\\/.test(target) || target.startsWith("\\\\") ? NodePath.win32 : NodePath;
 
 export function profileDirs(providersRoot: string, cliId: string, instanceId: string): ProfileDirs {
   const p = pathFor(providersRoot);

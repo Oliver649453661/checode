@@ -106,6 +106,12 @@ so read its long tasks, not its input task.
 spread and writes a floor per metric, and which are too noisy to gate on; pass it to `compare` or
 `ab` with `--floors`. Calibrate per machine; without floors, defaults apply.
 
+## Mixed foreground interaction
+
+Run `vp run report:client mixed --streams 2 --samples 16 --out mixed.json`. Pass `--browser <absolute Chromium executable>` to use an installed Chrome or Edge, and `--skip-build` to measure an existing production bundle. Increasing `--streams` up to 25 starts that many replay conversations and streaming PTYs. Each background page shows its own conversation and terminal, while a fresh foreground page measures navigation, switching, typing and sending. The fixture keeps its home under the checkout's ignored `node_modules/.cache/client-metrics`.
+
+A run reports the server-ready time separately from the fresh renderer's time to editable input. Composer and terminal echo include sample counts, P95, P99 and missing samples. Local message visibility, the successful dispatch receipt and the first visible assistant text are separate clocks. A background stream counts only if its painted terminal marker or rendered replay text advanced during measurement. Missing evidence makes the result invalid and the command exits unsuccessfully. Compare checkouts on the same machine with the same browser, stream count and sample count. For a positive control, pass `--replay-delay-ms 800` to delay only the measured replay reply, or `--input-stall-ms 80` to inject a foreground input stall. Both default to zero.
+
 ## Mobile switch metrics
 
 `mobile:metrics` is the mobile counterpart of `report:client`, built on [mobile:behavior](../../scripts/mobile-behavior/README.md)'s stack: a

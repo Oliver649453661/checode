@@ -43,7 +43,7 @@ import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
 import * as DesktopWslBackend from "../wsl/DesktopWslBackend.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
-import { applyDataHomeTempEnvironment, isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
+import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { msg } from "gt-i18n";
 import { m } from "../i18n/messages.ts";
@@ -412,7 +412,6 @@ const startup = Effect.gen(function* () {
     yield* electronApp.setPath("temp", tmpDir);
     yield* electronApp.setPath("logs", environment.logDir);
     yield* electronApp.setPath("crashDumps", crashDir);
-    applyDataHomeTempEnvironment(environment.baseDir, process.env);
   }
   yield* logStartupInfo("runtime logging configured", { logDir: environment.logDir });
   yield* desktopSettings.load;

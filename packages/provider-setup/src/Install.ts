@@ -3,8 +3,9 @@
 // @effect-diagnostics globalTimers:off -- Bounded lock retry sleep in plain Promise setup helpers.
 import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
-import * as NodeZlib from "node:zlib";
+import { pathForRoot as pathFor } from "@cheche/shared/NodePath";
+import { isWindowsAbsolutePath as isWindowsStylePath } from "@cheche/shared/path";
+import { MAX_ARCHIVE_ENTRIES, validateArchiveEntryPath } from "./Archive.ts";
 import type { CliRecipe } from "./Recipes.ts";
 import { resolveLatest } from "./Releases.ts";
 import { LifecycleError, type InstallRecord, type LifecycleRuntime } from "./Types.ts";
@@ -15,16 +16,9 @@ const LOCK_UNKNOWN_PID_STALE_MS = 30 * 60_000;
 const LOCK_CORRUPT_GRACE_MS = 2_000;
 const LOCK_POLL_MS = 25;
 const EXTRACTION_SIZE_MULTIPLIER = 8;
-const MAX_ARCHIVE_ENTRIES = 10_000;
 
 // oxlint-disable-next-line checode/no-global-process-runtime -- Default host platform when caller omits explicit platform.
 const hostPlatform = (): NodeJS.Platform => NodeOS.platform();
-
-const isWindowsStylePath = (target: string): boolean =>
-  /^[A-Za-z]:[\\/]/.test(target) || target.startsWith("\\\\");
-
-const pathFor = (target: string): typeof NodePath.posix =>
-  isWindowsStylePath(target) ? NodePath.win32 : NodePath;
 
 export interface SetupDirs {
   /** In-app providers root: `<baseDir>/providers` (e.g. `D:\Checode\providers`). */
@@ -152,18 +146,20 @@ async function withProviderLock<T>(
     readonly signal?: AbortSignal | undefined;
     readonly isPidAlive?: ((pid: number) => boolean) | undefined;
     readonly now?: (() => number) | undefined;
+    readonly onBusy?: () => T;
   },
 ): Promise<T> {
   const signal = options?.signal;
   const checkAlive = options?.isPidAlive ?? isProcessAlive;
   const nowFn = options?.now ?? Date.now;
   const p = pathFor(lockFilePath);
-  const previous = inProcessLocks.get(lockFilePath) ?? Promise.resolve();
+  const previous = inProcessLocks.get(lockFilePath);
+  if (previous && options?.onBusy) return options.onBusy();
   let releaseInProcess!: () => void;
   const currentGate = new Promise<void>((resolve) => {
     releaseInProcess = resolve;
   });
-  const chained = previous.then(() => currentGate);
+  const chained = previous ? previous.then(() => currentGate) : currentGate;
   inProcessLocks.set(lockFilePath, chained);
 
   await previous;
@@ -215,6 +211,7 @@ async function withProviderLock<T>(
             }
           }
         }
+        if (options?.onBusy) return options.onBusy();
         if (nowFn() >= deadline) {
           throw new LifecycleError(
             "verify",
@@ -411,12 +408,12 @@ function readTransactionJournal(
  * - `records-committed` with valid binary -> rolls forward (ensures shim, removes `.rollback` & `.staging`).
  * - `prepared` / `target-swapped` (or missing binary) -> rolls back (restores `.rollback -> targetDir` and `setup.json`).
  */
-function recoverProviderTransactionSync(
+async function recoverProviderTransaction(
   runtime: LifecycleRuntime,
   dirs: SetupDirs,
   cliId: string,
   options?: { readonly isPidAlive?: ((pid: number) => boolean) | undefined },
-): boolean {
+): Promise<boolean> {
   const journalFile = transactionJournalPath(dirs, cliId);
   const txn = readTransactionJournal(runtime, dirs, cliId);
   if (txn === undefined) {
@@ -454,74 +451,100 @@ function recoverProviderTransactionSync(
     runtime.fs.remove(txn.targetDir);
   }
 
-  const records = readInstallRecords(runtime, dirs);
   if (txn.previousRecord === null) {
-    delete records[cliId];
     removeInAppShimByName(runtime, dirs, txn.commandName);
   } else {
-    records[cliId] = txn.previousRecord;
     const restoredRoot = versionDir(dirs, cliId, txn.previousRecord.version);
     const restoredExe = findFirstBinaryCandidate(restoredRoot, txn.binaryCandidates, runtime);
     if (restoredExe !== undefined) {
       writeInAppShimByName(runtime, dirs, txn.commandName, restoredExe);
     }
   }
-  writeInstallRecordsAtomically(runtime, dirs, records);
+  await mutateInstallRecords(runtime, dirs, (records) => {
+    if (txn.previousRecord === null) delete records[cliId];
+    else records[cliId] = txn.previousRecord;
+  });
   runtime.fs.remove(txn.stagingDir);
   runtime.fs.remove(journalFile);
   return true;
 }
 
-/**
- * Recovers interrupted install journals first, then sweeps abandoned `.staging-*` directories.
- * Orphan `.rollback-*` directories from dead processes are restored if their `<ver>` directory is missing,
- * never blindly deleted before verifying `<ver>` exists.
- */
-export function sweepStaleProviderStaging(
+interface StaleInstallFile {
+  readonly path: string;
+  readonly restoreTo?: string;
+}
+
+function abandonedInstallFiles(
+  runtime: LifecycleRuntime,
+  dirs: SetupDirs,
+  cliId: string,
+  isAlive: (pid: number) => boolean,
+): StaleInstallFile[] {
+  const p = pathFor(dirs.providersRoot);
+  const root = binDir(dirs, cliId);
+  const stale: StaleInstallFile[] = [];
+  const abandoned = (pid: string) => Number(pid) !== process.pid && !isAlive(Number(pid));
+  for (const dir of [root, p.join(root, "versions")]) {
+    for (const name of runtime.fs.readDir(dir)) {
+      const stagingPid = /^\.staging-.+?-(\d+)(?:-[a-zA-Z0-9]+)?$/.exec(name)?.[1];
+      if (stagingPid && abandoned(stagingPid)) stale.push({ path: p.join(dir, name) });
+      const rollback = /^(.+)\.rollback-(\d+)(?:-[a-zA-Z0-9]+)?$/.exec(name);
+      if (rollback?.[1] && rollback[2] && abandoned(rollback[2])) {
+        stale.push({ path: p.join(dir, name), restoreTo: p.join(dir, rollback[1]) });
+      }
+    }
+  }
+  const tmp = p.join(dirs.providersRoot, "tmp");
+  for (const name of runtime.fs.readDir(tmp)) {
+    if (!name.startsWith(cliId + "-")) continue;
+    const pid = /-(\d+)-[a-f0-9]{8}\.(?:tar\.gz|zip|msi)$/i.exec(name)?.[1];
+    if (pid && abandoned(pid)) {
+      const file = p.join(tmp, name);
+      if (runtime.fs.isFile(file)) stale.push({ path: file });
+    }
+  }
+  return stale;
+}
+
+async function sweepUnderProviderLock(
+  runtime: LifecycleRuntime,
+  dirs: SetupDirs,
+  cliId: string,
+  isAlive = isProcessAlive,
+): Promise<number> {
+  const recovered = await recoverProviderTransaction(runtime, dirs, cliId, { isPidAlive: isAlive });
+  const stale = abandonedInstallFiles(runtime, dirs, cliId, isAlive);
+  for (const file of stale) {
+    if (file.restoreTo && !directoryExists(runtime, file.restoreTo)) {
+      if (runtime.fs.rename) runtime.fs.rename(file.path, file.restoreTo);
+      else {
+        copyTreeFallback(file.path, file.restoreTo, runtime);
+        runtime.fs.remove(file.path);
+      }
+    } else {
+      runtime.fs.remove(file.path);
+    }
+  }
+  return Number(recovered) + stale.length;
+}
+
+/** A status read only takes the provider lock if an earlier process left work to recover. */
+export async function sweepStaleProviderStaging(
   runtime: LifecycleRuntime,
   dirs: SetupDirs,
   cliId: string,
   options?: { readonly isPidAlive?: ((pid: number) => boolean) | undefined },
-): number {
-  const checkAlive = options?.isPidAlive ?? isProcessAlive;
-  let swept = 0;
-  if (recoverProviderTransactionSync(runtime, dirs, cliId, { isPidAlive: checkAlive })) {
-    swept += 1;
-  }
-  const p = pathFor(dirs.providersRoot);
-  const providerRoot = binDir(dirs, cliId);
-  for (const dirToScan of [providerRoot, p.join(providerRoot, "versions")]) {
-    for (const entry of runtime.fs.readDir(dirToScan)) {
-      const stagingMatch = /^\.staging-.+-(\d+)(?:-[a-zA-Z0-9]+)?$/.exec(entry);
-      if (stagingMatch?.[1] !== undefined) {
-        const ownerPid = Number(stagingMatch[1]);
-        if (ownerPid === process.pid || checkAlive(ownerPid)) continue;
-        runtime.fs.remove(p.join(dirToScan, entry));
-        swept += 1;
-        continue;
-      }
-      const rollbackMatch = /^(.+)\.rollback-(\d+)(?:-[a-zA-Z0-9]+)?$/.exec(entry);
-      if (rollbackMatch?.[1] !== undefined && rollbackMatch[2] !== undefined) {
-        const versionSegment = rollbackMatch[1];
-        const ownerPid = Number(rollbackMatch[2]);
-        if (ownerPid === process.pid || checkAlive(ownerPid)) continue;
-        const fullRollback = p.join(dirToScan, entry);
-        const canonicalTarget = p.join(dirToScan, versionSegment);
-        if (!directoryExists(runtime, canonicalTarget)) {
-          if (runtime.fs.rename) {
-            runtime.fs.rename(fullRollback, canonicalTarget);
-          } else {
-            copyTreeFallback(fullRollback, canonicalTarget, runtime);
-            runtime.fs.remove(fullRollback);
-          }
-        } else {
-          runtime.fs.remove(fullRollback);
-        }
-        swept += 1;
-      }
-    }
-  }
-  return swept;
+): Promise<number> {
+  const isAlive = options?.isPidAlive ?? isProcessAlive;
+  const txn = readTransactionJournal(runtime, dirs, cliId);
+  const abandonedTxn = txn && txn.pid !== process.pid && !isAlive(txn.pid);
+  if (!abandonedTxn && abandonedInstallFiles(runtime, dirs, cliId, isAlive).length === 0) return 0;
+  return withProviderLock(
+    runtime,
+    providerLockPath(dirs, cliId),
+    () => sweepUnderProviderLock(runtime, dirs, cliId, isAlive),
+    { isPidAlive: isAlive, onBusy: () => 0 },
+  );
 }
 
 function effectiveBinaryPath(recipe: CliRecipe, platform: NodeJS.Platform): string {
@@ -551,7 +574,7 @@ export function installedExecutable(
 
 function normalizeComparablePath(target: string): string {
   const win = isWindowsStylePath(target);
-  const resolved = (win ? NodePath.win32 : NodePath).resolve(target);
+  const resolved = pathFor(target).resolve(target);
   return win ? resolved.toLowerCase() : resolved;
 }
 
@@ -593,7 +616,7 @@ export async function removeRecipeInstallation(
     providerLockPath(dirs, recipe.id),
     async () => {
       assertNotProtectedManagedBinary(dirs, recipe, options?.protectedBinaryPaths);
-      sweepStaleProviderStaging(runtime, dirs, recipe.id);
+      await sweepUnderProviderLock(runtime, dirs, recipe.id);
       await mutateInstallRecords(runtime, dirs, (records) => {
         delete records[recipe.id];
       });
@@ -650,128 +673,13 @@ async function downloadCapped(
       await writer.write(chunk);
     }
   } catch (err) {
+    await writer.end().catch(() => undefined);
     if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
       throw new LifecycleError("cancelled", "Download cancelled.");
     }
     throw err;
-  } finally {
-    await writer.end().catch(() => undefined);
   }
-}
-
-function validateArchiveEntryPath(rawEntryName: string): void {
-  if (rawEntryName.length === 0 || rawEntryName.includes("\0")) {
-    throw new LifecycleError("verify", "Archive contains empty or NUL-byte entry path.");
-  }
-  const normalized = rawEntryName.replace(/\\/g, "/");
-  if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
-    throw new LifecycleError("verify", `Refusing absolute path in archive: ${rawEntryName}`);
-  }
-  const segments = normalized.split("/");
-  for (const segment of segments) {
-    if (segment === "..") {
-      throw new LifecycleError("verify", `Refusing path traversal in archive: ${rawEntryName}`);
-    }
-  }
-  if (segments.length > 32) {
-    throw new LifecycleError(
-      "verify",
-      `Archive directory nesting exceeds safety limit: ${rawEntryName}`,
-    );
-  }
-}
-
-function parseOctalField(buf: Uint8Array, offset: number, length: number): number {
-  let raw = "";
-  for (let i = offset; i < offset + length; i += 1) {
-    const byte = buf[i]!;
-    if (byte === 0) break;
-    raw += String.fromCharCode(byte);
-  }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return 0;
-  const parsed = Number.parseInt(trimmed, 8);
-  if (!Number.isFinite(parsed) || parsed < 0) {
-    throw new LifecycleError("verify", `Malformed octal header field in tar archive: ${trimmed}`);
-  }
-  return parsed;
-}
-
-function readTarNullTerminatedString(buf: Uint8Array, offset: number, length: number): string {
-  let end = offset;
-  while (end < offset + length && buf[end] !== 0) end += 1;
-  return Buffer.from(buf.subarray(offset, end)).toString("utf8");
-}
-
-function inspectTarBytes(tarBytes: Uint8Array, maxExtractedBytes: number): void {
-  let offset = 0;
-  let totalBytes = 0;
-  let entries = 0;
-  let pendingLongName: string | undefined;
-
-  while (offset + 512 <= tarBytes.length) {
-    const header = tarBytes.subarray(offset, offset + 512);
-    let allZero = true;
-    for (let i = 0; i < 512; i += 1) {
-      if (header[i] !== 0) {
-        allZero = false;
-        break;
-      }
-    }
-    if (allZero) break;
-
-    entries += 1;
-    if (entries > MAX_ARCHIVE_ENTRIES) {
-      throw new LifecycleError(
-        "verify",
-        `Archive entry count exceeds safety limit (${MAX_ARCHIVE_ENTRIES}).`,
-      );
-    }
-
-    const namePart = readTarNullTerminatedString(header, 0, 100);
-    const prefixPart = readTarNullTerminatedString(header, 345, 155);
-    const entrySize = parseOctalField(header, 124, 12);
-    const typeFlagByte = header[156]!;
-    const typeFlag = typeFlagByte === 0 ? "0" : String.fromCharCode(typeFlagByte);
-
-    offset += 512;
-    const paddedDataBytes = Math.ceil(entrySize / 512) * 512;
-    if (offset + paddedDataBytes > tarBytes.length) {
-      throw new LifecycleError("verify", "Truncated tar archive stream.");
-    }
-
-    if (typeFlag === "L") {
-      pendingLongName = readTarNullTerminatedString(tarBytes, offset, entrySize);
-      offset += paddedDataBytes;
-      continue;
-    }
-    if (typeFlag === "x" || typeFlag === "g") {
-      offset += paddedDataBytes;
-      continue;
-    }
-
-    const entryName =
-      pendingLongName ?? (prefixPart.length > 0 ? `${prefixPart}/${namePart}` : namePart);
-    pendingLongName = undefined;
-
-    validateArchiveEntryPath(entryName);
-
-    if (typeFlag !== "0" && typeFlag !== "5") {
-      throw new LifecycleError(
-        "verify",
-        `Refusing unsafe tar entry type "${typeFlag}" (links/devices forbidden): ${entryName}`,
-      );
-    }
-
-    totalBytes += entrySize;
-    if (totalBytes > maxExtractedBytes) {
-      throw new LifecycleError(
-        "verify",
-        `Archive declared uncompressed size (${totalBytes} bytes) exceeds cap (${maxExtractedBytes} bytes).`,
-      );
-    }
-    offset += paddedDataBytes;
-  }
+  await writer.end();
 }
 
 function inspectZipBytes(zipBytes: Uint8Array, maxExtractedBytes: number): void {
@@ -845,45 +753,6 @@ function inspectZipBytes(zipBytes: Uint8Array, maxExtractedBytes: number): void 
   }
 }
 
-/**
- * Layer-1 pre-extraction archive inspection: validates headers, path traversal, symlinks,
- * entry counts, and decompression-bomb byte caps BEFORE invoking `tar` / `unzip` / `Expand-Archive`.
- */
-function inspectArchiveBeforeExtract(
-  archiveKind: CliRecipe["archive"],
-  archivePath: string,
-  runtime: LifecycleRuntime,
-  maxExtractedBytes: number,
-): void {
-  if (archiveKind !== "tar-gz" && archiveKind !== "zip") {
-    return;
-  }
-  const rawBytes = runtime.fs.readBytes?.(archivePath);
-  if (rawBytes === undefined) {
-    return;
-  }
-  if (archiveKind === "tar-gz") {
-    let tarBytes: Uint8Array;
-    try {
-      tarBytes = NodeZlib.gunzipSync(rawBytes, {
-        maxOutputLength: maxExtractedBytes + 1024 * 1024,
-      });
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      if (code === "ERR_BUFFER_TOO_LARGE") {
-        throw new LifecycleError(
-          "verify",
-          `Gzip stream exceeds uncompressed size cap (${maxExtractedBytes} bytes) before extraction.`,
-        );
-      }
-      throw new LifecycleError("verify", "Invalid or corrupt tar.gz archive stream.");
-    }
-    inspectTarBytes(tarBytes, maxExtractedBytes);
-    return;
-  }
-  inspectZipBytes(rawBytes, maxExtractedBytes);
-}
-
 async function extract(
   archive: CliRecipe["archive"],
   archivePath: string,
@@ -892,10 +761,15 @@ async function extract(
   runtime: LifecycleRuntime,
   platform: NodeJS.Platform,
   baseEnv: NodeJS.ProcessEnv,
+  maxExtractedBytes: number,
   signal?: AbortSignal,
 ): Promise<void> {
   assertNotAborted(signal);
   runtime.fs.mkdir(targetDir);
+  if (archive === "tar-gz") {
+    await runtime.extractTarGz(archivePath, targetDir, maxExtractedBytes, signal);
+    return;
+  }
   runtime.fs.mkdir(tmpDir);
   const isolatedEnv: NodeJS.ProcessEnv = {
     ...baseEnv,
@@ -906,42 +780,34 @@ async function extract(
     CHECODE_DEST_DIR: targetDir,
   };
   const result =
-    archive === "tar-gz"
-      ? await runtime.spawn({
-          command: "tar",
-          args: ["--no-same-owner", "--no-same-permissions", "-xzf", archivePath, "-C", targetDir],
-          env: isolatedEnv,
-          signal,
-          timeoutMs: 600_000,
-        })
-      : archive === "zip"
-        ? platform === "win32"
-          ? await runtime.spawn({
-              command: "powershell.exe",
-              args: [
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Expand-Archive -LiteralPath $env:CHECODE_ARCHIVE_PATH -DestinationPath $env:CHECODE_DEST_DIR -Force",
-              ],
-              env: isolatedEnv,
-              signal,
-              timeoutMs: 600_000,
-            })
-          : await runtime.spawn({
-              command: "unzip",
-              args: ["-oq", archivePath, "-d", targetDir],
-              env: isolatedEnv,
-              signal,
-              timeoutMs: 600_000,
-            })
-        : await runtime.spawn({
-            command: "msiexec.exe",
-            args: ["/a", archivePath, "/qn", `TARGETDIR=${targetDir}`],
+    archive === "zip"
+      ? platform === "win32"
+        ? await runtime.spawn({
+            command: "powershell.exe",
+            args: [
+              "-NoProfile",
+              "-NonInteractive",
+              "-Command",
+              "Expand-Archive -LiteralPath $env:CHECODE_ARCHIVE_PATH -DestinationPath $env:CHECODE_DEST_DIR -Force",
+            ],
             env: isolatedEnv,
             signal,
             timeoutMs: 600_000,
-          });
+          })
+        : await runtime.spawn({
+            command: "unzip",
+            args: ["-oq", archivePath, "-d", targetDir],
+            env: isolatedEnv,
+            signal,
+            timeoutMs: 600_000,
+          })
+      : await runtime.spawn({
+          command: "msiexec.exe",
+          args: ["/a", archivePath, "/qn", `TARGETDIR=${targetDir}`],
+          env: isolatedEnv,
+          signal,
+          timeoutMs: 600_000,
+        });
   if (signal?.aborted || result.aborted) {
     throw new LifecycleError("cancelled", "Extraction cancelled.");
   }
@@ -1101,7 +967,7 @@ export async function installRecipe(
     providerLockPath(dirs, recipe.id),
     async () => {
       assertNotAborted(options?.signal);
-      sweepStaleProviderStaging(runtime, dirs, recipe.id);
+      await sweepUnderProviderLock(runtime, dirs, recipe.id);
 
       const existing = readInstallRecords(runtime, dirs)[recipe.id];
       if (existing !== undefined && existing.version === asset.version) {
@@ -1145,7 +1011,11 @@ export async function installRecipe(
         if (actualDigest.toLowerCase() !== asset.digest.value.toLowerCase()) {
           throw new LifecycleError("verify", "Checksum mismatch on downloaded CLI archive.");
         }
-        inspectArchiveBeforeExtract(archiveKind, archivePath, runtime, maxExtractedBytes);
+        if (archiveKind === "zip") {
+          const bytes = await runtime.fs.readBytes?.(archivePath);
+          if (!bytes) throw new LifecycleError("verify", "Could not read the ZIP archive.");
+          inspectZipBytes(bytes, maxExtractedBytes);
+        }
         assertNotAborted(options?.signal);
 
         options?.onPhaseChange?.("extracting");
@@ -1158,6 +1028,7 @@ export async function installRecipe(
           runtime,
           platform,
           baseEnv,
+          maxExtractedBytes,
           options?.signal,
         );
         assertNotAborted(options?.signal);

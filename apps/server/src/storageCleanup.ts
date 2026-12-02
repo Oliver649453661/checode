@@ -12,6 +12,9 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type {
+  ApplyWorktreeCleanup,
+  WorktreeCleanupPreview,
+  WorktreeCleanupResult,
   OrchestrationV2ThreadShell,
   ProjectId,
   ServerSettings,
@@ -38,6 +41,10 @@ import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import type { PlatformError } from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Digest from "effect/crypto/Digest";
+import * as Semaphore from "effect/Semaphore";
+import { makeWorktreeCleanupPlans, type WorktreeInspection } from "./worktreeCleanupPlans.ts";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { parse as parseYaml } from "yaml";
@@ -317,10 +324,17 @@ export function storageCleanupPullRequestMerged(
   );
 }
 
+const encodeCleanupIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+
 export class StorageCleanup extends Context.Service<
   StorageCleanup,
   {
     readonly runNow: Effect.Effect<StorageCleanupReport, ServerSettingsError>;
+    readonly runFiles: Effect.Effect<StorageCleanupReport, ServerSettingsError>;
+    readonly previewWorktrees: Effect.Effect<WorktreeCleanupPreview, ServerSettingsError>;
+    readonly applyWorktrees: (
+      input: ApplyWorktreeCleanup,
+    ) => Effect.Effect<WorktreeCleanupResult, ServerSettingsError>;
     readonly latestReport: Effect.Effect<StorageCleanupReport | null>;
     readonly reports: Stream.Stream<StorageCleanupReport | null>;
     readonly drain: Effect.Effect<void>;
@@ -1210,8 +1224,9 @@ const make = Effect.gen(function* () {
     now: number,
     entries: StorageCleanupReportEntry[],
     trigger: StorageCleanupReport["trigger"],
+    manual?: WorktreeInspection,
   ) {
-    if (!anyWorktreePolicy(serverSettings, worktreeCleanupEnabled))
+    if (!manual && !anyWorktreePolicy(serverSettings, worktreeCleanupEnabled))
       return { waiting: false, kept: [] };
     let waiting = false;
     const kept: string[] = [];
@@ -1283,6 +1298,7 @@ const make = Effect.gen(function* () {
         branch: string | null,
         rules: WorktreeCleanupRules,
         settingsChanged: Effect.Effect<boolean, ServerSettingsError>,
+        prepareRemoval = true,
       ) {
         const reason =
           (yield* worktreePathReason(checkoutPath)) ??
@@ -1298,7 +1314,7 @@ const make = Effect.gen(function* () {
         const submodules = yield* submoduleRemoval(checkoutPath, rules);
         if (submodules.reason !== null)
           return { keep: submodules.reason, force: submodules.force, bytes };
-        if (rules.worktreeKeepWhen === "tracked-changes" && !submodules.force)
+        if (prepareRemoval && rules.worktreeKeepWhen === "tracked-changes" && !submodules.force)
           yield* cleanupGit(checkoutPath, ["clean", "-ffdx"], "git clean");
         return {
           keep:
@@ -1404,9 +1420,16 @@ const make = Effect.gen(function* () {
     ];
     for (const thread of candidates) {
       const settings = resolveWorktreeCleanup(serverSettings, thread.projectId);
-      if (!worktreeCleanupEnabled(settings)) continue;
+      if (!manual && !worktreeCleanupEnabled(settings)) continue;
       const worktreePath = path.resolve(thread.worktreePath!);
       const worktreeKey = yield* canonical(worktreePath);
+      const selected = manual?.mode === "apply" ? manual.selected.get(thread.id) : undefined;
+      if (
+        manual?.mode === "apply" &&
+        (!selected || selected.row.path !== worktreePath || selected.row.branch !== thread.branch)
+      )
+        continue;
+      if (manual?.mode === "preview") manual.branches.set(thread.id, thread.branch);
       const worktreePaths = [worktreePath, worktreeKey];
       const group = groups.get(worktreeKey) ?? [];
       // No project threads have no branch; their folders sit directly in the scratch root.
@@ -1439,6 +1462,45 @@ const make = Effect.gen(function* () {
         if (deleted && settings.worktreeOnDelete) kept.push(worktreePath);
         entries.push({ ...entry, reason: sentence(reason) });
       };
+      const inspected = Effect.fnUntraced(function* (
+        folder: string,
+        revision: string,
+        bytes: number | null,
+        reason: string,
+      ) {
+        if (!manual) return false;
+        const stat = yield* Effect.option(fs.stat(folder));
+        if (Option.isNone(stat)) {
+          keep("workspace identity unavailable");
+          return true;
+        }
+        const identity = encodeCleanupIds([
+          worktreeKey,
+          revision,
+          String(stat.value.dev),
+          String(Option.getOrNull(stat.value.ino)),
+          String(Option.getOrNull(stat.value.birthtime)?.getTime()),
+        ]);
+        if (manual.mode === "preview") {
+          manual.rows.push({
+            identity,
+            row: {
+              id: SecureRandom.uuidV4Unsafe(),
+              threadId: thread.id,
+              path: worktreePath,
+              projectPath: entry.projectPath,
+              branch: thread.branch,
+              bytes,
+              eligible: true,
+              reason: sentence(reason),
+            },
+          });
+          return true;
+        }
+        if (selected?.identity === identity) return false;
+        keep("workspace changed since preview");
+        return true;
+      });
       // Reasons a provider session stop or finished deletion work can clear.
       const waitForStop = (reason: string) => {
         if (deleted && settings.worktreeOnDelete) waiting = true;
@@ -1461,6 +1523,7 @@ const make = Effect.gen(function* () {
           ),
         );
         if (!exists) return;
+        if (!worktreeCleanupEnabled(settings)) return keep("no cleanup rules enabled");
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
@@ -1653,6 +1716,8 @@ const make = Effect.gen(function* () {
                 (yield* blockedSinceCheck());
               if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
+              if (yield* inspected(worktreePath, "scratch", inspection.bytes, removalReason))
+                return;
               yield* fs.remove(worktreePath, { recursive: true });
               entries.push({
                 ...entry,
@@ -1679,6 +1744,38 @@ const make = Effect.gen(function* () {
               const blockedSinceLease = yield* blockedSinceCheck();
               if (blockedSinceLease !== null) return keep(blockedSinceLease);
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
+              if (manual) {
+                const checkouts = [
+                  ...taskFolder.repositories.map((r) => r.worktreePath),
+                  ...(taskFolder.projectIsWorktree ? [taskFolder.projectPath] : []),
+                ];
+                const revisions: string[] = [];
+                let bytes = 0;
+                for (const cwd of checkouts) {
+                  const check = yield* inspectCheckout(
+                    cwd,
+                    thread.branch,
+                    settings,
+                    settingsChangedSinceCheck,
+                    false,
+                  );
+                  if (check.keep !== null) return keep(check.keep);
+                  bytes += check.bytes ?? 0;
+                  revisions.push(
+                    cwd,
+                    (yield* git.resolveCommit({ cwd, revision: "HEAD" })).commitSha,
+                  );
+                }
+                if (
+                  yield* inspected(
+                    taskFolder.root,
+                    encodeCleanupIds(revisions),
+                    bytes,
+                    removalReason,
+                  )
+                )
+                  return;
+              }
               const checkoutBytes = new Map<string, number | null>();
               const adminDirs = new Map<string, string>();
               // Each checkout passes the checks a single worktree does, or it stays.
@@ -1741,7 +1838,7 @@ const make = Effect.gen(function* () {
           return keep("contains a project checkout");
         if (yield* branchChanged(worktreePath, thread.branch)) {
           // A deleted owner cannot follow, so its remaining subagents stay on its branch.
-          if (!deleted) yield* followBranch(worktreePath);
+          if (!deleted && !manual) yield* followBranch(worktreePath);
           return keep("repository or branch changed");
         }
         const head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
@@ -1801,22 +1898,24 @@ const make = Effect.gen(function* () {
             }
             if (branch === null) return keep("default branch is unavailable");
             defaultRef = `refs/remotes/${remote}/${branch}`;
-            const refreshed =
-              refreshedDefaultRefs.get(repositoryCwd) ??
-              new Map<string, Exit.Exit<void, GitCommandError>>();
-            let refresh = refreshed.get(defaultRef);
-            if (refresh === undefined) {
-              refresh = yield* Effect.exit(
-                git.fetchRemoteTrackingBranch({
-                  cwd: repositoryCwd,
-                  remoteName: remote,
-                  remoteBranch: branch,
-                }),
-              );
-              refreshed.set(defaultRef, refresh);
-              refreshedDefaultRefs.set(repositoryCwd, refreshed);
+            if (manual?.mode !== "preview") {
+              const refreshed =
+                refreshedDefaultRefs.get(repositoryCwd) ??
+                new Map<string, Exit.Exit<void, GitCommandError>>();
+              let refresh = refreshed.get(defaultRef);
+              if (refresh === undefined) {
+                refresh = yield* Effect.exit(
+                  git.fetchRemoteTrackingBranch({
+                    cwd: repositoryCwd,
+                    remoteName: remote,
+                    remoteBranch: branch,
+                  }),
+                );
+                refreshed.set(defaultRef, refresh);
+                refreshedDefaultRefs.set(repositoryCwd, refreshed);
+              }
+              yield* refresh;
             }
-            yield* refresh;
           }
           const base = yield* git.resolveCommit({
             cwd: worktreePath,
@@ -1848,7 +1947,7 @@ const make = Effect.gen(function* () {
           if (!eligible && remote !== null && settings.worktreeOnMerge && thread.branch !== null) {
             const pullRequest = yield* gitManager.branchPullRequest(
               { cwd: worktreePath, branch: thread.branch },
-              { refresh: true, includeHeadRepository: true },
+              { refresh: manual?.mode !== "preview", includeHeadRepository: true },
             );
             eligible = storageCleanupPullRequestMerged(pullRequest, {
               branch: thread.branch,
@@ -1871,7 +1970,7 @@ const make = Effect.gen(function* () {
               if (parent.branch === null || parent.branch === thread.branch) continue;
               const pullRequest = yield* gitManager.branchPullRequest(
                 { cwd: worktreePath, branch: parent.branch },
-                { refresh: true, includeHeadRepository: true },
+                { refresh: manual?.mode !== "preview", includeHeadRepository: true },
               );
               const headSha = pullRequest?.headSha;
               if (
@@ -1927,6 +2026,7 @@ const make = Effect.gen(function* () {
               const changes = yield* localChangesReason(worktreePath, settings);
               if (changes !== null) return keep(changes);
             }
+            if (yield* inspected(worktreePath, head.commitSha, bytes, removalReason)) return;
             const repository = yield* worktreeRepository(worktreePath);
             // Forced removal already discards local files; do not widen its final-check window.
             if (settings.worktreeKeepWhen === "tracked-changes" && !submodules.force)
@@ -1964,13 +2064,14 @@ const make = Effect.gen(function* () {
         ),
       );
     }
-    yield* reportOrphanWorktrees(
-      roots,
-      yield* projectStore.list({ includeDeleted: true }),
-      entries,
-      scratchRoot,
-      trigger,
-    );
+    if (manual?.mode !== "apply")
+      yield* reportOrphanWorktrees(
+        roots,
+        yield* projectStore.list({ includeDeleted: true }),
+        entries,
+        scratchRoot,
+        trigger,
+      );
     return { waiting, kept };
   });
 
@@ -2161,57 +2262,60 @@ const make = Effect.gen(function* () {
   let sweptDeletions = 0;
   const sweep = Effect.fn("StorageCleanup.sweep")(function* (
     trigger: StorageCleanupReport["trigger"],
+    filesOnly = false,
   ) {
     const deletionsAtStart = deletions;
     const now = yield* Clock.currentTimeMillis;
     const serverSettings = yield* settingsService.getSettings;
     const settings = serverSettings.storageCleanup;
     const entries: StorageCleanupReportEntry[] = [];
-    yield* cleanCheckpointRefs().pipe(
-      Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
-    );
-    yield* retryLeftovers(entries).pipe(
-      Effect.catch((error) =>
-        Effect.gen(function* () {
-          entries.push({
-            kind: "worktree",
-            outcome: "failed",
-            reason: `Could not read the record of leftover git metadata: ${cleanupFailureReason(error)}`,
-            path: leftoversPath,
-            projectPath: null,
-            threadId: null,
-            threadTitle: null,
-            bytes: null,
-            files: null,
-          });
-          yield* Effect.logWarning("storage cleanup could not read leftover git metadata", {
-            error,
-          });
-        }),
-      ),
-    );
-    const deletedWorktrees = yield* cleanWorktrees(serverSettings, now, entries, trigger).pipe(
-      Effect.catch((error) =>
-        Effect.gen(function* () {
-          entries.push({
-            kind: "worktree",
-            outcome: "failed",
-            reason: cleanupFailureReason(error),
-            path: null,
-            projectPath: null,
-            threadId: null,
-            threadTitle: null,
-            bytes: null,
-            files: null,
-          });
-          yield* Effect.logWarning("worktree cleanup failed", { error });
-          return { waiting: true, kept: [] };
-        }),
-      ),
-    );
-    deletedWorktreeWaits = deletedWorktrees.waiting;
-    keptDeletedWorktrees = deletedWorktrees.kept;
-    sweptDeletions = deletionsAtStart;
+    if (!filesOnly) {
+      yield* cleanCheckpointRefs().pipe(
+        Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
+      );
+      yield* retryLeftovers(entries).pipe(
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            entries.push({
+              kind: "worktree",
+              outcome: "failed",
+              reason: `Could not read the record of leftover git metadata: ${cleanupFailureReason(error)}`,
+              path: leftoversPath,
+              projectPath: null,
+              threadId: null,
+              threadTitle: null,
+              bytes: null,
+              files: null,
+            });
+            yield* Effect.logWarning("storage cleanup could not read leftover git metadata", {
+              error,
+            });
+          }),
+        ),
+      );
+      const deletedWorktrees = yield* cleanWorktrees(serverSettings, now, entries, trigger).pipe(
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            entries.push({
+              kind: "worktree",
+              outcome: "failed",
+              reason: cleanupFailureReason(error),
+              path: null,
+              projectPath: null,
+              threadId: null,
+              threadTitle: null,
+              bytes: null,
+              files: null,
+            });
+            yield* Effect.logWarning("worktree cleanup failed", { error });
+            return { waiting: true, kept: [] };
+          }),
+        ),
+      );
+      deletedWorktreeWaits = deletedWorktrees.waiting;
+      keptDeletedWorktrees = deletedWorktrees.kept;
+      sweptDeletions = deletionsAtStart;
+    }
     for (const category of [
       {
         kind: "browser-artifacts" as const,
@@ -2286,11 +2390,45 @@ const make = Effect.gen(function* () {
     yield* SubscriptionRef.set(reportRef, latestReport);
     return latestReport;
   });
+  const cleanupContext = yield* Effect.context<FileSystem.FileSystem | Path.Path | Digest.Digest>();
+  const sweepLock = yield* Semaphore.make(1);
+  const plans = makeWorktreeCleanupPlans((manual) =>
+    Effect.gen(function* () {
+      const entries: StorageCleanupReportEntry[] = [];
+      const settings = yield* settingsService.getSettings;
+      yield* cleanWorktrees(
+        settings,
+        yield* Clock.currentTimeMillis,
+        entries,
+        "manual",
+        manual,
+      ).pipe(
+        Effect.catch((error) =>
+          Effect.sync(() =>
+            entries.push({
+              kind: "worktree",
+              outcome: "failed",
+              reason: cleanupFailureReason(error),
+              path: null,
+              projectPath: null,
+              threadId: null,
+              threadTitle: null,
+              bytes: null,
+              files: null,
+            }),
+          ),
+        ),
+      );
+      return entries;
+    }).pipe(Effect.provideContext(cleanupContext)),
+  );
   const automaticSweepQueued = yield* Ref.make(false);
   const worker = yield* makeDrainableWorker(
     (completion: Deferred.Deferred<StorageCleanupReport, ServerSettingsError> | undefined) =>
       (completion === undefined ? Ref.set(automaticSweepQueued, false) : Effect.void).pipe(
-        Effect.andThen(sweep(completion === undefined ? "automatic" : "manual")),
+        Effect.andThen(
+          sweepLock.withPermits(1)(sweep(completion === undefined ? "automatic" : "manual")),
+        ),
         Effect.exit,
         Effect.flatMap((exit) =>
           completion === undefined
@@ -2370,6 +2508,13 @@ const make = Effect.gen(function* () {
   yield* start();
   return StorageCleanup.of({
     runNow,
+    runFiles: sweepLock
+      .withPermits(1)(sweep("manual", true))
+      .pipe(Effect.provideContext(cleanupContext)),
+    previewWorktrees: sweepLock.withPermits(1)(plans.preview),
+    applyWorktrees: Effect.fn("StorageCleanup.applyWorktrees")((input) =>
+      sweepLock.withPermits(1)(Effect.uninterruptible(plans.apply(input))),
+    ),
     latestReport: SubscriptionRef.get(reportRef),
     reports: SubscriptionRef.changes(reportRef),
     drain: worker.drain,

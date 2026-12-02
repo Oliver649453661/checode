@@ -702,7 +702,8 @@
       "import": "./src/assistantInsights.ts"
     },
     "./SpawnCli": "./src/SpawnCli.ts",
-    "./DataHome": "./src/DataHome.ts"
+    "./DataHome": "./src/DataHome.ts",
+    "./NodePath": "./src/NodePath.ts"
   },
   "scripts": {
     "typecheck": "effect-tsgo tsrs --noEmit",

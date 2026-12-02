@@ -4,43 +4,44 @@ import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSea from "node:sea";
-import {
-  applyDataHomeTempEnvironment,
-  isNonSystemWindowsDrivePath,
-  pruneCompileCacheDirectory,
-  resolveDefaultCheBaseDir,
-} from "@cheche/shared/DataHome";
+import { parseArgs } from "node:util";
+import { pruneCompileCacheDirectory, resolveCliDataRoot } from "@cheche/shared/DataHome";
 
-type CompileCacheModule = typeof NodeModule & {
-  readonly getCompileCacheDir?: () => string | undefined;
-};
+function cliCacheDirectory(platform: NodeJS.Platform): string {
+  if (platform !== "win32") {
+    const cache =
+      process.env.XDG_CACHE_HOME ||
+      (platform === "linux" ? NodePath.join(NodeOS.homedir(), ".cache") : NodeOS.tmpdir());
+    return NodePath.join(cache, "checode", "compile-cache");
+  }
+  const { values } = parseArgs({
+    args: process.argv.slice(2),
+    options: { "base-dir": { type: "string" } },
+    strict: false,
+    allowPositionals: true,
+  });
+  const raw = values["base-dir"];
+  const root = resolveCliDataRoot(typeof raw === "string" ? raw : undefined, {
+    homeDirectory: NodeOS.homedir(),
+    platform,
+    env: process.env,
+    persistMarker: false,
+  });
+  return NodePath.win32.join(root, "cache", "compile-cache");
+}
 
 export function enableCliCompileCache(): void {
   try {
     // SEA has no separate modules to cache.
     if (NodeSea.isSea()) return;
+    // Packaged desktop preloads its prepared cache before entering the CLI.
+    if (
+      !process.env.APPIMAGE &&
+      (process.env.NODE_DISABLE_COMPILE_CACHE === "1" || NodeModule.getCompileCacheDir?.())
+    )
+      return;
     // oxlint-disable-next-line checode/no-global-process-runtime -- Runs before the CLI's Effect runtime loads.
-    const platform = process.platform;
-    const baseDir = resolveDefaultCheBaseDir({
-      homeDirectory: NodeOS.homedir(),
-      platform,
-      persistMarker: false,
-    });
-    if (platform === "win32" && isNonSystemWindowsDrivePath(baseDir)) {
-      const redirected = applyDataHomeTempEnvironment(baseDir, process.env);
-      for (const key of ["TMP", "TEMP", "TMPDIR", "NPM_CONFIG_CACHE"] as const) {
-        if (redirected[key]) process.env[key] = redirected[key];
-      }
-    }
-    const directory =
-      platform === "win32" && isNonSystemWindowsDrivePath(baseDir)
-        ? NodePath.win32.join(baseDir, "cache", "compile-cache")
-        : NodePath.join(
-            process.env.XDG_CACHE_HOME ||
-              (platform === "linux" ? NodePath.join(NodeOS.homedir(), ".cache") : NodeOS.tmpdir()),
-            "checode",
-            "compile-cache",
-          );
+    const directory = cliCacheDirectory(process.platform);
     if (process.env.APPIMAGE) {
       // AppImage paths change each launch. Older shims cached anyway, filling Node's engine folders.
       for (const entry of NodeFS.readdirSync(directory, { withFileTypes: true })) {
@@ -50,15 +51,9 @@ export function enableCliCompileCache(): void {
       }
       return;
     }
-    const result = NodeModule.enableCompileCache(directory);
-    const activeDir =
-      (typeof result === "object" && result !== null && "directory" in result
-        ? (result as { readonly directory?: string }).directory
-        : undefined) ?? (NodeModule as CompileCacheModule).getCompileCacheDir?.();
-    pruneCompileCacheDirectory({
-      cacheRoot: directory,
-      activeDir,
-      runtimeKind: "node",
-    });
+    NodeModule.enableCompileCache(directory);
+    const activeDir = NodeModule.getCompileCacheDir?.();
+    if (activeDir)
+      pruneCompileCacheDirectory({ cacheRoot: directory, activeDir, runtimeKind: "node" });
   } catch {}
 }

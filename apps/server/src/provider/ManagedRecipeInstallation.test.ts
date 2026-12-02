@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterAll, assert, it } from "@effect/vitest";
+import { ProviderDriverKind } from "@cheche/contracts";
 import { OPENCODE_RECIPE, versionDir } from "@cheche/provider-setup";
 import * as Effect from "effect/Effect";
 
@@ -33,7 +34,11 @@ it.effect("ignores stale cancel operationIds and blocks removal when binary is p
       }),
     );
 
-    const controller = yield* makeManagedRecipeController("opencode", OPENCODE_RECIPE, baseDir);
+    const controller = yield* makeManagedRecipeController(
+      ProviderDriverKind.make("opencode"),
+      OPENCODE_RECIPE,
+      baseDir,
+    );
     const initial = yield* controller.state;
     assert.equal(initial.phase, "idle");
     assert.equal(initial.installedVersion, "1.5.0");

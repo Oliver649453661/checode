@@ -37,6 +37,12 @@ export interface LifecycleRuntime {
   fetch: typeof fetch;
   spawn(input: SpawnInput): Promise<SpawnResult>;
   hashFile(path: string, algorithm: "sha256" | "sha512"): Promise<string>;
+  extractTarGz(
+    path: string,
+    destination: string,
+    maxBytes: number,
+    signal?: AbortSignal,
+  ): Promise<void>;
 }
 
 export interface SpawnInput {
@@ -65,7 +71,7 @@ export interface SetupFs {
   readLink?(path: string): string | undefined;
   readDir(path: string): readonly string[];
   readTextFile(path: string): string | undefined;
-  readBytes?(path: string): Uint8Array | undefined;
+  readBytes?(path: string): Uint8Array | undefined | Promise<Uint8Array | undefined>;
   mkdir(path: string): void;
   writeFile(path: string, data: string | Uint8Array): void;
   exclusiveCreateFile?(path: string, data: string): boolean;

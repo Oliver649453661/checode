@@ -110,6 +110,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   threadAutoSettlement: Schema.optionalKey(Schema.Boolean),
   storageCleanup: Schema.optionalKey(Schema.Boolean),
   storageCleanupRun: Schema.optionalKey(Schema.Boolean),
+  reviewNoteDelivery: Schema.optionalKey(Schema.Boolean),
+  codexTerminalFork: Schema.optionalKey(Schema.Boolean),
+  fanoutResults: Schema.optionalKey(Schema.Boolean),
+  worktreeCleanupPreview: Schema.optionalKey(Schema.Boolean),
   databaseStorage: Schema.optionalKey(Schema.Boolean),
   otlpEndpointCheck: Schema.optionalKey(Schema.Boolean),
   /** Serves `server.checkSecretSource`; hide the secret check where it is absent. */

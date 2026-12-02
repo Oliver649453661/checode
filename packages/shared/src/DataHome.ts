@@ -5,6 +5,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { pathForRoot as pathModuleFor } from "./NodePath.ts";
 
 export type DataHomeResolvedBy = "env" | "locator" | "sticky" | "exe-drive" | "auto-drive";
 
@@ -216,7 +217,6 @@ function listDataDrives(platform: NodeJS.Platform = defaultPlatform()): DriveCan
 
 function readDataHomeLocatorBestEffort(locatorFile: string): DataHomeLocatorMetadata | undefined {
   try {
-    if (!NodeFS.existsSync(locatorFile)) return undefined;
     const parsed = JSON.parse(
       NodeFS.readFileSync(locatorFile, "utf8"),
     ) as Partial<DataHomeLocatorMetadata>;
@@ -233,9 +233,17 @@ function readDataHomeLocatorBestEffort(locatorFile: string): DataHomeLocatorMeta
   }
 }
 
+function checkSavedDataRoot(root: string): void {
+  if (!NodeFS.statSync(root, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new DataHomeError(
+      `The saved CheCode data directory ${root} is missing. Restore it or set CHECODE_DATA_HOME to its new location.`,
+    );
+  }
+}
+
 function writeDataHomeLocatorBestEffort(locatorFile: string, root: string): void {
   try {
-    const p = /^[A-Za-z]:[\\/]/.test(locatorFile) ? NodePath.win32 : NodePath;
+    const p = pathModuleFor(locatorFile);
     NodeFS.mkdirSync(p.dirname(locatorFile), { recursive: true });
     const existing = readDataHomeLocatorBestEffort(locatorFile);
     if (existing?.root === root) return;
@@ -268,8 +276,8 @@ function writeLocationMarkerBestEffort(
   const joiner = platform === "win32" ? NodePath.win32.join : NodePath.join;
   const markerPath = joiner(root, LOCATION_MARKER);
   try {
-    NodeFS.mkdirSync(root, { recursive: true });
     if (NodeFS.existsSync(markerPath)) return;
+    if (resolvedBy !== "locator") NodeFS.mkdirSync(root, { recursive: true });
     const tempMarker = `${markerPath}.${process.pid}.tmp`;
     NodeFS.writeFileSync(
       tempMarker,
@@ -306,6 +314,7 @@ function materialize(
     platform: effectivePlatform,
     isDriveMounted,
   });
+  if (resolvedBy === "locator") checkSavedDataRoot(root);
   const joiner = effectivePlatform === "win32" ? NodePath.win32.join : NodePath.join;
   const layout: DataHomeLayout = {
     root,
@@ -346,7 +355,7 @@ export function deriveExeDataRoot(
 ): string | undefined {
   const letter = extractWindowsDriveLetter(exeDir);
   if (letter === undefined || FORBIDDEN_LETTERS.has(letter)) return undefined;
-  if (fixedLetters !== undefined && fixedLetters.size > 0 && !fixedLetters.has(letter)) {
+  if (fixedLetters !== undefined && !fixedLetters.has(letter)) {
     return undefined;
   }
   const resolvedExe = NodePath.win32.resolve(exeDir);
@@ -381,13 +390,8 @@ function parseCreatedAtEpochMs(marker: LocationMarkerMetadata): number {
  */
 function selectStickyDataDrive(
   drives: readonly DriveCandidate[],
-  options?: {
-    readonly readLocationMarker?:
-      | ((letter: string) => LocationMarkerMetadata | undefined)
-      | undefined;
-  },
+  readMarker: (letter: string) => LocationMarkerMetadata | undefined = readWindowsLocationMarker,
 ): DriveCandidate | undefined {
-  const readMarker = options?.readLocationMarker ?? readWindowsLocationMarker;
   const stickyEntries: Array<{
     readonly drive: DriveCandidate;
     readonly createdAtMs: number;
@@ -413,19 +417,65 @@ function selectStickyDataDrive(
   return stickyEntries[0]!.drive;
 }
 
+interface DriveDiscoveryOptions {
+  readonly exeDir?: string | undefined;
+  readonly probeDrives?: (() => DriveCandidate[]) | undefined;
+  readonly locatorFile?: string | undefined;
+  readonly readLocationMarker?:
+    | ((letter: string) => LocationMarkerMetadata | undefined)
+    | undefined;
+}
+
+function dataHomeLocator(
+  options: DriveDiscoveryOptions | undefined,
+  platform: NodeJS.Platform,
+  homeDirectory: string,
+  join: (first: string, ...parts: string[]) => string = NodePath.win32.join,
+): string | undefined {
+  if (options?.locatorFile !== undefined) return options.locatorFile;
+  if (
+    platform !== "win32" ||
+    defaultPlatform() !== "win32" ||
+    options?.probeDrives ||
+    options?.readLocationMarker
+  )
+    return undefined;
+  return join(homeDirectory, ".che", LOCATOR_FILENAME);
+}
+
+type DiscoveredDataHome = Pick<DataHomeLayout, "root" | "resolvedBy">;
+
+function discoverDataHome(
+  platform: NodeJS.Platform,
+  options: DriveDiscoveryOptions,
+): DiscoveredDataHome {
+  const drives = (options.probeDrives?.() ?? listDataDrives(platform)).filter(
+    (drive) => !FORBIDDEN_LETTERS.has(drive.letter.toUpperCase()),
+  );
+  const sticky = selectStickyDataDrive(drives, options.readLocationMarker);
+  if (sticky) return { root: `${sticky.letter}:\\${APP_DIR_NAME}`, resolvedBy: "sticky" };
+  if (options.exeDir !== undefined) {
+    const fixedLetters = new Set(drives.map((drive) => drive.letter.toUpperCase()));
+    const root = deriveExeDataRoot(options.exeDir, fixedLetters);
+    if (root !== undefined) return { root, resolvedBy: "exe-drive" };
+  }
+  const best = drives.sort((a, b) => b.freeBytes - a.freeBytes)[0];
+  if (best) return { root: `${best.letter}:\\${APP_DIR_NAME}`, resolvedBy: "auto-drive" };
+  throw new DataHomeError(
+    "No fixed non-system data drive is available. Reconnect the data drive or set CHECODE_DATA_HOME.",
+  );
+}
+
 /** Resolves the strict non-C CheCode data home layout and creates its directory tree. */
-export function resolveDataHome(options?: {
-  env?: NodeJS.ProcessEnv | undefined;
-  exeDir?: string | undefined;
-  platform?: NodeJS.Platform | undefined;
-  probeDrives?: (() => DriveCandidate[]) | undefined;
-  readLocationMarker?: ((letter: string) => LocationMarkerMetadata | undefined) | undefined;
-  isDriveMounted?: ((letter: string) => boolean) | undefined;
-  locatorFile?: string | undefined;
-}): DataHomeLayout {
+export function resolveDataHome(
+  options?: DriveDiscoveryOptions & {
+    readonly env?: NodeJS.ProcessEnv | undefined;
+    readonly platform?: NodeJS.Platform | undefined;
+    readonly isDriveMounted?: ((letter: string) => boolean) | undefined;
+  },
+): DataHomeLayout {
   const env = options?.env ?? process.env;
   const platform = options?.platform ?? defaultPlatform();
-  const probe = options?.probeDrives ?? (() => listDataDrives(platform));
   const isDriveMounted = defaultIsDriveMounted(platform, options?.isDriveMounted);
 
   const fromEnv = resolveConfiguredCheDataHomeEnv(env);
@@ -433,72 +483,35 @@ export function resolveDataHome(options?: {
     return materialize(fromEnv, "env", platform, isDriveMounted, options?.locatorFile);
   }
 
-  if (options?.locatorFile !== undefined) {
-    const locator = readDataHomeLocatorBestEffort(options.locatorFile);
+  const locatorFile = dataHomeLocator(options, platform, NodeOS.homedir());
+  if (locatorFile !== undefined) {
+    const locator = readDataHomeLocatorBestEffort(locatorFile);
     if (locator !== undefined) {
-      return materialize(locator.root, "locator", platform, isDriveMounted, options.locatorFile);
+      return materialize(locator.root, "locator", platform, isDriveMounted, locatorFile);
     }
   }
 
-  const drives = [...probe()].filter((d) => !FORBIDDEN_LETTERS.has(d.letter.toUpperCase()));
-  const fixedSet = new Set(drives.map((d) => d.letter.toUpperCase()));
-
-  const sticky = selectStickyDataDrive(drives, {
-    readLocationMarker: options?.readLocationMarker,
-  });
-  if (sticky !== undefined) {
-    return materialize(
-      `${sticky.letter}:\\${APP_DIR_NAME}`,
-      "sticky",
-      platform,
-      isDriveMounted,
-      options?.locatorFile,
-    );
-  }
-
-  if (options?.exeDir !== undefined) {
-    const exeRoot = deriveExeDataRoot(options.exeDir, fixedSet);
-    if (exeRoot !== undefined) {
-      return materialize(exeRoot, "exe-drive", platform, isDriveMounted, options?.locatorFile);
-    }
-  }
-
-  const bestDrive = [...drives].sort((a, b) => b.freeBytes - a.freeBytes)[0];
-  if (bestDrive !== undefined) {
-    return materialize(
-      `${bestDrive.letter}:\\${APP_DIR_NAME}`,
-      "auto-drive",
-      platform,
-      isDriveMounted,
-      options?.locatorFile,
-    );
-  }
-
-  throw new DataHomeError(
-    "Checode found no fixed non-C data drive to store data on (the C drive is never written to). " +
-      "Set CHECODE_DATA_HOME to a directory on a fixed data drive, e.g. CHECODE_DATA_HOME=D:\\Checode.",
-  );
+  const chosen = discoverDataHome(platform, options ?? {});
+  return materialize(chosen.root, chosen.resolvedBy, platform, isDriveMounted, locatorFile);
 }
 
-let cachedWindowsAutoBaseDir: { readonly key: string; readonly value: string } | undefined;
+let cachedWindowsAutoBaseDir:
+  | { readonly key: string; readonly selection: DiscoveredDataHome }
+  | undefined;
 
 /**
  * Priority: `CHECODE_DATA_HOME` > `CHECODE_HOME` > `CHE_HOME` > `locator.json` > sticky `location.json` > initial fixed drive.
  */
-export function resolveDefaultCheBaseDir(options: {
-  readonly homeDirectory: string;
-  readonly joinPath?: ((first: string, ...segments: string[]) => string) | undefined;
-  readonly env?: NodeJS.ProcessEnv | undefined;
-  readonly platform?: NodeJS.Platform | undefined;
-  readonly exeDir?: string | undefined;
-  readonly probeDrives?: (() => DriveCandidate[]) | undefined;
-  readonly readLocationMarker?:
-    | ((letter: string) => LocationMarkerMetadata | undefined)
-    | undefined;
-  readonly isDriveMounted?: ((letter: string) => boolean) | undefined;
-  readonly persistMarker?: boolean | undefined;
-  readonly locatorFile?: string | undefined;
-}): string {
+export function resolveDefaultCheBaseDir(
+  options: DriveDiscoveryOptions & {
+    readonly homeDirectory: string;
+    readonly joinPath?: ((first: string, ...segments: string[]) => string) | undefined;
+    readonly env?: NodeJS.ProcessEnv | undefined;
+    readonly platform?: NodeJS.Platform | undefined;
+    readonly isDriveMounted?: ((letter: string) => boolean) | undefined;
+    readonly persistMarker?: boolean | undefined;
+  },
+): string {
   const env = options.env ?? process.env;
   const platform = options.platform ?? defaultPlatform();
   const joiner = options.joinPath ?? (platform === "win32" ? NodePath.win32.join : NodePath.join);
@@ -519,14 +532,10 @@ export function resolveDefaultCheBaseDir(options: {
     return joiner(options.homeDirectory, ".che");
   }
 
-  const effectiveLocatorFile =
-    options.locatorFile ??
-    (options.persistMarker !== false &&
-    options.probeDrives === undefined &&
-    options.readLocationMarker === undefined &&
-    defaultPlatform() === "win32"
-      ? joiner(options.homeDirectory, ".che", LOCATOR_FILENAME)
-      : undefined);
+  const useHostDrives =
+    options.probeDrives === undefined && options.readLocationMarker === undefined;
+  // Early startup may read the saved location even when it must not create or update markers.
+  const effectiveLocatorFile = dataHomeLocator(options, platform, options.homeDirectory, joiner);
 
   if (effectiveLocatorFile !== undefined) {
     const locator = readDataHomeLocatorBestEffort(effectiveLocatorFile);
@@ -535,6 +544,7 @@ export function resolveDefaultCheBaseDir(options: {
         platform: "win32",
         isDriveMounted,
       });
+      checkSavedDataRoot(validatedRoot);
       if (options.persistMarker !== false) {
         writeLocationMarkerBestEffort(validatedRoot, "locator", platform);
       }
@@ -543,71 +553,31 @@ export function resolveDefaultCheBaseDir(options: {
   }
 
   const homeLetter = extractWindowsDriveLetter(options.homeDirectory);
-  if (
-    options.probeDrives === undefined &&
-    options.readLocationMarker === undefined &&
-    homeLetter !== "C"
-  ) {
+  if (useHostDrives && homeLetter !== "C") {
     return joiner(options.homeDirectory, ".che");
   }
 
   const exeDir =
     options.exeDir ?? (process.execPath ? NodePath.win32.dirname(process.execPath) : undefined);
   const cacheKey = `${options.homeDirectory}|${exeDir ?? ""}`;
-  if (
-    options.probeDrives === undefined &&
-    options.readLocationMarker === undefined &&
-    options.locatorFile === undefined &&
-    cachedWindowsAutoBaseDir?.key === cacheKey
-  ) {
-    const cachedLetter = extractWindowsDriveLetter(cachedWindowsAutoBaseDir.value);
-    if (cachedLetter === undefined || isDriveMounted(cachedLetter)) {
-      return cachedWindowsAutoBaseDir.value;
-    }
-    cachedWindowsAutoBaseDir = undefined;
+  const cacheable = useHostDrives && options.locatorFile === undefined;
+  const cached =
+    cacheable && cachedWindowsAutoBaseDir?.key === cacheKey
+      ? cachedWindowsAutoBaseDir.selection
+      : undefined;
+  const cachedLetter = cached && extractWindowsDriveLetter(cached.root);
+  const chosen =
+    cached && cachedLetter && isDriveMounted(cachedLetter)
+      ? cached
+      : discoverDataHome(platform, { ...options, exeDir });
+  const root = assertValidDataRoot(chosen.root, { platform, isDriveMounted });
+  if (options.persistMarker !== false) {
+    writeLocationMarkerBestEffort(root, chosen.resolvedBy, platform);
+    if (effectiveLocatorFile !== undefined)
+      writeDataHomeLocatorBestEffort(effectiveLocatorFile, root);
   }
-
-  const probe = options.probeDrives ?? (() => listDataDrives(platform));
-  const drives = [...probe()].filter((d) => !FORBIDDEN_LETTERS.has(d.letter.toUpperCase()));
-  const fixedSet = new Set(drives.map((d) => d.letter.toUpperCase()));
-
-  let selected: { readonly path: string; readonly reason: DataHomeResolvedBy } | undefined;
-  const sticky = selectStickyDataDrive(drives, {
-    readLocationMarker: options.readLocationMarker,
-  });
-  if (sticky !== undefined) {
-    selected = { path: `${sticky.letter}:\\${APP_DIR_NAME}`, reason: "sticky" };
-  } else if (exeDir !== undefined) {
-    const exeRoot = deriveExeDataRoot(exeDir, fixedSet);
-    if (exeRoot !== undefined) {
-      selected = { path: exeRoot, reason: "exe-drive" };
-    }
-  }
-  if (selected === undefined) {
-    const best = [...drives].sort((a, b) => b.freeBytes - a.freeBytes)[0];
-    if (best !== undefined) {
-      selected = { path: `${best.letter}:\\${APP_DIR_NAME}`, reason: "auto-drive" };
-    }
-  }
-
-  if (selected !== undefined) {
-    if (options.persistMarker !== false) {
-      writeLocationMarkerBestEffort(selected.path, selected.reason, platform);
-      if (effectiveLocatorFile !== undefined) {
-        writeDataHomeLocatorBestEffort(effectiveLocatorFile, selected.path);
-      }
-    }
-    if (
-      options.probeDrives === undefined &&
-      options.readLocationMarker === undefined &&
-      options.locatorFile === undefined
-    ) {
-      cachedWindowsAutoBaseDir = { key: cacheKey, value: selected.path };
-    }
-    return selected.path;
-  }
-
-  return joiner(options.homeDirectory, ".che");
+  if (cacheable) cachedWindowsAutoBaseDir = { key: cacheKey, selection: chosen };
+  return root;
 }
 
 /** Routes `~/.che/...` onto the active `baseDir` (e.g. `D:\Checode\accounts\...` on Windows). */
@@ -653,6 +623,24 @@ export function expandCheHomePath(
   return value;
 }
 
+/** Shared by early CLI startup and the server after command-line parsing. */
+export function resolveCliDataRoot(
+  explicit: string | undefined,
+  options: {
+    readonly homeDirectory: string;
+    readonly platform: NodeJS.Platform;
+    readonly env: NodeJS.ProcessEnv;
+    readonly persistMarker?: boolean | undefined;
+  },
+): string {
+  const value = explicit?.trim() || resolveConfiguredCheDataHomeEnv(options.env);
+  if (!value) return resolveDefaultCheBaseDir(options);
+  const path = options.platform === "win32" ? NodePath.win32 : NodePath.posix;
+  const expanded = expandCheHomePath(value, options.homeDirectory, options);
+  const root = path.resolve(expanded);
+  return options.platform === "win32" ? assertValidDataRoot(root, { platform: "win32" }) : root;
+}
+
 /** Redirects temp & npm cache variables onto `<baseDir>/tmp` & `<baseDir>/cache/npm` on non-C Windows drives. */
 export function applyDataHomeTempEnvironment(
   baseDir: string,
@@ -675,9 +663,6 @@ export function applyDataHomeTempEnvironment(
     NPM_CONFIG_CACHE: npmCacheDir,
   };
 }
-
-const pathModuleFor = (root: string): typeof NodePath.posix =>
-  /^[A-Za-z]:[\\/]/.test(root) || root.startsWith("\\\\") ? NodePath.win32 : NodePath;
 
 export function managedProvidersRoot(baseDir: string): string {
   return pathModuleFor(baseDir).join(baseDir, "providers");
@@ -799,22 +784,32 @@ function isCommandOnPath(
   return undefined;
 }
 
-/** Discovers a locally installed CLI on PATH or well-known native installer directories. */
+type LocalCli = "claude" | "codex" | "kiro" | "opencode" | "gemini";
+interface LocalCliOptions {
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly homeDirectory?: string | undefined;
+  readonly platform?: NodeJS.Platform | undefined;
+}
+
 export function discoverLocalProviderExecutable(
-  cliId: "claude" | "codex" | "kiro" | "opencode" | "gemini",
-  options?: {
-    readonly env?: NodeJS.ProcessEnv | undefined;
-    readonly homeDirectory?: string | undefined;
-    readonly platform?: NodeJS.Platform | undefined;
-  },
+  cliId: LocalCli,
+  options?: LocalCliOptions,
+): string | undefined {
+  const command = cliId === "kiro" ? "kiro-cli" : cliId;
+  return (
+    isCommandOnPath(command, options?.env ?? process.env, options?.platform ?? defaultPlatform()) ??
+    findOffPathProviderExecutable(cliId, options)
+  );
+}
+
+export function findOffPathProviderExecutable(
+  cliId: LocalCli,
+  options?: LocalCliOptions,
+  isFile = isRegularFile,
 ): string | undefined {
   const env = options?.env ?? process.env;
   const platform = options?.platform ?? defaultPlatform();
   const home = options?.homeDirectory ?? env["USERPROFILE"] ?? env["HOME"] ?? NodeOS.homedir();
-  const commandName = cliId === "kiro" ? "kiro-cli" : cliId;
-
-  const onPath = isCommandOnPath(commandName, env, platform);
-  if (onPath !== undefined) return onPath;
 
   const localAppData = env["LOCALAPPDATA"]?.trim();
   const appData = env["APPDATA"]?.trim();
@@ -881,10 +876,7 @@ export function discoverLocalProviderExecutable(
     }
   }
 
-  for (const candidate of fallbacks) {
-    if (isRegularFile(candidate)) return candidate;
-  }
-  return undefined;
+  return fallbacks.find(isFile);
 }
 
 /** Resolves custom `configuredPath` -> in-app `<baseDir>/providers/bin/...` -> local `PATH` / installer binary. */
@@ -916,7 +908,7 @@ export function resolveEffectiveProviderBinary(input: {
   if (isCommandOnPath(input.defaultCommand, env, platform) !== undefined) {
     return input.defaultCommand;
   }
-  const offPathLocal = discoverLocalProviderExecutable(input.cliId, {
+  const offPathLocal = findOffPathProviderExecutable(input.cliId, {
     env,
     homeDirectory: input.homeDirectory,
     platform,
@@ -948,8 +940,7 @@ export function pruneCompileCacheDirectory(options: {
     if (
       activeResolved !== undefined &&
       options.runtimeKind !== undefined &&
-      activeResolved.startsWith(root) &&
-      NodeFS.existsSync(activeResolved)
+      p.relative(root, p.dirname(activeResolved)) === ""
     ) {
       try {
         NodeFS.writeFileSync(
@@ -961,18 +952,17 @@ export function pruneCompileCacheDirectory(options: {
     }
     const now = options.nowMs ?? Date.now();
     const maxAge = options.maxAgeMs ?? DEFAULT_COMPILE_CACHE_MAX_AGE_MS;
+    const cutoff = now - maxAge;
     for (const entry of NodeFS.readdirSync(root, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || !/^v\d/.test(entry.name)) continue;
       const full = p.join(root, entry.name);
-      if (activeResolved !== undefined && p.resolve(full) === activeResolved) continue;
+      if (activeResolved !== undefined && p.relative(full, activeResolved) === "") continue;
       try {
-        const stat = NodeFS.statSync(full);
-        let newestMtime = stat.mtimeMs;
-        for (const child of NodeFS.readdirSync(full)) {
-          const childStat = NodeFS.statSync(p.join(full, child));
-          if (childStat.mtimeMs > newestMtime) newestMtime = childStat.mtimeMs;
-        }
-        if (now - newestMtime > maxAge) {
+        if (NodeFS.statSync(full).mtimeMs >= cutoff) continue;
+        const hasRecentWrites = NodeFS.readdirSync(full).some(
+          (child) => NodeFS.statSync(p.join(full, child)).mtimeMs >= cutoff,
+        );
+        if (!hasRecentWrites) {
           NodeFS.rmSync(full, { recursive: true, force: true });
           removed += 1;
         }

@@ -35,6 +35,7 @@ import {
   NumberFieldInput,
 } from "../ui/number-field";
 import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
+import { WorktreeCleanupReview } from "./WorktreeCleanupReview";
 import { DatabaseStorageNotice } from "./DatabaseStorageNotice";
 import { AdvancedSettings } from "./AdvancedSettings";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
@@ -405,7 +406,10 @@ function CleanupSection() {
   const gt = useGT();
   const nowMinute = useNowMinute();
   const nowMs = Date.parse(`${nowMinute}:00.000Z`);
-  const { connectedEnvironments } = useSettingsScope();
+  const { connectedEnvironments, environments } = useSettingsScope();
+  const offline = (environments ?? connectedEnvironments).filter(
+    (item) => !connectedEnvironments.some((peer) => peer.environmentId === item.environmentId),
+  );
   const [pending, setPending] = useState(false);
   const run = useAtomCommand(serverEnvironment.runStorageCleanup);
   const supported = connectedEnvironments.filter(
@@ -443,7 +447,7 @@ function CleanupSection() {
       )
     );
   });
-  if (supported.length === 0) return null;
+  if (supported.length === 0 && offline.length === 0) return null;
   const summaries = supported.map((environment) => {
     const query = state.find((entry) => entry.environmentId === environment.environmentId);
     const report = query?.report ?? null;
@@ -477,16 +481,24 @@ function CleanupSection() {
             : gt("Cleanup hasn't run yet."),
     };
   });
-  const deleteNow = async () => {
+  const deleteNow = async (filesOnly: boolean) => {
     if (pending) return;
     setPending(true);
     await Promise.all(
       supported
+        .filter(
+          (environment) =>
+            (environment.serverConfig?.environment.capabilities.worktreeCleanupPreview === true) ===
+            filesOnly,
+        )
         .filter((environment) =>
           state.some((entry) => entry.environmentId === environment.environmentId && entry.allowed),
         )
         .map(async (environment) => {
-          const result = await run({ environmentId: environment.environmentId, input: {} });
+          const result = await run({
+            environmentId: environment.environmentId,
+            input: filesOnly ? { filesOnly: true } : {},
+          });
           if (result._tag === "Success") {
             const failures = result.value.entries.filter((entry) => entry.outcome === "failed");
             if (failures.length > 0)
@@ -523,17 +535,61 @@ function CleanupSection() {
             </span>
           }
           control={
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={pending || !hasRules || !state.some((entry) => entry.allowed)}
-              onClick={() => void deleteNow()}
-            >
-              {pending ? gt("Deleting…") : gt("Delete now")}
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              {supported.some(
+                (environment) =>
+                  environment.serverConfig?.environment.capabilities.worktreeCleanupPreview !==
+                  true,
+              ) && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={pending || !hasRules || !state.some((entry) => entry.allowed)}
+                  onClick={() => void deleteNow(false)}
+                >
+                  {pending ? gt("Deleting…") : gt("Delete now")}
+                </Button>
+              )}
+              {supported.some(
+                (environment) =>
+                  environment.serverConfig?.environment.capabilities.worktreeCleanupPreview &&
+                  (environment.serverConfig.settings.storageCleanup.logsAfterDays !== null ||
+                    environment.serverConfig.settings.storageCleanup.browserArtifactsAfterDays !==
+                      null),
+              ) && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={pending || !state.some((entry) => entry.allowed)}
+                  onClick={() => void deleteNow(true)}
+                >
+                  {gt("Clean expired logs and browser data")}
+                </Button>
+              )}
+            </div>
           }
         />
       </SettingsGroup>
+      {offline.map((environment) => (
+        <p key={environment.environmentId} className="text-sm text-muted-foreground">
+          {gt("{host} is offline. Worktree cleanup is awaiting verification.", {
+            host: environment.label,
+          })}
+        </p>
+      ))}
+      {summaries.map(
+        ({ environment, label }) =>
+          environment.serverConfig?.environment.capabilities.worktreeCleanupPreview && (
+            <WorktreeCleanupReview
+              key={environment.environmentId}
+              environmentId={environment.environmentId}
+              label={label}
+              allowed={state.some(
+                (entry) => entry.environmentId === environment.environmentId && entry.allowed,
+              )}
+            />
+          ),
+      )}
       {summaries.some(({ report }) => report !== null) && (
         <FoldedSettingsSection
           id="storage-cleanup-last-run"

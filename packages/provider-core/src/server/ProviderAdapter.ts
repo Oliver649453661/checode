@@ -691,6 +691,8 @@ export interface ProviderAdapterV2RollbackThreadInput {
 }
 
 export interface ProviderAdapterV2ForkThreadInput {
+  /** Standalone CLI copies must not inherit CheCode thread-scoped tool credentials. */
+  readonly destination?: "native-terminal";
   readonly sourceProviderThread: OrchestrationV2ProviderThread;
   readonly sourceProviderTurns?: ReadonlyArray<OrchestrationV2ProviderTurn>;
   readonly providerTurnId?: ProviderTurnId;

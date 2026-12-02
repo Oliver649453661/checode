@@ -111,6 +111,19 @@ export function createReviewEnvironmentAtoms<R, E>(
     });
   };
   return {
+    reviewNotes: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "review:notes",
+      tag: WS_METHODS.reviewListNotes,
+      staleTimeMs: 0,
+    }),
+    saveReviewNotes: createEnvironmentRpcCommand(runtime, {
+      label: "review:save-notes",
+      tag: WS_METHODS.reviewSaveNotes,
+    }),
+    deliverReviewNotes: createEnvironmentRpcCommand(runtime, {
+      label: "review:deliver-notes",
+      tag: WS_METHODS.reviewDeliverNotes,
+    }),
     branchCommits: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:review:branch-commits",
       tag: WS_METHODS.reviewGetBranchCommits,
