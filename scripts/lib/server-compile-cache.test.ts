@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import { expect, it } from "vite-plus/test";
 import { cacheKey, seedPreparedCache } from "./server-compile-cache.ts";
 
@@ -289,14 +290,22 @@ it.each(["app", "server"])(
       const producer = NodePath.join(root, "producer", "resources");
       const consumer = NodePath.join(root, "relocated", "resources");
       const relative = `${archive}.asar/apps/server/dist/binCli-fixture.mjs`;
-      NodeFS.mkdirSync(NodePath.dirname(NodePath.join(producer, relative)), { recursive: true });
+      const dist = NodePath.dirname(NodePath.join(producer, relative));
+      NodeFS.mkdirSync(dist, { recursive: true });
+      const chunks = Array.from({ length: 14 }, (_, i) => `part-${i}.mjs`);
+      for (const [i, chunk] of chunks.entries()) {
+        NodeFS.writeFileSync(
+          NodePath.join(dist, chunk),
+          `export default "${"x".repeat((i + 1) * 1024)}";`,
+        );
+      }
       NodeFS.writeFileSync(
         NodePath.join(producer, relative),
         "export const answer = 42; export const loadServer = () => import('./server-fixture.mjs');",
       );
       NodeFS.writeFileSync(
-        NodePath.join(producer, `${archive}.asar/apps/server/dist/server-fixture.mjs`),
-        "export const answer = 43;",
+        NodePath.join(dist, "server-fixture.mjs"),
+        [...chunks.map((file) => `import "./${file}";`), "export const answer = 43;"].join("\n"),
       );
       run(
         `import {generatePreparedServerCache} from ${JSON.stringify(helper)}; await generatePreparedServerCache(${JSON.stringify(producer)});`,
@@ -307,6 +316,17 @@ it.each(["app", "server"])(
           `if (${appImage}) process.env.APPIMAGE = "fixture"; import {enablePreparedServerCache} from ${JSON.stringify(helper)}; import {pathToFileURL} from 'node:url'; if(!enablePreparedServerCache(${JSON.stringify(NodePath.join(consumer, relative))},${JSON.stringify(NodePath.join(root, home))})) throw Error('cache disabled'); const m = await import(pathToFileURL(${JSON.stringify(NodePath.join(consumer, relative))}).href); if(m.answer!==42 || (await m.loadServer()).answer!==43) throw Error('source fallback failed');`,
         );
       const prepared = NodePath.join(consumer, "server-compile-cache");
+      const manifest = JSON.parse(
+        NodeFS.readFileSync(NodePath.join(prepared, "manifest.json"), "utf8"),
+      );
+      expect(manifest.entries).toHaveLength(
+        HostProcess.Platform.defaultValue() === "win32" ? 12 : chunks.length + 2,
+      );
+      expect(manifest.entries).toContainEqual(
+        expect.objectContaining({
+          module: `${archive}.asar/apps/server/dist/part-13.mjs`,
+        }),
+      );
       NodeFS.chmodSync(prepared, 0o555);
       try {
         const first = consume("first-user");

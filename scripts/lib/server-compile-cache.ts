@@ -164,16 +164,32 @@ export async function generatePreparedServerCache(resourcesInput: string): Promi
   await import(NodeURL.pathToFileURL(NodePath.join(dist, server)).href);
   NodeModule.flushCompileCache();
   const active = NodeModule.getCompileCacheDir()!;
-  const entries = files
+  const compiled = files
     .filter((file) => file.endsWith(".mjs"))
     .flatMap((file) => {
       const key = cacheKey(active, NodePath.join(dist, file));
-      if (!NodeFS.existsSync(NodePath.join(active, key))) return [];
-      NodeFS.copyFileSync(NodePath.join(active, key), NodePath.join(prepared, key));
-      return [{ module: `${archive}/apps/server/dist/${file}`, file: key }];
+      const stat = NodeFS.statSync(NodePath.join(active, key), { throwIfNoEntry: false });
+      return stat ? [{ file, key, size: stat.size }] : [];
     });
-  if (![cli, server].every((file) => entries.some((entry) => entry.module.endsWith(`/${file}`))))
+  const required = [cli, server];
+  if (!required.every((file) => compiled.some((entry) => entry.file === file)))
     throw new Error("Packaged engine cache key format is unsupported");
+  // Every Windows seed is a loose installer file. Keep both entry points and the largest
+  // bytecode files within the payload budget, including space for the optional WSL runtime.
+  const selected =
+    process.platform === "win32"
+      ? compiled
+          .toSorted(
+            (a, b) =>
+              Number(required.includes(b.file)) - Number(required.includes(a.file)) ||
+              b.size - a.size,
+          )
+          .slice(0, 12)
+      : compiled;
+  const entries = selected.map(({ file, key }) => {
+    NodeFS.copyFileSync(NodePath.join(active, key), NodePath.join(prepared, key));
+    return { module: `${archive}/apps/server/dist/${file}`, file: key };
+  });
   NodeFS.writeFileSync(
     NodePath.join(prepared, "manifest.json"),
     JSON.stringify({ format: 1, runtime: runtimeIdentity(), entries }),
