@@ -62,7 +62,21 @@ module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => 
       runner,
       `require(${JSON.stringify(helper)}).generatePreparedServerCache(${JSON.stringify(resources)}).then(()=>process.exit(0),e=>{console.error(e);process.exit(1)})`,
     );
-    result = spawnSync(executable, [runner], { env, encoding: "utf8", timeout: 120000 });
+    const generate = (engine) =>
+      spawnSync(engine, [runner], { env, encoding: "utf8", timeout: 120000 });
+    if (electronPlatformName === "win32") {
+      // Windows can retain the image mapping after exit. Leave the executable that
+      // electron-builder edits next untouched and run a sibling with the same DLLs.
+      const engine = path.join(appOutDir, `${path.basename(state)}.exe`);
+      fs.copyFileSync(executable, engine, fs.constants.COPYFILE_EXCL);
+      try {
+        result = generate(engine);
+      } finally {
+        fs.rmSync(engine, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+      }
+    } else {
+      result = generate(executable);
+    }
   } finally {
     fs.rmSync(state, { recursive: true, force: true });
   }
