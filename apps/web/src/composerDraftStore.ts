@@ -485,14 +485,13 @@ export interface ComposerThreadDraftState {
   interactionMode: ProviderInteractionMode | null;
 }
 
-export function composerDraftHasUserContent(
+export function composerDraftHasNonPromptContent(
   draft: ComposerThreadDraftState | null | undefined,
 ): boolean {
   if (!draft) {
     return false;
   }
   return (
-    draft.prompt.trim().length > 0 ||
     draft.images.length > 0 ||
     draft.files.length > 0 ||
     draft.persistedAttachments.length > 0 ||
@@ -503,6 +502,15 @@ export function composerDraftHasUserContent(
     draft.environmentContexts.length > 0 ||
     draft.replyTo !== null
   );
+}
+
+export function composerDraftHasUserContent(
+  draft: ComposerThreadDraftState | null | undefined,
+): boolean {
+  if (!draft) {
+    return false;
+  }
+  return draft.prompt.trim().length > 0 || composerDraftHasNonPromptContent(draft);
 }
 
 export interface DraftSessionState {
@@ -4665,10 +4673,35 @@ export function subscribeComposerDraftModelReconciliation(input: {
   ) => Atom.Atom<AsyncResult.AsyncResult<EnvironmentShellState, unknown>>;
   readonly pendingThreadIdsAtom: (environmentId: EnvironmentId) => Atom.Atom<ReadonlySet<ThreadId>>;
 }): () => void {
-  const draftsAtom = Atom.make(composerDraftStore.getState());
-  const unsubscribeDrafts = composerDraftStore.subscribe((state) =>
-    input.registry.set(draftsAtom, state),
-  );
+  const draftModelReconciliationChanged = (
+    previous: ComposerDraftStoreState,
+    next: ComposerDraftStoreState,
+  ): boolean => {
+    if (previous.draftThreadsByThreadKey !== next.draftThreadsByThreadKey) return true;
+    if (previous.draftsByThreadKey === next.draftsByThreadKey) return false;
+    const prevKeys = Object.keys(previous.draftsByThreadKey);
+    const nextKeys = Object.keys(next.draftsByThreadKey);
+    if (prevKeys.length !== nextKeys.length) return true;
+    for (const key of nextKeys) {
+      const prevDraft = previous.draftsByThreadKey[key];
+      const nextDraft = next.draftsByThreadKey[key];
+      if (!prevDraft || !nextDraft) return true;
+      if (
+        prevDraft.activeProvider !== nextDraft.activeProvider ||
+        prevDraft.modelSelectionByProvider !== nextDraft.modelSelectionByProvider
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  let previousReconciledState = composerDraftStore.getState();
+  const draftsAtom = Atom.make(previousReconciledState);
+  const unsubscribeDrafts = composerDraftStore.subscribe((state) => {
+    if (!draftModelReconciliationChanged(previousReconciledState, state)) return;
+    previousReconciledState = state;
+    input.registry.set(draftsAtom, state);
+  });
   const threadKeysAtom = Atom.map(
     input.threadRefsAtom,
     (refs) => new Set(refs.map(scopedThreadKey)),

@@ -232,21 +232,65 @@ export const make = Effect.gen(function* () {
   const vcsProcesses = yield* Semaphore.make(VCS_PROCESS_CONCURRENCY);
   const nonGitProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY);
   const backgroundProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY - 1);
-  const keyedProcesses = new Map<string, Semaphore.Semaphore>();
-  const keyedPermit = (concurrency: NonNullable<VcsProcessInput["concurrency"]>) => {
-    let semaphore = keyedProcesses.get(concurrency.key);
-    if (semaphore === undefined) {
-      semaphore = Semaphore.makeUnsafe(concurrency.limit);
-      keyedProcesses.set(concurrency.key, semaphore);
+  const keyedProcesses = new Map<
+    string,
+    { readonly semaphore: Semaphore.Semaphore; active: number }
+  >();
+  const keyedPermit =
+    (concurrency: NonNullable<VcsProcessInput["concurrency"]>) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          let entry = keyedProcesses.get(concurrency.key);
+          if (entry === undefined) {
+            entry = { semaphore: Semaphore.makeUnsafe(concurrency.limit), active: 0 };
+            keyedProcesses.set(concurrency.key, entry);
+          }
+          entry.active += 1;
+          return entry;
+        }),
+        (entry) => entry.semaphore.withPermits(1)(effect),
+        (entry) =>
+          Effect.sync(() => {
+            entry.active -= 1;
+            if (entry.active === 0 && keyedProcesses.get(concurrency.key) === entry) {
+              keyedProcesses.delete(concurrency.key);
+            }
+          }),
+      );
+
+  const hasGitConfigOverride = (env: NodeJS.ProcessEnv | undefined) => {
+    if (env === undefined) return false;
+    for (const key of Object.keys(env)) {
+      if ((hostPlatform === "win32" ? key.toUpperCase() : key).startsWith("GIT_CONFIG_")) {
+        return true;
+      }
     }
-    return semaphore.withPermits(1);
+    return false;
+  };
+  let cachedEnvFingerprint: string | undefined;
+  let cachedUnsetEnv: NodeJS.ProcessEnv = {};
+  let cachedServerGitConfigEnv: NodeJS.ProcessEnv = {};
+  const getBaseGitEnvs = () => {
+    const env = process.env;
+    const fingerprint = `${env["GIT_CONFIG_COUNT"] ?? ""}\0${env["GIT_DIR"] ?? ""}\0${env["GIT_WORK_TREE"] ?? ""}\0${env["GIT_COMMON_DIR"] ?? ""}\0${env["GIT_INDEX_FILE"] ?? ""}\0${env["GIT_OBJECT_DIRECTORY"] ?? ""}\0${env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] ?? ""}`;
+    if (cachedEnvFingerprint !== fingerprint) {
+      cachedEnvFingerprint = fingerprint;
+      cachedUnsetEnv = unsetInheritedRepositoryEnv(env, hostPlatform);
+      cachedServerGitConfigEnv = serverGitConfigEnv(env, hostPlatform);
+    }
+    return { unsetEnv: cachedUnsetEnv, serverGitConfig: cachedServerGitConfigEnv };
   };
 
-  const spawn = Effect.fn("VcsProcess.spawn")(function* (
+  const spawn = Effect.fnUntraced(function* (
     input: VcsProcessInput,
     baseError: VcsProcessErrorContext,
   ) {
     let failedExit = false;
+    const baseEnvs = getBaseGitEnvs();
+    const gitConfig = hasGitConfigOverride(input.env)
+      ? serverGitConfigEnv({ ...process.env, ...input.env }, hostPlatform)
+      : baseEnvs.serverGitConfig;
     const execution = processRunner
       .run({
         command: input.command,
@@ -257,14 +301,12 @@ export const make = Effect.gen(function* () {
         ...(input.onStdoutChunk !== undefined ? { onStdoutChunk: input.onStdoutChunk } : {}),
         ...(input.onSpawn !== undefined ? { onSpawn: input.onSpawn } : {}),
         env: {
-          ...(input.command === "git"
-            ? unsetInheritedRepositoryEnv(process.env, hostPlatform)
-            : {}),
+          ...(input.command === "git" ? baseEnvs.unsetEnv : {}),
           // Failures are read by English patterns; without LANG, macOS Git follows the system language.
           // LANGUAGE leaves LC_CTYPE, which hooks inherit, alone.
           ...(input.command === "git" ? { LANGUAGE: "C" } : {}),
           ...input.env,
-          ...serverGitConfigEnv({ ...process.env, ...input.env }, hostPlatform),
+          ...gitConfig,
         },
         timeout: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         maxOutputBytes: input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
@@ -322,7 +364,7 @@ export const make = Effect.gen(function* () {
       : execution;
   });
 
-  const runUnbounded = Effect.fn("VcsProcess.runUnbounded")(function* (input: VcsProcessInput) {
+  const runUnbounded = Effect.fnUntraced(function* (input: VcsProcessInput) {
     const baseError = {
       operation: input.operation,
       command: input.command,

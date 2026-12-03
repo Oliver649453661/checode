@@ -61,9 +61,9 @@ function hasExactDesktopOriginHeader(
   desktopOrigin: string,
 ): boolean {
   let matched = false;
-  for (const [name, value] of Object.entries(requestHeaders)) {
-    if (name.toLowerCase() !== "origin") continue;
-    if (value !== desktopOrigin) return false;
+  for (const name in requestHeaders) {
+    if (name !== "Origin" && name !== "origin" && name.toLowerCase() !== "origin") continue;
+    if (requestHeaders[name] !== desktopOrigin) return false;
     matched = true;
   }
   return matched;

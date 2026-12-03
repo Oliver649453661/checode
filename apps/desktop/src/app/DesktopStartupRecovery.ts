@@ -342,16 +342,28 @@ export const listen: Effect.Effect<
     if (Option.isSome(window) && !window.value.isDestroyed()) window.value.close();
   });
 
+  let startupSettled = false;
   const closeWhenMainReady = Effect.gen(function* () {
     if ((yield* SubscriptionRef.get(primaryBackendStartup))._tag !== "Ready") return;
     const main = yield* electronWindow.main;
-    if (Option.isSome(main) && !main.value.isDestroyed() && main.value.isVisible()) yield* close;
+    if (Option.isSome(main) && !main.value.isDestroyed() && main.value.isVisible()) {
+      yield* close;
+      startupSettled = true;
+    }
   });
 
   yield* electronApp.on(
     "browser-window-created",
     (_event: Electron.Event, window: Electron.BrowserWindow) => {
-      window.on("show", () => runFork(closeWhenMainReady));
+      if (startupSettled) return;
+      const onShow = () => {
+        if (startupSettled) {
+          if (typeof window.off === "function") window.off("show", onShow);
+          return;
+        }
+        runFork(closeWhenMainReady);
+      };
+      window.on("show", onShow);
     },
   );
 

@@ -10,8 +10,8 @@ import { GhosttyRuntime, loadGhosttyRuntime } from "./runtime";
 const GHOSTTY_SUCCESS = 0;
 const GHOSTTY_OUT_OF_SPACE = -3;
 // The pinned ABI measures max_scrollback in bytes despite its header saying lines.
-// Match Ghostty's default scrollback-limit.
-const MAX_SCROLLBACK_BYTES = 10_000_000;
+// 3 MB holds ~30k+ terminal lines (well above server scrollback retention) while cutting WASM heap per tab.
+const MAX_SCROLLBACK_BYTES = 3_000_000;
 // wasm32 GhosttyTerminalSelectionFormatOptions layout at the pinned libghostty-vt revision.
 const SELECTION_FORMAT_OPTIONS_SIZE = 16;
 const PALETTE_BYTES = 256 * 3;

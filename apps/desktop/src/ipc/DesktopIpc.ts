@@ -267,7 +267,6 @@ export const makeIpcMethod = <
       decode(raw).pipe(
         Effect.flatMap((input) => method.handler(input, event)),
         Effect.flatMap(encode),
-        Effect.withSpan("desktop.ipc.method", { attributes: { channel: method.channel } }),
       ),
   };
 };
@@ -311,12 +310,6 @@ export const makeSyncIpcMethod = <
 
   return {
     channel: method.channel,
-    handler: () =>
-      method
-        .handler()
-        .pipe(
-          Effect.flatMap(encode),
-          Effect.withSpan("desktop.ipc.method", { attributes: { channel: method.channel } }),
-        ),
+    handler: () => method.handler().pipe(Effect.flatMap(encode)),
   };
 };

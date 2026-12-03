@@ -398,19 +398,26 @@ function spanToTraceRecord(span: SerializableSpan): EffectTraceRecord {
     startTimeUnixNano: String(status.startTime),
     endTimeUnixNano: String(status.endTime),
     durationMs: Number(status.endTime - status.startTime) / 1_000_000,
-    attributes: truncateTraceAttributes(
-      compactTraceAttributes(Object.fromEntries(span.attributes)),
-    ),
-    events: span.events.map(([name, startTime, attributes]) => ({
-      name,
-      timeUnixNano: String(startTime),
-      attributes: truncateTraceAttributes(compactTraceAttributes(attributes)),
-    })),
-    links: span.links.map((link) => ({
-      traceId: link.span.traceId,
-      spanId: link.span.spanId,
-      attributes: truncateTraceAttributes(compactTraceAttributes(link.attributes)),
-    })),
+    attributes:
+      span.attributes.size === 0
+        ? {}
+        : truncateTraceAttributes(compactTraceAttributes(Object.fromEntries(span.attributes))),
+    events:
+      span.events.length === 0
+        ? []
+        : span.events.map(([name, startTime, attributes]) => ({
+            name,
+            timeUnixNano: String(startTime),
+            attributes: truncateTraceAttributes(compactTraceAttributes(attributes)),
+          })),
+    links:
+      span.links.length === 0
+        ? []
+        : span.links.map((link) => ({
+            traceId: link.span.traceId,
+            spanId: link.span.spanId,
+            attributes: truncateTraceAttributes(compactTraceAttributes(link.attributes)),
+          })),
     exit: formatTraceExit(status.exit),
   };
 }
@@ -431,7 +438,8 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
   let buffer: Array<{ readonly text: string; readonly bytes: number }> = [];
   let bufferBytes = 0;
   const maxBufferBytes = Math.max(options.maxBytes, 4 * 1024 * 1024);
-  const flushRequests = yield* Queue.sliding<void>(1);
+  const pendingData = yield* Queue.sliding<void>(1);
+  const immediateFlush = yield* Queue.sliding<void>(1);
   const flushSemaphore = yield* Semaphore.make(1);
   let writeFailing = false;
   let droppedCount = 0;
@@ -526,9 +534,20 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
     );
 
   yield* Effect.addFinalizer(() => flush.pipe(Effect.ignore));
+  // Wait on pendingData when idle so no background timer fires when no traces are written.
   yield* Effect.forkScoped(
-    Queue.take(flushRequests).pipe(
-      Effect.timeoutOption(`${options.batchWindowMs} millis`),
+    Queue.take(pendingData).pipe(
+      Effect.andThen(
+        Effect.suspend(() =>
+          buffer.length >= FLUSH_BUFFER_THRESHOLD
+            ? Effect.void
+            : Queue.take(immediateFlush).pipe(
+                Effect.timeoutOption(`${options.batchWindowMs} millis`),
+                Effect.asVoid,
+              ),
+        ),
+      ),
+      Effect.andThen(Queue.clear(immediateFlush)),
       Effect.andThen(flush),
       Effect.forever,
     ),
@@ -547,8 +566,11 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
         }
         buffer.push({ text, bytes });
         bufferBytes += bytes;
+        if (buffer.length === 1) {
+          Queue.offerUnsafe(pendingData, undefined);
+        }
         if (buffer.length >= FLUSH_BUFFER_THRESHOLD) {
-          Queue.offerUnsafe(flushRequests, undefined);
+          Queue.offerUnsafe(immediateFlush, undefined);
         }
       } catch {
         return;
@@ -600,6 +622,21 @@ export const withoutRoutineSpans = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   });
 
 const SLOW_ROUTINE_SPAN_NANOS = 10_000_000n;
+const HEX_BYTES = Array.from({ length: 256 }, (_, index) => index.toString(16).padStart(2, "0"));
+const randomHexPool = new Uint8Array(256);
+let randomHexPoolOffset = randomHexPool.length;
+
+function randomHex(byteCount: number): string {
+  if (randomHexPoolOffset + byteCount > randomHexPool.length) {
+    crypto.getRandomValues(randomHexPool);
+    randomHexPoolOffset = 0;
+  }
+  let result = "";
+  for (let index = 0; index < byteCount; index += 1) {
+    result += HEX_BYTES[randomHexPool[randomHexPoolOffset++]!]!;
+  }
+  return result;
+}
 
 class LocalFileSpan implements Tracer.Span {
   readonly _tag = "Span";
@@ -615,27 +652,35 @@ class LocalFileSpan implements Tracer.Span {
   status: Tracer.SpanStatus;
   attributes: Map<string, unknown>;
   events: Array<[name: string, startTime: bigint, attributes: Record<string, unknown>]>;
-  private readonly delegate: Tracer.Span;
+  private readonly delegate: Tracer.Span | undefined;
   private readonly sampleRoutineSpans: boolean;
   private readonly push: (record: EffectTraceRecord) => void;
 
   constructor(
     options: Parameters<Tracer.Tracer["span"]>[0],
-    delegate: Tracer.Span,
+    delegate: Tracer.Span | undefined,
     push: (record: EffectTraceRecord) => void,
     sampleRoutineSpans: boolean,
   ) {
     this.delegate = delegate;
     this.sampleRoutineSpans = sampleRoutineSpans;
     this.push = push;
-    this.name = delegate.name;
-    this.spanId = delegate.spanId;
-    this.traceId = delegate.traceId;
+    this.name = delegate ? delegate.name : options.name;
+    this.spanId = delegate ? delegate.spanId : randomHex(8);
+    this.traceId = delegate
+      ? delegate.traceId
+      : Option.isSome(options.parent)
+        ? options.parent.value.traceId
+        : randomHex(16);
     this.parent = options.parent;
     this.annotations = options.annotations;
-    this.links = [...options.links];
-    this.sampled = delegate.sampled;
-    this.kind = delegate.kind;
+    this.links = options.links.length === 0 ? [] : [...options.links];
+    this.sampled = delegate
+      ? delegate.sampled
+      : Option.isSome(options.parent)
+        ? options.parent.value.sampled
+        : true;
+    this.kind = delegate ? delegate.kind : options.kind;
     this.status = {
       _tag: "Started",
       startTime: options.startTime,
@@ -653,7 +698,9 @@ class LocalFileSpan implements Tracer.Span {
       endTime,
       exit: traceExit,
     };
-    this.delegate.end(endTime, redactExitCredentials(traceExit));
+    if (this.delegate !== undefined) {
+      this.delegate.end(endTime, redactExitCredentials(traceExit));
+    }
 
     if (this.sampled && !(this.sampleRoutineSpans && this.isDroppableRoutine(endTime, traceExit))) {
       this.push(spanToTraceRecord(this));
@@ -678,7 +725,7 @@ class LocalFileSpan implements Tracer.Span {
         ? redactUrlCredentials(value)
         : value;
     this.attributes.set(key, recorded);
-    this.delegate.attribute(key, recorded);
+    this.delegate?.attribute(key, recorded);
   }
 
   event(name: string, startTime: bigint, attributes?: Record<string, unknown>): void {
@@ -688,12 +735,12 @@ class LocalFileSpan implements Tracer.Span {
         ? { ...attributes, "effect.cause": redactUrlCredentials(cause) }
         : (attributes ?? {});
     this.events.push([name, startTime, nextAttributes]);
-    this.delegate.event(name, startTime, nextAttributes);
+    this.delegate?.event(name, startTime, nextAttributes);
   }
 
   addLinks(links: ReadonlyArray<Tracer.SpanLink>): void {
     this.links.push(...links);
-    this.delegate.addLinks(links);
+    this.delegate?.addLinks(links);
   }
 }
 
@@ -710,22 +757,18 @@ export const makeLocalFileTracer = Effect.fn("makeLocalFileTracer")(function* (
       ...(options.onFlush ? { onFlush: options.onFlush } : {}),
     }));
 
-  const delegate =
-    options.delegate ??
-    Tracer.make({
-      span: (spanOptions) => new Tracer.NativeSpan(spanOptions),
-    });
+  const delegate = options.delegate;
 
   return Tracer.make({
     span(spanOptions) {
       return new LocalFileSpan(
         spanOptions,
-        delegate.span(spanOptions),
+        delegate?.span(spanOptions),
         sink.push,
         options.sampleRoutineSpans === true,
       );
     },
-    ...(delegate.context ? { context: delegate.context } : {}),
+    ...(delegate?.context ? { context: delegate.context } : {}),
   });
 });
 

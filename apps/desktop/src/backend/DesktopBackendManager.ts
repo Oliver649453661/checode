@@ -280,6 +280,7 @@ export interface BackendInstanceSpec {
   readonly onMigrationProgress?: (
     progress: DatabaseMigrationProgress | null,
   ) => Effect.Effect<void>;
+  readonly onChange?: Effect.Effect<void>;
 }
 
 interface ActiveBackendRun {
@@ -742,6 +743,14 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const httpClient = yield* HttpClient.HttpClient;
   const state = yield* SubscriptionRef.make(initialState);
+  if (spec.onChange !== undefined) {
+    const notifyChange = spec.onChange;
+    yield* SubscriptionRef.changes(state).pipe(
+      Stream.drop(1),
+      Stream.runForEach(() => notifyChange.pipe(Effect.ignore)),
+      Effect.forkIn(parentScope),
+    );
+  }
   const mutex = yield* Semaphore.make(1);
   const outputTail = yield* Ref.make("");
   const migrationProgress = yield* Ref.make<DatabaseMigrationProgress | null>(null);

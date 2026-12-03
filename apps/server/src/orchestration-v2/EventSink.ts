@@ -1031,12 +1031,16 @@ const layerBase: Layer.Layer<
         (input?.threadId === undefined || stored.event.threadId === input.threadId) &&
         (input?.eventType === undefined || stored.event.type === input.eventType);
       const replay = (throughSequence: number) =>
-        catchUp({
-          afterSequence,
-          throughSequence,
-          ...(input?.threadId === undefined ? {} : { threadId: input.threadId }),
-          ...(input?.eventType === undefined ? {} : { eventType: input.eventType }),
-        }).pipe(Stream.filter(matches));
+        throughSequence <= afterSequence
+          ? Stream.empty
+          : catchUp({
+              afterSequence,
+              throughSequence,
+              ...(input?.threadId === undefined ? {} : { threadId: input.threadId }),
+              ...(input?.eventType === undefined ? {} : { eventType: input.eventType }),
+            }).pipe(Stream.filter(matches));
+      const latestSequenceInput =
+        input?.threadId === undefined ? undefined : { threadId: input.threadId };
       return Stream.unwrap(
         Effect.gen(function* () {
           let pubsub = liveEvents;
@@ -1053,7 +1057,7 @@ const layerBase: Layer.Layer<
           if (input?.bounded === true) {
             return replayAndBufferProjectedLiveEvents({
               subscribe: PubSub.subscribe(pubsub),
-              latestSequence: eventStore.latestSequence(),
+              latestSequence: eventStore.latestSequence(latestSequenceInput),
               afterSequence,
               filter: matches,
               replay,
@@ -1061,7 +1065,7 @@ const layerBase: Layer.Layer<
             });
           }
           const subscription = yield* PubSub.subscribe(pubsub);
-          const highWater = yield* eventStore.latestSequence();
+          const highWater = yield* eventStore.latestSequence(latestSequenceInput);
           const live = Stream.fromSubscription(subscription).pipe(
             Stream.filter((stored) => stored.sequence > Math.max(highWater, afterSequence)),
             Stream.filter(matches),

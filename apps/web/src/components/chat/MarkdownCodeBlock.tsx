@@ -29,7 +29,7 @@ import { reportMarkdownActionFailure } from "./markdownActionFailure";
 import { PierreEntryIcon } from "./PierreEntryIcon";
 
 const MAX_HIGHLIGHT_CACHE_ENTRIES = 500;
-const MAX_HIGHLIGHT_CACHE_MEMORY_BYTES = 50 * 1024 * 1024;
+const MAX_HIGHLIGHT_CACHE_MEMORY_BYTES = 12 * 1024 * 1024;
 
 const highlightedCodeCache = new LRUCache<string>(
   MAX_HIGHLIGHT_CACHE_ENTRIES,
@@ -330,9 +330,12 @@ function UncachedShikiCodeBlock({
   preserveLines,
 }: UncachedShikiCodeBlockProps) {
   const highlighter = use(getSyntaxHighlighterPromise(language));
-  const incrementalHighlight = preserveLines
-    ? createIncrementalHighlightedDocument(highlighter, language, themeName)
-    : null;
+  // Keep the WASM StreamTokenizer only while actively streaming; once streaming completes,
+  // dispose it immediately while keeping HighlightedCodeLines mounted so selection is preserved.
+  const incrementalHighlight =
+    preserveLines && isStreaming
+      ? createIncrementalHighlightedDocument(highlighter, language, themeName)
+      : null;
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- disposes the incremental Shiki highlighter when it is replaced or the block unmounts
   useEffect(() => () => incrementalHighlight?.dispose(), [incrementalHighlight]);
   const highlighted = (() => {

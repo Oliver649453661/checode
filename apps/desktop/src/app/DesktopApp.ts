@@ -14,6 +14,7 @@ import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
 import { installDesktopIpcHandlers } from "../ipc/DesktopIpcHandlers.ts";
+import { watchLocalEnvironmentBootstraps } from "../ipc/methods/window.ts";
 import * as DesktopAppActivation from "./DesktopAppActivation.ts";
 import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
 import * as DesktopClerk from "./DesktopClerk.ts";
@@ -102,16 +103,13 @@ const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(functio
 
   const net = yield* NetService.NetService;
   for (let port = DEFAULT_DESKTOP_BACKEND_PORT; port <= MAX_TCP_PORT; port += 1) {
-    let availableOnEveryHost = true;
+    const availability = yield* Effect.forEach(
+      DESKTOP_BACKEND_PORT_PROBE_HOSTS,
+      (host) => net.canListenOnHost(port, host),
+      { concurrency: DESKTOP_BACKEND_PORT_PROBE_HOSTS.length },
+    );
 
-    for (const host of DESKTOP_BACKEND_PORT_PROBE_HOSTS) {
-      if (!(yield* net.canListenOnHost(port, host))) {
-        availableOnEveryHost = false;
-        break;
-      }
-    }
-
-    if (availableOnEveryHost) {
+    if (availability.every(Boolean)) {
       return {
         port,
         selectedByScan: true,
@@ -405,9 +403,14 @@ const startup = Effect.gen(function* () {
   if (environment.platform === "win32" && isNonSystemWindowsDrivePath(environment.baseDir)) {
     const tmpDir = environment.path.join(environment.baseDir, "tmp");
     const crashDir = environment.path.join(environment.baseDir, "logs", "crashes");
-    yield* fileSystem.makeDirectory(tmpDir, { recursive: true }).pipe(Effect.ignore);
-    yield* fileSystem.makeDirectory(crashDir, { recursive: true }).pipe(Effect.ignore);
-    yield* fileSystem.makeDirectory(environment.logDir, { recursive: true }).pipe(Effect.ignore);
+    yield* Effect.all(
+      [
+        fileSystem.makeDirectory(tmpDir, { recursive: true }).pipe(Effect.ignore),
+        fileSystem.makeDirectory(crashDir, { recursive: true }).pipe(Effect.ignore),
+        fileSystem.makeDirectory(environment.logDir, { recursive: true }).pipe(Effect.ignore),
+      ],
+      { concurrency: "unbounded" },
+    );
     yield* electronApp.setPath("sessionData", userDataPath);
     yield* electronApp.setPath("temp", tmpDir);
     yield* electronApp.setPath("logs", environment.logDir);
@@ -450,6 +453,7 @@ const startup = Effect.gen(function* () {
   const backendStarted = yield* startLocalBackend.pipe(
     Effect.catchCause((cause) => fatalStartupCause("bootstrap", cause)),
   );
+  yield* watchLocalEnvironmentBootstraps().pipe(Effect.forkScoped);
   yield* previewPasskeys.configure;
   yield* applicationMenu.configure;
   // Portal identity is prepared pre-ready; MIME helpers must not gate the backend or window.

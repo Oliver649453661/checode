@@ -812,6 +812,10 @@ export class GhosttyTerminalSurface {
       this.linkRowStability = [];
       this.cancelRender();
       this.setSelectionAutoscroll(0);
+      // Release the HiDPI canvas backing store while hidden; setVisible(true) calls fit() to restore it.
+      this.canvas.width = 0;
+      this.canvas.height = 0;
+      this.canvasConfigured = false;
       return;
     }
     this.fit();

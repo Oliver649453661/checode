@@ -1284,6 +1284,21 @@ export function createEnvironmentThreadStateAtoms<R, E>(
     E
   >,
 ) {
+  // Bound how many recently visited inactive thread snapshots stay warm in memory at once.
+  const MAX_RETAINED_THREAD_RESUMES = 8;
+  const recentResumes = new Map<string, ThreadResumeCache>();
+  const touchResume = (key: string, resume: ThreadResumeCache) => {
+    recentResumes.delete(key);
+    recentResumes.set(key, resume);
+    if (recentResumes.size <= MAX_RETAINED_THREAD_RESUMES) return;
+    for (const [candidateKey, candidate] of recentResumes) {
+      if (recentResumes.size <= MAX_RETAINED_THREAD_RESUMES) break;
+      if (candidateKey === key) continue;
+      if (candidate.owner !== undefined) continue;
+      candidate.snapshot = undefined;
+      recentResumes.delete(candidateKey);
+    }
+  };
   // Cache definitions must outlive collectible live-atom definitions. The
   // registry retains these nodes without retaining environment or RPC scopes.
   const resumeFamily = Atom.family((key: string) =>
@@ -1303,6 +1318,7 @@ export function createEnvironmentThreadStateAtoms<R, E>(
         (get) => {
           get.mount(resumeAtom);
           const resume = get.once(resumeAtom);
+          touchResume(key, resume);
           const live = threadStateChanges(environmentId, threadId, resume);
           return resume.snapshot === undefined
             ? live

@@ -305,6 +305,8 @@ export class BrowserSession extends Context.Service<
       namespace?: BrowserSessionPartitionNamespace,
     ) => Effect.Effect<string, BrowserSessionPartitionDerivationError>;
     readonly isPartition: (partition: string) => boolean;
+    /** Pins the default session UA and app fallback without eagerly instantiating a preview partition. */
+    readonly prepareUserAgent?: () => Effect.Effect<void>;
     readonly getSession: (
       scope?: string,
       persistent?: boolean,
@@ -674,13 +676,41 @@ export const make = Effect.gen(function* BrowserSessionMake() {
     }
   });
 
-  /** Camera and microphone answers by Session; clearing a profile's cookies forgets them too. */
+  /** Camera, microphone, clipboard and geolocation answers by Session; clearing a profile's cookies forgets them too. */
   const mediaConsentBySession = new WeakMap<Session, MediaConsent>();
+  const permissionDecisionsBySession = new WeakMap<
+    Session,
+    {
+      readonly "clipboard-read": Map<string, boolean>;
+      readonly geolocation: Map<string, boolean>;
+    }
+  >();
   const forgetMediaDecisions = (browserSession: Session): void => {
     const consent = mediaConsentBySession.get(browserSession);
-    if (consent === undefined) return;
-    consent.resets += 1;
-    consent.decisions.clear();
+    if (consent !== undefined) {
+      consent.resets += 1;
+      consent.decisions.clear();
+    }
+    const permissions = permissionDecisionsBySession.get(browserSession);
+    if (permissions !== undefined) {
+      permissions["clipboard-read"].clear();
+      permissions.geolocation.clear();
+    }
+  };
+
+  let previewUserAgentPrepared = false;
+  const applyPreviewUserAgent = (): void => {
+    if (previewUserAgentPrepared) return;
+    // Sites refuse the app and Electron tokens. Workers read only the app-wide fallback, and a
+    // page whose workers disagree with it fails Turnstile (600010), so a session override can't
+    // do this. The app window's session follows the fallback too, so it is pinned first.
+    const nativeUserAgent = app.userAgentFallback;
+    const previewUserAgent = chromeUserAgent(nativeUserAgent, process.versions.chrome);
+    if (previewUserAgent !== nativeUserAgent) {
+      session.defaultSession.setUserAgent(nativeUserAgent);
+      app.userAgentFallback = previewUserAgent;
+    }
+    previewUserAgentPrepared = true;
   };
 
   const sessionsRef = yield* SynchronizedRef.make<ReadonlyMap<string, Session>>(new Map());
@@ -715,15 +745,7 @@ export const make = Effect.gen(function* BrowserSessionMake() {
       if (existing) return Effect.succeed([existing, sessions] as const);
       return Effect.try({
         try: () => {
-          // Sites refuse the app and Electron tokens. Workers read only the app-wide fallback, and a
-          // page whose workers disagree with it fails Turnstile (600010), so a session override can't
-          // do this. The app window's session follows the fallback too, so it is pinned first.
-          const nativeUserAgent = app.userAgentFallback;
-          const previewUserAgent = chromeUserAgent(nativeUserAgent, process.versions.chrome);
-          if (previewUserAgent !== nativeUserAgent) {
-            session.defaultSession.setUserAgent(nativeUserAgent);
-            app.userAgentFallback = previewUserAgent;
-          }
+          applyPreviewUserAgent();
           const browserSession = session.fromPartition(partition);
           // Each session has its own dictionaries; the app window's follow the OS the same way.
           if (platform !== "darwin") {
@@ -740,6 +762,7 @@ export const make = Effect.gen(function* BrowserSessionMake() {
             "clipboard-read": new Map<string, boolean>(),
             geolocation: new Map<string, boolean>(),
           };
+          permissionDecisionsBySession.set(browserSession, permissionDecisions);
           const confirmOriginPermission = (
             requester: WebContents,
             permission: keyof typeof permissionDecisions,
@@ -975,6 +998,9 @@ export const make = Effect.gen(function* BrowserSessionMake() {
     isPartition: (partition) =>
       partition.startsWith(PREVIEW_PARTITION_PREFIX) ||
       partition.startsWith(PREVIEW_EPHEMERAL_PARTITION_PREFIX),
+    prepareUserAgent: Effect.fnUntraced(function* () {
+      yield* Effect.sync(applyPreviewUserAgent);
+    }),
     getSession,
     clearCookies: Effect.fn("BrowserSession.clearCookies")(function* (partitions?) {
       const sessions = yield* SynchronizedRef.get(sessionsRef);

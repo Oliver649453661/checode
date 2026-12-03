@@ -35,6 +35,8 @@ export interface SqliteClientConfig {
   readonly spanAttributes?: Record<string, unknown> | undefined;
   /** Ignored for in-memory databases, which cannot share a second connection. */
   readonly readerWorker?: boolean | undefined;
+  /** Number of concurrent read-only SQLite worker threads (defaults to 4). */
+  readonly readerPoolSize?: number | undefined;
   /** Runs the writer and WAL checkpoints off the event loop. Ignored for in-memory databases. */
   readonly writerWorker?: boolean | undefined;
 }
@@ -207,25 +209,32 @@ const describe = (error) => ({
   errstr: error && error.errstr,
 });
 let db;
+const received = workerData.received;
 try {
   // A read-only open cannot be undone by SQL, unlike PRAGMA query_only.
   const next = new DatabaseSync(workerData.filename, {
     readOnly: workerData.readOnly,
     allowExtension: workerData.allowExtension,
   });
-  next.exec("PRAGMA busy_timeout = 5000;");
+  next.exec(
+    workerData.readOnly
+      ? "PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8000; PRAGMA mmap_size = 67108864;"
+      : "PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000; PRAGMA mmap_size = 67108864;",
+  );
   // Reads the header, so a file that is not a database fails here rather than on first use.
   const mode = String(next.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase();
   // Without WAL a reader's shared lock blocks the writer's commits, so refuse.
   if (workerData.requireWal && mode !== "wal") {
     throw Object.assign(new Error("database uses journal_mode " + mode + ", not wal"), { code: ${JSON.stringify(NOT_WAL)} });
   }
+  const sqliteVersion = String(next.prepare("SELECT sqlite_version() AS version").get().version);
   db = next;
-  parentPort.postMessage({ type: "ready" });
+  parentPort.postMessage({ type: "ready", sqliteVersion });
 } catch (error) {
   parentPort.postMessage({ type: "unavailable", ...describe(error) });
 }
 const statements = new Map();
+const statementHasRows = new WeakMap();
 const prepare = (sql, cached) => {
   if (!cached) return db.prepare(sql);
   let statement = statements.get(sql);
@@ -247,7 +256,7 @@ parentPort.on("message", (request) => {
     parentPort.close();
     return;
   }
-  const { id, sql, params, cached, values, raw, safeIntegers, received, savepoints } = request;
+  const { id, sql, params, cached, values, raw, safeIntegers, savepoints } = request;
   let operation = "open";
   let iterator;
   try {
@@ -258,7 +267,12 @@ parentPort.on("message", (request) => {
     const statement = prepare(sql, cached);
     operation = "execute";
     statement.setReadBigInts(safeIntegers);
-    if (statement.columns().length > 0) {
+    let hasRows = statementHasRows.get(statement);
+    if (hasRows === undefined) {
+      hasRows = statement.columns().length > 0;
+      statementHasRows.set(statement, hasRows);
+    }
+    if (hasRows) {
       statement.setReturnArrays(values);
       let rows = [];
       let bytes = 0;
@@ -319,7 +333,7 @@ interface WorkerFailure {
 }
 
 type WorkerStartup =
-  | { readonly type: "ready" }
+  | { readonly type: "ready"; readonly sqliteVersion?: string }
   | ({ readonly type: "unavailable" } & WorkerFailure);
 
 type WorkerReply =
@@ -363,6 +377,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   readonly role: "reader" | "writer";
   readonly readOnly: boolean;
   readonly onReply?: () => void;
+  readonly onReadyVersion?: (version: string) => void;
 }) {
   const label = options.role === "reader" ? "Database reader" : "Database writer";
   const readOnly = options.readOnly;
@@ -380,6 +395,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   let writerStopped: string | undefined;
 
   const start = () => {
+    const received = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
     const worker = new NodeWorkerThreads.Worker(workerSource, {
       eval: true,
       workerData: {
@@ -388,6 +404,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         requireWal: options.role === "reader",
         allowExtension: false,
         prepareCacheSize: 200,
+        received,
       },
     });
     let announce: (startup: WorkerStartup) => void = () => {};
@@ -399,7 +416,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       number,
       {
         readonly endsTransaction: boolean;
-        readonly received: Int32Array;
+        readonly maybeWrite: boolean;
         readonly rows: Array<unknown>;
         readonly resume: (reply: WorkerReply) => void;
       }
@@ -420,6 +437,9 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
     };
     worker.on("message", (reply: WorkerReply | WorkerStartup) => {
       if ("type" in reply) {
+        if (reply.type === "ready" && reply.sqliteVersion !== undefined) {
+          options.onReadyVersion?.(reply.sqliteVersion);
+        }
         announce(reply);
         if (pending.size === 0) worker.unref();
         return;
@@ -428,13 +448,15 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       if (request === undefined) return;
       if ("rows" in reply && reply.more) {
         for (const row of reply.rows) request.rows.push(row);
-        Atomics.store(request.received, 0, 1);
-        Atomics.notify(request.received, 0);
+        Atomics.store(received, 0, 1);
+        Atomics.notify(received, 0);
         return;
       }
       pending.delete(reply.id);
       if (pending.size === 0) worker.unref();
-      options.onReply?.();
+      if (request.maybeWrite) {
+        options.onReply?.();
+      }
       if ("rows" in reply && request.rows.length > 0) {
         for (const row of reply.rows) request.rows.push(row);
         request.resume({ id: reply.id, rows: request.rows });
@@ -457,12 +479,13 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             : Effect.fail(failedWith({ message: stoppedMessage }, "execute"));
         }
         const safeIntegers = Boolean(Context.get(fiber.context, Client.SafeIntegers));
+        const maybeWrite =
+          !readOnly && !/^\s*(?:SELECT|PRAGMA|EXPLAIN|BEGIN|SAVEPOINT|RELEASE)\b/i.test(input.sql);
         const reply = Effect.callback<ReadonlyArray<any>, SqlError>((resume) => {
           const id = nextRequestId++;
-          const received = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
           pending.set(id, {
             endsTransaction,
-            received,
+            maybeWrite,
             rows: [],
             resume: (reply) =>
               resume(
@@ -478,7 +501,6 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             safeIntegers,
             ...input,
             cached,
-            received,
             savepoints: [...pendingSavepoints],
           };
           // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
@@ -724,12 +746,15 @@ const sqliteVersion = () => {
 };
 
 // Returns the writer's per-statement notification, or undefined when the writer checkpoints alone.
-const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
+const startCheckpointWorker = Effect.fnUntraced(function* (
+  filename: string,
+  knownVersion?: string,
+) {
   const warn = (reason: string) =>
     Effect.logWarning("SQLite checkpoint worker unavailable; the writer checkpoints its own WAL", {
       reason,
     });
-  const version = sqliteVersion();
+  const version = knownVersion ?? sqliteVersion();
   const [major = 0, minor = 0] = version.split(".").map(Number);
   // Older SQLite treats NOOP as PASSIVE, so counting frames would checkpoint on every write.
   if (major < 3 || (major === 3 && minor < 51)) {
@@ -929,19 +954,23 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const semaphore = yield* Semaphore.make(1);
   const writerWorker = options.writerWorker === true && isFileDatabase;
   let checkpointAfterWrite: (() => void) | undefined;
+  let writerSqliteVersion: string | undefined;
   const writerConnection: Effect.Effect<Connection, SqlError> = writerWorker
     ? yield* makeWorkerConnection({
         filename: options.filename,
         role: "writer",
         readOnly: options.readonly ?? false,
         onReply: () => checkpointAfterWrite?.(),
+        onReadyVersion: (version) => {
+          writerSqliteVersion = version;
+        },
       })
     : Effect.succeed(yield* makeConnection);
   // Opening now fails the layer for a file that is not a database, not its first query.
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
   if (writerWorker && options.readonly !== true) {
-    checkpointAfterWrite = yield* startCheckpointWorker(options.filename);
+    checkpointAfterWrite = yield* startCheckpointWorker(options.filename, writerSqliteVersion);
     if (checkpointAfterWrite !== undefined) {
       yield* opened.executeUnprepared(
         `PRAGMA wal_autocheckpoint = ${WRITER_BACKSTOP_FRAMES}`,
@@ -951,9 +980,10 @@ const make = Effect.fn("makeWithDatabase")(function* (
     }
   }
   const readerPool = { unavailable: false };
+  const readerPoolSize = Math.max(1, options.readerPoolSize ?? READER_POOL_SIZE);
   const readers =
     options.readerWorker && isFileDatabase
-      ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () =>
+      ? yield* Effect.forEach(Array.from({ length: readerPoolSize }), () =>
           Effect.map(
             Effect.all([makeReader(options.filename, readerPool), Semaphore.make(1)]),
             ([acquire, lock]) => ({

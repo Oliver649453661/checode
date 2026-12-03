@@ -134,7 +134,11 @@ export const make = Effect.gen(function* () {
     FileSystem.FileSystem | DesktopEnvironment.DesktopEnvironment
   >();
   const [ico, icns, png] = yield* Effect.all(
-    [resolveIconPath("ico"), resolveIconPath("icns"), resolveIconPath("png")] as const,
+    [
+      environment.platform === "win32" ? resolveIconPath("ico") : Effect.succeedNone,
+      Effect.succeedNone,
+      environment.platform !== "win32" ? resolveIconPath("png") : Effect.succeedNone,
+    ] as const,
     { concurrency: "unbounded" },
   );
   const iconPaths = { ico, icns, png } satisfies DesktopIconPaths;

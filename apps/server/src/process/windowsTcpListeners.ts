@@ -1,3 +1,4 @@
+import { routineSpan } from "@cheche/shared/observability";
 import { LSOF_LOCAL_HOST_TOKENS } from "@cheche/shared/preview";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -40,10 +41,9 @@ const exitedWithError = (result: ProcessRunner.ProcessRunOutput): boolean =>
   result.code !== null && result.code !== 0;
 
 /** Resolves to `null` when either query exits nonzero. */
-export const queryWindowsTcpListeners = Effect.fn("windowsTcpListeners.query")(function* (
-  processRunner: ProcessRunner.ProcessRunner["Service"],
-  netstatCommand: string,
-) {
+export const queryWindowsTcpListeners = Effect.fn("windowsTcpListeners.query", {
+  attributes: routineSpan,
+})(function* (processRunner: ProcessRunner.ProcessRunner["Service"], netstatCommand: string) {
   const runNetstat = (protocol: "tcp" | "tcpv6") =>
     processRunner.run({
       command: netstatCommand,

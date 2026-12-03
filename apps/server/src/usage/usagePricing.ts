@@ -164,6 +164,45 @@ const FIRST_PARTY_PROVIDERS = new Set([
   "xai",
 ]);
 
+const LITELLM_PRICING_KEY_PREFIXES = [
+  "input_cost_per_token",
+  "output_cost_per_token",
+  "cache_read_input_token_cost",
+  "cache_creation_input_token_cost",
+] as const;
+
+/** Strips non-pricing LiteLLM fields before disk caching so parseRateTable sees an identical rate table at ~1/4 the JSON size. */
+export function compactLiteLlmRateDocument(document: unknown): Record<string, unknown> {
+  const compacted: Record<string, unknown> = {};
+  if (typeof document !== "object" || document === null) return compacted;
+  for (const [name, raw] of Object.entries(document as Record<string, unknown>)) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const entry = raw as LiteLlmEntry;
+    if (
+      finiteNumber(entry["input_cost_per_token"]) === null ||
+      finiteNumber(entry["output_cost_per_token"]) === null
+    ) {
+      continue;
+    }
+    const slim: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(entry)) {
+      if (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        LITELLM_PRICING_KEY_PREFIXES.some((prefix) => key.startsWith(prefix))
+      ) {
+        slim[key] = value;
+      }
+    }
+    const fast = fastMultiplier(entry);
+    if (fast !== null) {
+      slim["provider_specific_entry"] = { fast };
+    }
+    compacted[name] = slim;
+  }
+  return compacted;
+}
+
 /** Drops models missing input or output rates to avoid understating cost. */
 export function parseRateTable(document: unknown): RateTable {
   const table = new Map<string, ModelRate>();

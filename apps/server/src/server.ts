@@ -410,11 +410,18 @@ const layerHttpServer = Layer.unwrap(
         host: bindHost,
         port: config.port,
         gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
-        // Context takeover stays enabled (ws default) so the compression
-        // window is shared across frames — that also makes small frames cheap
-        // to compress, so no size threshold is set (ws only honors
-        // `threshold` when context takeover is disabled).
-        websocket: { perMessageDeflate: true },
+        // Skip per-message zlib state (~256 KB/socket) and deflate CPU on local desktop loopback.
+        // Remote sockets keep context takeover with fast level-1 compression.
+        websocket: {
+          perMessageDeflate:
+            config.mode === "desktop" &&
+            (bindHost === "127.0.0.1" || bindHost === "::1" || bindHost === "localhost")
+              ? false
+              : {
+                  zlibDeflateOptions: { level: 1, memLevel: 7 },
+                  zlibInflateOptions: { chunkSize: 16 * 1024 },
+                },
+        },
       },
     ).pipe(Layer.merge(layerSpawner));
   }),

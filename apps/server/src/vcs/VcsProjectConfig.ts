@@ -1,3 +1,4 @@
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -7,6 +8,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { VcsDriverKind, type VcsDriverKind as VcsDriverKindType } from "@cheche/contracts";
+import { routineSpan } from "@cheche/shared/observability";
 import { fromLenientJson } from "@cheche/shared/schemaJson";
 
 const ProjectVcsConfig = Schema.Struct({
@@ -64,12 +66,19 @@ const logVcsProjectConfigError = (error: VcsProjectConfigError) =>
     }),
   );
 
+const RESOLVE_KIND_CACHE_TTL_MS = 30_000;
+const RESOLVE_KIND_CACHE_MAX_ENTRIES = 256;
+
 /** @public */
 export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const resolvedKindCache = new Map<
+    string,
+    { readonly kind: VcsDriverKindType | "auto"; readonly expiresAt: number }
+  >();
 
-  const findConfigPath = Effect.fn("VcsProjectConfig.findConfigPath")(function* (cwd: string) {
+  const findConfigPath = Effect.fnUntraced(function* (cwd: string) {
     let current = cwd;
     while (true) {
       const candidate = path.join(current, ".checode", "vcs.json");
@@ -99,10 +108,7 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  const readConfiguredKind = Effect.fn("VcsProjectConfig.readConfiguredKind")(function* (
-    cwd: string,
-    configPath: string,
-  ) {
+  const readConfiguredKind = Effect.fnUntraced(function* (cwd: string, configPath: string) {
     const raw = yield* fileSystem.readFileString(configPath).pipe(
       Effect.mapError(
         (cause) =>
@@ -130,12 +136,20 @@ export const make = Effect.gen(function* () {
 
   const resolveKind: VcsProjectConfig["Service"]["resolveKind"] = Effect.fn(
     "VcsProjectConfig.resolveKind",
+    { attributes: routineSpan },
   )(function* (input) {
     if (input.requestedKind !== undefined && input.requestedKind !== "auto") {
       return input.requestedKind;
     }
 
-    return yield* findConfigPath(input.cwd).pipe(
+    const now = yield* Clock.currentTimeMillis;
+    const cached = resolvedKindCache.get(input.cwd);
+    if (cached !== undefined && now < cached.expiresAt) {
+      return cached.kind;
+    }
+
+    let failed = false;
+    const kind = yield* findConfigPath(input.cwd).pipe(
       Effect.flatMap(
         Option.match({
           onNone: () => Effect.succeed("auto" as const),
@@ -143,10 +157,26 @@ export const make = Effect.gen(function* () {
         }),
       ),
       Effect.catchTags({
-        VcsProjectConfigError: (error) =>
-          logVcsProjectConfigError(error).pipe(Effect.as("auto" as const)),
+        VcsProjectConfigError: (error) => {
+          failed = true;
+          return logVcsProjectConfigError(error).pipe(Effect.as("auto" as const));
+        },
       }),
     );
+
+    if (!failed) {
+      resolvedKindCache.delete(input.cwd);
+      resolvedKindCache.set(input.cwd, {
+        kind,
+        expiresAt: now + RESOLVE_KIND_CACHE_TTL_MS,
+      });
+      if (resolvedKindCache.size > RESOLVE_KIND_CACHE_MAX_ENTRIES) {
+        const oldest = resolvedKindCache.keys().next().value;
+        if (oldest !== undefined) resolvedKindCache.delete(oldest);
+      }
+    }
+
+    return kind;
   });
 
   return VcsProjectConfig.of({

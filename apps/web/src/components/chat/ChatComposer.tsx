@@ -1796,6 +1796,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (promptHistoryPositionRef.current?.position.recalled !== nextPrompt) {
       promptHistoryPositionRef.current = null;
     }
+    const hasInlineContextWork =
+      contextIds.length > 0 ||
+      composerTerminalContexts.length > 0 ||
+      composerThreadContexts.length > 0 ||
+      composerEnvironmentContexts.length > 0 ||
+      composerReviewComments.length > 0 ||
+      composerFiles.length > 0 ||
+      (activeEditingQueuedAttachments?.length ?? 0) > 0 ||
+      composerPreviewAnnotations.length > 0;
+    if (!hasInlineContextWork) {
+      setComposerCursor(nextCursor);
+      updateTrigger(trigger);
+      return;
+    }
     const referenced = new Set(contextIds);
     const retained = retainedContextPayloads;
 

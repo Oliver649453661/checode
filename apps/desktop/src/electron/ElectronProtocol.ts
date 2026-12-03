@@ -205,38 +205,47 @@ const proxyRequest = Effect.fn("desktop.protocol.proxyRequest")(function* (
   return withContentSecurityPolicy(response, contentSecurityPolicy);
 });
 
-const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
+const serveDesktopAsset = Effect.fnUntraced(function* (
   request: Request,
   assetDirectory: string,
+  contentSecurityPolicy: string,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const cspHeaders = { "Content-Security-Policy": contentSecurityPolicy };
   const url = new URL(request.url);
-  if (url.host !== DESKTOP_HOST) return new Response(null, { status: 404 });
+  if (url.host !== DESKTOP_HOST) return new Response(null, { status: 404, headers: cspHeaders });
   if (request.method !== "GET" && request.method !== "HEAD") {
-    return new Response(null, { status: 405 });
+    return new Response(null, { status: 405, headers: cspHeaders });
   }
   const pathname = Option.getOrNull(Option.liftThrowable(decodeURIComponent)(url.pathname));
-  if (pathname === null || pathname.includes("\0")) return new Response(null, { status: 400 });
+  if (pathname === null || pathname.includes("\0")) {
+    return new Response(null, { status: 400, headers: cspHeaders });
+  }
   const root = path.resolve(assetDirectory);
   const assetPath = path.resolve(root, `.${pathname}`);
   if (assetPath !== root && !assetPath.startsWith(root + path.sep)) {
-    return new Response(null, { status: 404 });
+    return new Response(null, { status: 404, headers: cspHeaders });
   }
   const stat = yield* fileSystem.stat(assetPath).pipe(Effect.orElseSucceed(() => null));
   let filePath = assetPath;
   if (stat?.type !== "File") {
     const wantsHtml = request.headers.get("accept")?.includes("text/html") ?? false;
     if (path.extname(assetPath) !== "" && !wantsHtml) {
-      return new Response(null, { status: 404 });
+      return new Response(null, { status: 404, headers: cspHeaders });
     }
     filePath = path.join(root, "index.html");
   }
   const contents = yield* fileSystem.readFile(filePath).pipe(Effect.orElseSucceed(() => null));
-  if (contents === null) return new Response(null, { status: 404 });
-  return new Response(request.method === "HEAD" ? null : new Uint8Array(contents), {
+  if (contents === null) return new Response(null, { status: 404, headers: cspHeaders });
+  const body =
+    request.method === "HEAD"
+      ? null
+      : new Uint8Array(contents.buffer as ArrayBuffer, contents.byteOffset, contents.byteLength);
+  return new Response(body, {
     headers: {
       "content-type": Option.getOrElse(Mime.getType(filePath), () => "application/octet-stream"),
+      "Content-Security-Policy": contentSecurityPolicy,
     },
   });
 });
@@ -258,9 +267,8 @@ export const make = Effect.gen(function* () {
           try: () => {
             Electron.protocol.handle(input.scheme, async (request) => {
               if ("assetDirectory" in input) {
-                return withContentSecurityPolicy(
-                  await runPromise(serveDesktopAsset(request, input.assetDirectory)),
-                  contentSecurityPolicy,
+                return runPromise(
+                  serveDesktopAsset(request, input.assetDirectory, contentSecurityPolicy),
                 );
               }
               return runPromise(

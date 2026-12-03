@@ -48,6 +48,7 @@ import {
   UsageAggregator,
 } from "./usageAggregation.ts";
 import {
+  compactLiteLlmRateDocument,
   createOverrideRateTable,
   isUnlistedModel,
   parseRateTable,
@@ -321,7 +322,10 @@ export const make = Effect.gen(function* () {
     ratesLastFailedAtMs = null;
     ratesStatus = "fresh";
 
-    yield* encodeRatesCache({ fetchedAtMs: now, document: fetched.document }).pipe(
+    yield* encodeRatesCache({
+      fetchedAtMs: now,
+      document: compactLiteLlmRateDocument(fetched.document),
+    }).pipe(
       Effect.flatMap((contents) => writeCacheFile(ratesCachePath, contents)),
       Effect.ignoreCause,
     );
@@ -1269,7 +1273,10 @@ export const make = Effect.gen(function* () {
       input.resolution ?? "day",
       input.sinceTime ?? null,
       input.untilTime ?? null,
-      settings,
+      settings.usageHistoryRetentionDays,
+      settings.usagePriceOverrides,
+      settings.usageModelAliases,
+      settings.providerInstances,
       input.awaitRefresh === true,
       provisional,
       input.modelFilter ?? null,

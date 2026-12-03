@@ -1048,7 +1048,6 @@ export class BoundedTerminalHistory {
   private lastCodeUnit: number | undefined;
   // The terminal parser's state at the first retained code unit, which is where a replay starts.
   private sequenceState = TERMINAL_SEQUENCE_GROUND;
-  private cachedValue: string | null = "";
   private generation = 0;
   private appendedLength = 0;
 
@@ -1061,7 +1060,6 @@ export class BoundedTerminalHistory {
   append(text: string): void {
     if (text.length === 0) return;
     this.appendedLength += text.length;
-    this.cachedValue = null;
     if (this.maxBytes <= 0 || this.maxLines <= 0) {
       this.clear();
       if (this.maxBytes > 0 && text.endsWith("\n")) this.appendChunk("\n");
@@ -1124,7 +1122,6 @@ export class BoundedTerminalHistory {
     this.byteLength += byteLength;
     this.lineBreaks += lineBreaks;
     this.lastCodeUnit = data.charCodeAt(data.length - 1);
-    this.cachedValue = null;
   }
 
   private discardChunk(): void {
@@ -1214,7 +1211,6 @@ export class BoundedTerminalHistory {
     this.lineBreaks = 0;
     this.lastCodeUnit = undefined;
     this.sequenceState = TERMINAL_SEQUENCE_GROUND;
-    this.cachedValue = "";
   }
 
   persistenceUpdate(previous?: TerminalHistoryPersistenceCursor) {
@@ -1250,12 +1246,14 @@ export class BoundedTerminalHistory {
   }
 
   value(): string {
-    if (this.cachedValue !== null) return this.cachedValue;
-    this.cachedValue = this.chunks
-      .slice(this.start)
-      .map((chunk) => chunk!.data)
-      .join("");
-    return this.cachedValue;
+    const count = this.chunks.length - this.start;
+    if (count <= 0) return "";
+    if (count === 1) return this.chunks[this.start]!.data;
+    const parts = new Array<string>(count);
+    for (let i = 0; i < count; i += 1) {
+      parts[i] = this.chunks[this.start + i]!.data;
+    }
+    return parts.join("");
   }
 }
 
@@ -2083,8 +2081,18 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     sessions: new Map(),
     killFibers: new Map(),
   });
-  // Keep close markers in memory so unknown IDs recover after a server restart.
+  // Keep bounded close markers in memory so unknown IDs recover after a server restart.
+  const MAX_CLOSED_SESSION_KEYS = 2_048;
   const closedSessionKeys = new Set<string>();
+  const recordClosedSessionKey = (key: string) => {
+    closedSessionKeys.delete(key);
+    closedSessionKeys.add(key);
+    while (closedSessionKeys.size > MAX_CLOSED_SESSION_KEYS) {
+      const oldest = closedSessionKeys.values().next().value;
+      if (oldest === undefined) break;
+      closedSessionKeys.delete(oldest);
+    }
+  };
   const reservedSessions = new Set<TerminalSessionState>();
   const threadLocks = yield* KeyedLock.make<string>();
   const terminalEventListeners = new Set<(event: TerminalEvent) => Effect.Effect<void>>();
@@ -2749,7 +2757,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         for (const { threadId, terminalId } of inactiveSessions.slice(0, toEvict)) {
           const key = toSessionKey(threadId, terminalId);
           sessions.delete(key);
-          closedSessionKeys.add(key);
+          recordClosedSessionKey(key);
           enqueueMetadataChange({ type: "removed", threadId, terminalId });
         }
 
@@ -3242,7 +3250,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     yield* flushPersist(threadId, terminalId);
 
     const removed = yield* modifyManagerState((state) => {
-      closedSessionKeys.add(key);
+      recordClosedSessionKey(key);
       if (!state.sessions.has(key)) {
         return [false, state] as const;
       }

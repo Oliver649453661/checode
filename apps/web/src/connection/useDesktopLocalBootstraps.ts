@@ -13,6 +13,15 @@ const DESKTOP_LOCAL_BOOTSTRAP_POLL_MS = 2_000;
  * nothing changed, so an unchanged poll notifies no one.
  */
 const desktopLocalBootstrapsAtom = Atom.make((get) => {
+  const onChange =
+    typeof window !== "undefined"
+      ? window.desktopBridge?.onLocalEnvironmentBootstrapsChange
+      : undefined;
+  if (onChange !== undefined) {
+    const unsubscribe = onChange(() => get.setSelf(readDesktopSecondaryBootstraps()));
+    get.addFinalizer(unsubscribe);
+    return readDesktopSecondaryBootstraps();
+  }
   const interval = setInterval(
     () => get.setSelf(readDesktopSecondaryBootstraps()),
     DESKTOP_LOCAL_BOOTSTRAP_POLL_MS,

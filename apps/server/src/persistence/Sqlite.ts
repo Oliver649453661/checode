@@ -95,6 +95,8 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
         yield* sql`DELETE FROM sqlite_stat1;`;
         yield* sql`ANALYZE sqlite_schema;`;
       }
+      // Pre-warm a single WAL reader in the background so the first connect avoids cold worker spawn latency.
+      yield* sql`SELECT 1`.pipe(NodeSqliteClient.readOnly, Effect.ignore, Effect.forkScoped);
     }).pipe(Effect.withSpan("Sqlite.setup")),
   );
 
@@ -111,6 +113,7 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
       NodeSqliteClient.layer({
         filename: dbPath,
         readerWorker: true,
+        readerPoolSize: 2,
         // A slow disk then delays writes instead of freezing every client.
         writerWorker: true,
         spanAttributes: {

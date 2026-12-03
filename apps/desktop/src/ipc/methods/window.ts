@@ -26,6 +26,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 import * as DesktopState from "../../app/DesktopState.ts";
 
 import * as DesktopBackendConfiguration from "../../backend/DesktopBackendConfiguration.ts";
@@ -161,58 +162,115 @@ export const getWindowFullscreenState = DesktopIpc.makeSyncIpcMethod({
   }),
 });
 
+const encodeLocalEnvironmentBootstraps = Schema.encodeUnknownEffect(
+  Schema.Array(DesktopEnvironmentBootstrapSchema),
+);
+
+const readLocalEnvironmentBootstraps = Effect.fnUntraced(function* () {
+  const pool = yield* DesktopBackendPool.DesktopBackendPool;
+  const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+  const instances = yield* pool.list;
+  const bootstraps: DesktopEnvironmentBootstrap[] = [];
+  for (const instance of instances) {
+    const isPrimary = instance.id === PRIMARY_LOCAL_ENVIRONMENT_ID;
+    const config = yield* instance.currentConfig;
+    const snapshot = yield* instance.snapshot;
+    if (Option.isNone(config) || Option.isSome(config.value.preflightFailure)) {
+      const fatalPreflight =
+        Option.isSome(config) &&
+        Option.isSome(config.value.preflightFailure) &&
+        config.value.preflightFailure.value.fatal;
+      const stoppedPreflight =
+        Option.isSome(config) &&
+        Option.isSome(config.value.preflightFailure) &&
+        (!snapshot.desiredRunning || !snapshot.restartScheduled);
+      if (isPrimary || fatalPreflight || stoppedPreflight) continue;
+      bootstraps.push({
+        id: instance.id,
+        label: yield* instance.label,
+        runningDistro: null,
+        httpBaseUrl: null,
+        wsBaseUrl: null,
+      });
+      continue;
+    }
+    const { bootstrap, httpBaseUrl } = config.value;
+    const runningDistro = config.value.runningDistro ?? null;
+    bootstraps.push({
+      id: instance.id,
+      label: runningDistro === null ? yield* instance.label : `WSL (${runningDistro})`,
+      runningDistro,
+      httpBaseUrl: httpBaseUrl.href,
+      wsBaseUrl: toWebSocketBaseUrl(httpBaseUrl),
+      // The renderer uses this token with httpBaseUrl once the backend has reported ready.
+      // Use the current window's derived token; the launch config's token may be stale.
+      ...(!snapshot.ready
+        ? {}
+        : bootstrap.desktopBootstrapSecret
+          ? { bootstrapToken: yield* configuration.currentBootstrapToken }
+          : bootstrap.desktopBootstrapToken
+            ? { bootstrapToken: bootstrap.desktopBootstrapToken }
+            : {}),
+    });
+  }
+  return bootstraps;
+});
+
+/** Pushes local environment bootstrap snapshots to the main window on topology or token-window changes. */
+function sameBootstraps(
+  left: ReadonlyArray<DesktopEnvironmentBootstrap> | null,
+  right: ReadonlyArray<DesktopEnvironmentBootstrap>,
+): boolean {
+  if (left === null || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!;
+    const b = right[i]!;
+    if (
+      a.id !== b.id ||
+      a.label !== b.label ||
+      a.runningDistro !== b.runningDistro ||
+      a.httpBaseUrl !== b.httpBaseUrl ||
+      a.wsBaseUrl !== b.wsBaseUrl ||
+      a.bootstrapToken !== b.bootstrapToken
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export const watchLocalEnvironmentBootstraps = Effect.fnUntraced(function* () {
+  const pool = yield* DesktopBackendPool.DesktopBackendPool;
+  const electronWindow = yield* ElectronWindow.ElectronWindow;
+  if (pool.topologyChanges === undefined) return;
+  let lastBootstraps: ReadonlyArray<DesktopEnvironmentBootstrap> | null = null;
+  let lastWebContentsId: number | null = null;
+  const pushCurrent = Effect.fnUntraced(function* () {
+    const main = yield* electronWindow.main;
+    if (Option.isNone(main) || main.value.isDestroyed()) return;
+    const webContents = main.value.webContents;
+    if (webContents.isDestroyed()) return;
+    const bootstraps = yield* readLocalEnvironmentBootstraps();
+    if (sameBootstraps(lastBootstraps, bootstraps) && webContents.id === lastWebContentsId) return;
+    const encoded = yield* encodeLocalEnvironmentBootstraps(bootstraps).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (encoded === null) return;
+    lastBootstraps = bootstraps;
+    lastWebContentsId = webContents.id;
+    webContents.send(IpcChannels.LOCAL_ENVIRONMENT_BOOTSTRAPS_CHANGED_CHANNEL, encoded);
+  });
+  yield* pushCurrent().pipe(Effect.ignore);
+  // Refresh on backend pool transitions and hourly for the 12-hour bootstrap token rotation window.
+  yield* Stream.merge(pool.topologyChanges, Stream.tick("1 hour")).pipe(
+    Stream.runForEach(() => pushCurrent().pipe(Effect.ignore)),
+  );
+});
+
 export const getLocalEnvironmentBootstraps = DesktopIpc.makeSyncIpcMethod({
   channel: IpcChannels.GET_LOCAL_ENVIRONMENT_BOOTSTRAPS_CHANNEL,
   result: Schema.Array(DesktopEnvironmentBootstrapSchema),
-  handler: Effect.fn("desktop.ipc.window.getLocalEnvironmentBootstraps")(function* () {
-    const pool = yield* DesktopBackendPool.DesktopBackendPool;
-    const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
-    const instances = yield* pool.list;
-    const bootstraps: DesktopEnvironmentBootstrap[] = [];
-    for (const instance of instances) {
-      const isPrimary = instance.id === PRIMARY_LOCAL_ENVIRONMENT_ID;
-      const config = yield* instance.currentConfig;
-      const snapshot = yield* instance.snapshot;
-      if (Option.isNone(config) || Option.isSome(config.value.preflightFailure)) {
-        const fatalPreflight =
-          Option.isSome(config) &&
-          Option.isSome(config.value.preflightFailure) &&
-          config.value.preflightFailure.value.fatal;
-        const stoppedPreflight =
-          Option.isSome(config) &&
-          Option.isSome(config.value.preflightFailure) &&
-          (!snapshot.desiredRunning || !snapshot.restartScheduled);
-        if (isPrimary || fatalPreflight || stoppedPreflight) continue;
-        bootstraps.push({
-          id: instance.id,
-          label: yield* instance.label,
-          runningDistro: null,
-          httpBaseUrl: null,
-          wsBaseUrl: null,
-        });
-        continue;
-      }
-      const { bootstrap, httpBaseUrl } = config.value;
-      const runningDistro = config.value.runningDistro ?? null;
-      bootstraps.push({
-        id: instance.id,
-        label: runningDistro === null ? yield* instance.label : `WSL (${runningDistro})`,
-        runningDistro,
-        httpBaseUrl: httpBaseUrl.href,
-        wsBaseUrl: toWebSocketBaseUrl(httpBaseUrl),
-        // The renderer uses this token with httpBaseUrl once the backend has reported ready.
-        // Use the current window's derived token; the launch config's token may be stale.
-        ...(!snapshot.ready
-          ? {}
-          : bootstrap.desktopBootstrapSecret
-            ? { bootstrapToken: yield* configuration.currentBootstrapToken }
-            : bootstrap.desktopBootstrapToken
-              ? { bootstrapToken: bootstrap.desktopBootstrapToken }
-              : {}),
-      });
-    }
-    return bootstraps;
-  }),
+  handler: readLocalEnvironmentBootstraps,
 });
 
 function extractWslDistroFromEnvironmentId(envId: string): string | null {

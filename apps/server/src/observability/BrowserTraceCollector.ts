@@ -10,12 +10,31 @@ export class BrowserTraceCollector extends Context.Service<
   }
 >()("che/observability/BrowserTraceCollector") {}
 
+const ROUTINE_BROWSER_SPANS = new Set([
+  "EnvironmentRegistry.getEntry",
+  "EnvironmentRegistry.withLeaseLock",
+  "EnvironmentRegistry.acquireSupervisor",
+  "EnvironmentRpc.currentSession",
+  "EnvironmentRpc.authorize",
+  "RelayEnvironmentDiscovery.checkRegistrations",
+  "EnvironmentShellState.makeSubscribeInput",
+]);
+
+function isDroppableBrowserTrace(record: TraceRecord): boolean {
+  if (record.type !== "otlp-span") return false;
+  if (!ROUTINE_BROWSER_SPANS.has(record.name)) return false;
+  if (record.durationMs >= 10) return false;
+  if (record.status && record.status.code !== "0" && record.status.code !== "UNSET") return false;
+  return !record.spanId.endsWith("00");
+}
+
 /** @public */
 export const make = (sink: TraceSink): BrowserTraceCollector["Service"] =>
   BrowserTraceCollector.of({
-    record: Effect.fn("BrowserTraceCollector.record")(function (records) {
-      return Effect.sync(() => {
+    record: Effect.fnUntraced(function* (records) {
+      yield* Effect.sync(() => {
         for (const record of records) {
+          if (isDroppableBrowserTrace(record)) continue;
           sink.push(record);
         }
       });

@@ -1,4 +1,5 @@
 import * as HostProcess from "@cheche/shared/HostProcess";
+import { routineSpan } from "@cheche/shared/observability";
 import { windowsSystem32Path } from "@cheche/shared/windowsSystem";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -19,7 +20,9 @@ type Image = { readonly name: string; readonly startedAt: number | null };
 
 export const makeWindowsProcessNameReader = Effect.fn("WindowsProcessNames.make")(function* (
   runner: ProcessRunner.ProcessRunner["Service"],
+  config?: { readonly cacheTtlMs?: number },
 ) {
+  const cacheTtlMs = config?.cacheTtlMs ?? 1_000;
   const binary = yield* Effect.serviceOption(ResourceMonitorBinary);
   const nativePath = yield* Effect.cached(
     Option.isSome(binary)
@@ -32,7 +35,9 @@ export const makeWindowsProcessNameReader = Effect.fn("WindowsProcessNames.make"
   let nativeUnsupported = false;
   let retryNativeAt = 0;
   let checkedPids: ReadonlySet<number> = new Set();
-  return Effect.fn("WindowsProcessNames.read")(function* (pids: ReadonlySet<number>) {
+  return Effect.fn("WindowsProcessNames.read", { attributes: routineSpan })(function* (
+    pids: ReadonlySet<number>,
+  ) {
     if (pids.size === 0) return new Map<number, Image>();
     const now = yield* Clock.currentTimeMillis;
     if (expiresAt > now && [...pids].every((pid) => checkedPids.has(pid))) return cached;
@@ -40,7 +45,7 @@ export const makeWindowsProcessNameReader = Effect.fn("WindowsProcessNames.make"
     const remember = () => {
       checkedPids = new Set(pids);
       cached = next;
-      expiresAt = now + 1_000;
+      expiresAt = now + cacheTtlMs;
       return next;
     };
     const options = { timeout: Duration.seconds(2), maxOutputBytes: 4 * 1024 * 1024 };

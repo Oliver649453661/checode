@@ -359,6 +359,20 @@ export const make = Effect.gen(function* () {
       localRefreshResults.delete(candidate);
       upstreamReads.delete(candidate);
     }
+    if (branches.size > VCS_STATUS_CACHE_CAPACITY * 4) {
+      for (const candidate of branches.keys()) {
+        if (branches.size <= VCS_STATUS_CACHE_CAPACITY * 2) break;
+        if (
+          candidate === retainedCwd ||
+          cache.has(candidate) ||
+          detailedSubscribers.has(candidate) ||
+          activeRemoteReads.has(candidate)
+        ) {
+          continue;
+        }
+        branches.delete(candidate);
+      }
+    }
     return cache;
   };
   const trimCachedStatuses = Ref.update(cacheRef, (cache) => evictExcessStatuses(new Map(cache)));

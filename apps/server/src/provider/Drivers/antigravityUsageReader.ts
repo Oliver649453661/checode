@@ -1,15 +1,13 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Effect's File.Info has no ctime, which the cache fingerprint needs.
 import * as NodeFSP from "node:fs/promises";
+import * as NodeSqlite from "node:sqlite";
 import { pipe } from "effect/Function";
 
 import type { UsageRecord } from "@cheche/provider-core/server/usage";
-import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import * as SqlClient from "effect/sql/SqlClient";
 
 type FieldValue = number | bigint | Uint8Array;
 type Fields = Map<number, FieldValue[]>;
@@ -69,9 +67,10 @@ const nested = (value: Fields, key: number) => {
   const bytes = bytesAt(value, key);
   return bytes === undefined ? new Map<number, FieldValue[]>() : fields(bytes);
 };
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 const textAt = (value: Fields, key: number) => {
   const bytes = bytesAt(value, key);
-  return bytes === undefined ? "" : new TextDecoder("utf-8", { fatal: true }).decode(bytes).trim();
+  return bytes === undefined ? "" : UTF8_DECODER.decode(bytes).trim();
 };
 const timestamp = (value: Fields) => {
   const seconds = numberAt(value, 1);
@@ -257,8 +256,8 @@ class AntigravityDatabaseDecodeError extends Schema.TaggedError<AntigravityDatab
   }
 }
 
-/** Generation rows can hold megabytes of context; read one at a time to bound blocking statement.all(). */
-const GENERATION_PAGE_ROWS = 1;
+/** Generation rows can hold megabytes of context; page in small batches and yield between pages. */
+const GENERATION_PAGE_ROWS = 16;
 const STEP_PAGE_ROWS = 64;
 
 const readDatabase = Effect.fn("readDatabase")(function* (
@@ -266,94 +265,119 @@ const readDatabase = Effect.fn("readDatabase")(function* (
   sessionId: string,
   fallbackTimestamp: number,
 ) {
-  const sql = yield* SqlClient.SqlClient;
   const decode = <A>(evaluate: () => A) =>
     Effect.try({
       try: evaluate,
       catch: (cause) => new AntigravityDatabaseDecodeError({ path, cause }),
     });
-  yield* sql.unsafe("PRAGMA busy_timeout = 100");
-  return yield* Effect.gen(function* () {
-    const tables = new Set(
-      (yield* sql.unsafe<{ readonly name: unknown }>(
-        "SELECT name FROM sqlite_master WHERE type = 'table'",
-      )).map((row) => row.name),
-    );
-    // Not a conversation store, e.g. agy's conversation_summaries.db index.
-    if (!tables.has("gen_metadata") && !tables.has("steps")) return null;
-    // Seek by rowid regardless of indexes; idx normally aliases rowid, but sort for layouts where it does not.
-    const readMetadata = Effect.fnUntraced(function* (
-      query: string,
-      pageRows: number,
-      step: boolean,
-    ) {
-      const entries: Array<{ idx: number; entry: Metadata }> = [];
-      let after = -Infinity;
-      while (true) {
-        const rows = yield* sql
-          .unsafe<{
-            readonly row_id: number;
-            readonly idx: unknown;
-            readonly data: unknown;
-          }>(query, [after, pageRows])
-          .pipe(Effect.withTracerEnabled(false));
-        for (const row of rows) {
-          // Filter outside SQL to bound scans to one page, including rows without metadata.
-          if (step && row.data === null) continue;
-          const idx = row.idx;
-          if (typeof idx !== "number") {
-            return yield* new AntigravityDatabaseDecodeError({ path });
+  return yield* Effect.scoped(
+    Effect.gen(function* () {
+      const db = yield* Effect.acquireRelease(
+        decode(() => {
+          const handle = new NodeSqlite.DatabaseSync(path, { readOnly: true });
+          try {
+            handle.exec("PRAGMA busy_timeout = 100");
+            handle.exec("BEGIN");
+          } catch (cause) {
+            handle.close();
+            throw cause;
           }
-          entries.push({ idx, entry: yield* decode(() => metadata(blob(row.data), step)) });
+          return handle;
+        }),
+        (handle) =>
+          Effect.sync(() => {
+            try {
+              handle.exec("COMMIT");
+            } catch {
+              try {
+                handle.exec("ROLLBACK");
+              } catch {
+                // ignore
+              }
+            } finally {
+              handle.close();
+            }
+          }),
+      );
+      const tableRows = yield* decode(() =>
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all(),
+      );
+      const tables = new Set(tableRows.map((row) => row["name"]));
+      // Not a conversation store, e.g. agy's conversation_summaries.db index.
+      if (!tables.has("gen_metadata") && !tables.has("steps")) return null;
+      // Seek by rowid regardless of indexes; idx normally aliases rowid, but sort for layouts where it does not.
+      const readMetadata = Effect.fnUntraced(function* (
+        query: string,
+        pageRows: number,
+        step: boolean,
+      ) {
+        const statement = yield* decode(() => db.prepare(query));
+        const entries: Array<{ idx: number; entry: Metadata }> = [];
+        let after = -Infinity;
+        while (true) {
+          const rows = yield* decode(() => statement.all(after, pageRows));
+          for (const row of rows) {
+            const data = row["data"];
+            // Filter outside SQL to bound scans to one page, including rows without metadata.
+            if (step && data === null) continue;
+            const idx = row["idx"];
+            if (typeof idx !== "number") {
+              return yield* new AntigravityDatabaseDecodeError({ path });
+            }
+            entries.push({ idx, entry: yield* decode(() => metadata(blob(data), step)) });
+          }
+          if (rows.length < pageRows) break;
+          const lastRowId = rows[rows.length - 1]?.["row_id"];
+          if (typeof lastRowId !== "number") break;
+          after = lastRowId;
+          yield* Effect.yieldNow;
         }
-        if (rows.length < pageRows) break;
-        after = rows[rows.length - 1]!.row_id;
-        yield* Effect.yieldNow;
-      }
-      return entries.sort((a, b) => a.idx - b.idx);
-    });
-    const generations = tables.has("gen_metadata")
-      ? yield* readMetadata(
-          "SELECT rowid AS row_id, idx, data FROM gen_metadata WHERE rowid > ? ORDER BY rowid LIMIT ?",
-          GENERATION_PAGE_ROWS,
-          false,
-        )
-      : [];
-    let trajectoryTimestamp: number | null = null;
-    if (tables.has("trajectory_metadata_blob")) {
-      for (const row of yield* sql.unsafe<{ readonly data: unknown }>(
-        "SELECT data FROM trajectory_metadata_blob",
-      )) {
-        trajectoryTimestamp ??= yield* decode(() =>
-          pipe(blob(row.data), fields, (message) => nested(message, 2), timestamp),
+        return entries.sort((a, b) => a.idx - b.idx);
+      });
+      const generations = tables.has("gen_metadata")
+        ? yield* readMetadata(
+            "SELECT rowid AS row_id, idx, data FROM gen_metadata WHERE rowid > ? ORDER BY rowid LIMIT ?",
+            GENERATION_PAGE_ROWS,
+            false,
+          )
+        : [];
+      let trajectoryTimestamp: number | null = null;
+      if (tables.has("trajectory_metadata_blob")) {
+        const trajRows = yield* decode(() =>
+          db.prepare("SELECT data FROM trajectory_metadata_blob").all(),
         );
+        for (const row of trajRows) {
+          trajectoryTimestamp ??= yield* decode(() =>
+            pipe(blob(row["data"]), fields, (message) => nested(message, 2), timestamp),
+          );
+        }
       }
-    }
-    const steps = tables.has("steps")
-      ? yield* readMetadata(
-          "SELECT rowid AS row_id, idx, metadata AS data FROM steps WHERE rowid > ? ORDER BY rowid LIMIT ?",
-          STEP_PAGE_ROWS,
-          true,
-        )
-      : [];
-    return yield* decode(() => {
-      const models = new Map<number, string | null>();
-      for (const { entry } of [...generations, ...steps]) {
-        if (entry.modelId > 0 && isConcreteModel(entry.model))
-          rememberModel(models, entry.modelId, entry.model);
-      }
-      return {
-        candidates: usageCandidates(
-          sessionId,
-          generations,
-          steps,
-          trajectoryTimestamp,
-          fallbackTimestamp,
-        ),
-        models,
-      };
-    });
-  }).pipe(sql.withTransaction);
+      const steps = tables.has("steps")
+        ? yield* readMetadata(
+            "SELECT rowid AS row_id, idx, metadata AS data FROM steps WHERE rowid > ? ORDER BY rowid LIMIT ?",
+            STEP_PAGE_ROWS,
+            true,
+          )
+        : [];
+      return yield* decode(() => {
+        const models = new Map<number, string | null>();
+        for (const { entry } of [...generations, ...steps]) {
+          if (entry.modelId > 0 && isConcreteModel(entry.model))
+            rememberModel(models, entry.modelId, entry.model);
+        }
+        return {
+          candidates: usageCandidates(
+            sessionId,
+            generations,
+            steps,
+            trajectoryTimestamp,
+            fallbackTimestamp,
+          ),
+          models,
+        };
+      });
+    }),
+  );
 });
 
 function usageCandidates(
@@ -513,7 +537,7 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
     }
   };
   const visited = new Set<string>();
-  const readFile = Effect.fn("readAntigravityUsage.readFile")(function* (path: string) {
+  const readFile = Effect.fnUntraced(function* (path: string) {
     const canonical = yield* fileSystem.realPath(path);
     if (visited.has(canonical)) return null;
     visited.add(canonical);
@@ -529,39 +553,48 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
     const fingerprint = `${part}/${wal._tag === "Some" ? wal.value.part : "-"}`;
     const cached = cache?.get(canonical);
     if (cached?.fingerprint === fingerprint) return cached.data;
-    const data = yield* readDatabase(path, pathService.basename(path, ".db"), stat.mtimeMs).pipe(
-      Effect.provide(NodeSqliteClient.layer({ filename: path, readonly: true })),
-    );
+    const data = yield* readDatabase(path, pathService.basename(path, ".db"), stat.mtimeMs);
     cache?.set(canonical, { fingerprint, data });
     return data;
   });
-  const walk = Effect.fn("antigravityUsageReader.walk")(function* (
+  const walk = Effect.fnUntraced(function* (
     directory: string,
     root: string,
   ): Effect.fn.Return<void> {
-    const names = yield* fileSystem.readDirectory(directory).pipe(
-      Effect.catchTags({
-        PlatformError: (cause) => {
-          if (cause.reason._tag !== "NotFound") errors.push(directory);
-          return Effect.succeed(null);
-        },
+    const entries = yield* Effect.tryPromise({
+      try: () => NodeFSP.readdir(directory, { withFileTypes: true }),
+      catch: (cause) => new AntigravityDatabaseDecodeError({ path: directory, cause }),
+    }).pipe(
+      Effect.catch((error) => {
+        const code =
+          typeof error.cause === "object" && error.cause !== null && "code" in error.cause
+            ? (error.cause as { code?: unknown }).code
+            : undefined;
+        if (code !== "ENOENT") errors.push(directory);
+        return Effect.succeed(null);
       }),
     );
-    if (names === null) return;
-    names.sort((a, b) => a.localeCompare(b));
-    for (const name of names) {
+    if (entries === null) return;
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const name = entry.name;
+      // Symlinks are neither files nor directories.
+      if (entry.isSymbolicLink()) continue;
       const path = pathService.join(directory, name);
-      // Like a directory listing's entry types: symlinks are neither files nor directories.
-      const isLink = Exit.isSuccess(yield* Effect.exit(fileSystem.readLink(path)));
-      const type = isLink
-        ? "SymbolicLink"
-        : yield* fileSystem.stat(path).pipe(
-            Effect.map((info) => info.type),
-            Effect.orElseSucceed(() => null),
-          );
-      if (type === "Directory") {
+      let isDirectory = entry.isDirectory();
+      let isFile = entry.isFile();
+      if (!isDirectory && !isFile) {
+        const stat = yield* Effect.tryPromise({
+          try: () => NodeFSP.lstat(path),
+          catch: (cause) => new AntigravityDatabaseDecodeError({ path, cause }),
+        }).pipe(Effect.orElseSucceed(() => null));
+        if (stat === null || stat.isSymbolicLink()) continue;
+        isDirectory = stat.isDirectory();
+        isFile = stat.isFile();
+      }
+      if (isDirectory) {
         yield* walk(path, root);
-      } else if ((type === "File" || type === null) && name.endsWith(".db")) {
+      } else if (isFile && name.endsWith(".db")) {
         const data = yield* readFile(path).pipe(
           Effect.catch(() => {
             errors.push(path);

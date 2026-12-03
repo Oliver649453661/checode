@@ -18,6 +18,7 @@ import * as ResourceAttribution from "../resourceTelemetry/ResourceAttribution.t
 import * as ServerLogger from "../serverLogger.ts";
 import * as BrowserTraceCollector from "./BrowserTraceCollector.ts";
 import * as HeapAttribution from "./HeapAttribution.ts";
+import * as Metrics from "./Metrics.ts";
 import * as OtlpExportFailures from "./OtlpExportFailures.ts";
 
 export const layer = Layer.unwrap(
@@ -89,15 +90,18 @@ export const layer = Layer.unwrap(
 
     const metricsLayer =
       config.otlpMetricsUrl === undefined
-        ? Layer.empty
-        : OtlpMetrics.layer({
-            url: config.otlpMetricsUrl,
-            exportInterval: `${metrics.exportIntervalMs} millis`,
-            headers: metrics.headers,
-            resource,
-          }).pipe(
-            Layer.provide(OtlpExportFailures.layer("metrics")),
-            Layer.provide(SharedObservability.layerOtlpSerialization(metrics.protocol)),
+        ? Layer.succeed(Metrics.MetricsEnabled, false)
+        : Layer.mergeAll(
+            Layer.succeed(Metrics.MetricsEnabled, true),
+            OtlpMetrics.layer({
+              url: config.otlpMetricsUrl,
+              exportInterval: `${metrics.exportIntervalMs} millis`,
+              headers: metrics.headers,
+              resource,
+            }).pipe(
+              Layer.provide(OtlpExportFailures.layer("metrics")),
+              Layer.provide(SharedObservability.layerOtlpSerialization(metrics.protocol)),
+            ),
           );
 
     const layerOtelWarnings = Layer.effectDiscard(

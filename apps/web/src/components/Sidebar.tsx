@@ -3632,11 +3632,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           sweepAction={actionSweep?.keys.has(threadKey) ? actionSweep.action : null}
                           snoozeWakeLabelText={
                             section === "snoozed" && thread.snoozedUntil != null
-                              ? snoozeWakeLabel(
-                                  thread.snoozedUntil,
-                                  { now: new Date().toISOString() },
-                                  messages,
-                                )
+                              ? snoozeWakeLabel(thread.snoozedUntil, { now: snoozeNow }, messages)
                               : null
                           }
                           wokeAt={threadWokeAt(thread, { now: snoozeNow })}

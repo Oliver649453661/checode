@@ -1,4 +1,5 @@
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -6,6 +7,11 @@ import * as Metric from "effect/Metric";
 import { dual } from "effect/Function";
 
 import { compactMetricAttributes, outcomeFromExit } from "./Attributes.ts";
+
+/** Disabled in Observability.layer when no OTLP metrics exporter is configured. */
+export const MetricsEnabled = Context.Reference<boolean>("che/observability/MetricsEnabled", {
+  defaultValue: () => true,
+});
 
 export const rpcRequestsTotal = Metric.counter("che_rpc_requests_total", {
   description: "Total RPC requests handled by the websocket RPC server.",
@@ -203,8 +209,12 @@ const withMetricsImpl = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
   options: WithMetricsOptions,
 ): Effect.Effect<A, E, R> =>
-  Effect.flatMap(Clock.monotonicTimeNanos, (startedAt) =>
-    Effect.onExit(effect, (exit) => recordMetrics(options, startedAt, exit)),
+  Effect.flatMap(Effect.context<never>(), (context) =>
+    !Context.get(context, MetricsEnabled)
+      ? effect
+      : Effect.flatMap(Clock.monotonicTimeNanos, (startedAt) =>
+          Effect.onExit(effect, (exit) => recordMetrics(options, startedAt, exit)),
+        ),
   );
 
 export const withMetrics: {

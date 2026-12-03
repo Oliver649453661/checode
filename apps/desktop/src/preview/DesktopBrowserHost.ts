@@ -614,7 +614,13 @@ export const make = Effect.gen(function* () {
               : holdFocus(tab, owner, forward);
         },
         sessionDetached: (owner) => {
+          streamingOwners.delete(owner);
+          detachedOwners.delete(owner);
           detachedOwners.add(owner);
+          if (detachedOwners.size > 512) {
+            const oldest = detachedOwners.values().next().value;
+            if (oldest !== undefined) detachedOwners.delete(oldest);
+          }
           dropSessionHolds(tab, owner);
         },
         receivesScreencast: (owner) => tab.screencasts.has(owner),

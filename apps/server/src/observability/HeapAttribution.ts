@@ -2,6 +2,8 @@
 import * as NodeV8 from "node:v8";
 
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as References from "effect/References";
 import type * as Scope from "effect/Scope";
 import * as Tracer from "effect/Tracer";
 
@@ -40,9 +42,19 @@ export const make = (tracer: Tracer.Tracer, heapUsed: () => number = readHeapUse
       ...(tracer.context === undefined ? {} : { context: tracer.context }),
       span(options) {
         const span = tracer.span(options);
+        // Skip per-query sqlite and routine child spans; root/parent spans already capture their heap growth.
+        if (
+          options.name === "sqlite" ||
+          (Option.isSome(options.parent) &&
+            options.annotations.mapUnsafe.get(References.TracerSpanAnnotations.key)?.[
+              "che.trace.routine"
+            ] === true)
+        ) {
+          return span;
+        }
         const startHeap = heapUsed();
         open.set(span, { name: options.name, startHeap, startTick: tick });
-        const end = span.end.bind(span);
+        const originalEnd = span.end;
         span.end = (endTime, exit) => {
           open.delete(span);
           const growthBytes = heapUsed() - startHeap;
@@ -51,7 +63,7 @@ export const make = (tracer: Tracer.Tracer, heapUsed: () => number = readHeapUse
             recent.push({ name: options.name, growthBytes, endTick: tick });
             if (recent.length > RECENT_SPANS) recent.shift();
           }
-          end(endTime, exit);
+          originalEnd.call(span, endTime, exit);
         };
         return span;
       },

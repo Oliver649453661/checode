@@ -614,6 +614,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     { readonly semaphore: Semaphore.Semaphore; users: number }
   >();
   const tabLifecycleGenerations = new Map<string, number>();
+  // A hidden or locked window draws no frames, so a guest it hid stays unpainted until unthrottled.
+  const serverCaptureLeases = new Map<string, { readonly tabId: string; readonly lease: symbol }>();
   // A guest can fail its first load before registerWebview installs its tab listeners.
   const guestLoadFailures = new Map<number, PreviewAutomationLoadError>();
 
@@ -1104,7 +1106,9 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
             }
           });
           const onMessage: BrowserControlSession["onMessage"] = (_event, method) => {
-            runFork(handleDebuggerMessage(method));
+            if (method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown") {
+              runFork(handleDebuggerMessage(method));
+            }
           };
           const control: BrowserControlSession = {
             webContentsId: wc.id,
@@ -1814,14 +1818,23 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     if (!(yield* SynchronizedRef.get(tabsRef)).has(tabId)) return;
     clearPendingRecording(tabId);
     annotationSendEnabled.delete(tabId);
+    tabLifecycleGenerations.delete(tabId);
+    const leakedServerLeases: Array<symbol> = [];
+    for (const [leaseKey, held] of serverCaptureLeases) {
+      if (held.tabId === tabId) {
+        serverCaptureLeases.delete(leaseKey);
+        leakedServerLeases.push(held.lease);
+      }
+    }
     yield* Effect.all(
       [
         cancelPickElement(tabId),
         closePictureInPicture(tabId),
         stopFrameCapture(tabId, "recording"),
+        ...leakedServerLeases.map((lease) => stopFrameCapture(tabId, lease)),
       ],
       {
-        concurrency: 3,
+        concurrency: "unbounded",
         discard: true,
       },
     );
@@ -3646,8 +3659,6 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       { discard: true },
     );
   });
-  // A hidden or locked window draws no frames, so a guest it hid stays unpainted until unthrottled.
-  const serverCaptureLeases = new Map<string, { readonly tabId: string; readonly lease: symbol }>();
   const updateServerTabCapturing = Effect.fn("PreviewManager.updateServerTabCapturing")(
     function* (painting: {
       readonly key: { readonly threadId: string; readonly tabId: string };
@@ -3949,6 +3960,7 @@ export class PreviewManager extends Context.Service<
     readonly setForwardedShortcuts: (
       shortcuts: ReadonlyArray<PreviewForwardedShortcut>,
     ) => Effect.Effect<void>;
+    readonly prepareBrowserUserAgent?: () => Effect.Effect<void>;
     readonly getBrowserSession: (
       scope?: string,
       persistent?: boolean,
@@ -4122,6 +4134,11 @@ export const make = Effect.gen(function* PreviewManagerMake() {
   return PreviewManager.of({
     setMainWindow: operations.setMainWindow,
     setForwardedShortcuts: operations.setForwardedShortcuts,
+    prepareBrowserUserAgent: Effect.fnUntraced(function* () {
+      if (browserSession.prepareUserAgent) {
+        yield* browserSession.prepareUserAgent();
+      }
+    }),
     getBrowserSession: Effect.fn("PreviewManager.getBrowserSession")(
       function* (scope, persistent, namespace) {
         const session = yield* browserSession

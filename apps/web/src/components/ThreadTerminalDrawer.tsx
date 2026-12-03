@@ -232,13 +232,19 @@ export function synchronizeTerminalSession(
   return nextCursor;
 }
 
-function parseTerminalColor(value: string, fallback: GhosttyColor): GhosttyColor {
-  if (typeof document === "undefined") return fallback;
-
+let terminalColorScratchContext: CanvasRenderingContext2D | null | undefined;
+function getTerminalColorScratchContext(): CanvasRenderingContext2D | null {
+  if (terminalColorScratchContext !== undefined) return terminalColorScratchContext;
+  if (typeof document === "undefined") return null;
   const canvas = document.createElement("canvas");
   canvas.width = 1;
   canvas.height = 1;
-  const context = canvas.getContext("2d", { willReadFrequently: true });
+  terminalColorScratchContext = canvas.getContext("2d", { willReadFrequently: true });
+  return terminalColorScratchContext;
+}
+
+function parseTerminalColor(value: string, fallback: GhosttyColor): GhosttyColor {
+  const context = getTerminalColorScratchContext();
   if (!context) return fallback;
 
   context.clearRect(0, 0, 1, 1);

@@ -881,10 +881,33 @@ const layerPlatformConnectionSource = Layer.effect(
       return registrations as ReadonlyArray<PlatformConnectionRegistration>;
     }).pipe(Effect.provide(FetchHttpClient.layer));
 
+    const onBootstrapsChange =
+      typeof window !== "undefined"
+        ? window.desktopBridge?.onLocalEnvironmentBootstrapsChange
+        : undefined;
+    const triggerStream =
+      onBootstrapsChange === undefined
+        ? Stream.tick(PLATFORM_POLL_INTERVAL)
+        : Stream.merge(
+            Stream.make(undefined),
+            Stream.merge(
+              Stream.callback<void>((queue) =>
+                Effect.acquireRelease(
+                  Effect.sync(() =>
+                    onBootstrapsChange(() => {
+                      Queue.offerUnsafe(queue, undefined);
+                    }),
+                  ),
+                  (unsubscribe) => Effect.sync(unsubscribe),
+                ),
+              ),
+              // Keep a low-frequency tick for bearer credential renewal near expiry.
+              Stream.tick("60 seconds"),
+            ),
+          );
+
     return PlatformConnectionSource.PlatformConnectionSource.of({
-      registrations: Stream.tick(PLATFORM_POLL_INTERVAL).pipe(
-        Stream.mapEffect(() => buildPlatformRegistrations),
-      ),
+      registrations: triggerStream.pipe(Stream.mapEffect(() => buildPlatformRegistrations)),
     });
   }),
 );

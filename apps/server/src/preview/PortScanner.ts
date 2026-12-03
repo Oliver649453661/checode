@@ -9,6 +9,7 @@ import {
 import { signalProcessGroup } from "@cheche/provider-core/server/processGroup";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { isLoopbackHost, LSOF_LOCAL_HOST_TOKENS } from "@cheche/shared/preview";
+import { windowsSystem32Path } from "@cheche/shared/windowsSystem";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -558,7 +559,9 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const fileSystem = yield* FileSystem.FileSystem;
   const hostPlatform = yield* HostProcess.Platform;
-  const listenerDiscovery = (yield* HostProcess.Environment)[PORT_DISCOVERY_ENV] !== "0";
+  const hostEnvironment = yield* HostProcess.Environment;
+  const listenerDiscovery = hostEnvironment[PORT_DISCOVERY_ENV] !== "0";
+  const windowsNetstatCommand = windowsSystem32Path(hostEnvironment, "netstat.exe");
   const httpClient = (yield* HttpClient.HttpClient).pipe(HttpClient.withScope);
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
   const processLauncher = yield* ProcessLauncher.ProcessLauncher;
@@ -570,7 +573,9 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
   const webProbeCacheRef = yield* Ref.make<ReadonlyMap<string, WebProbeCacheEntry>>(new Map());
   const scanSemaphore = yield* Semaphore.make(1);
   const lsofMissingRef = yield* Ref.make(false);
-  const readWindowsNames = yield* makeWindowsProcessNameReader(processRunner);
+  const readWindowsNames = yield* makeWindowsProcessNameReader(processRunner, {
+    cacheTtlMs: 15_000,
+  });
   const socketOwnersRef = yield* Ref.make<
     ReadonlyMap<string, { readonly pid: number; readonly processName: string | null }>
   >(new Map());
@@ -908,7 +913,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
       const recoverWindowsProbeFailure = recoverProcessProbeFailure("windows-listeners");
       const listeners = yield* WindowsTcpListeners.queryWindowsTcpListeners(
         processRunner,
-        "netstat.exe",
+        windowsNetstatCommand,
       ).pipe(
         Effect.map((snapshot) =>
           snapshot === null ? null : discoveredWindowsListeners(snapshot, terminalOwners),

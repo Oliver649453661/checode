@@ -408,10 +408,15 @@ export function createEnvironmentThreadDetailAtoms<E>(
     const thread = key.slice(0, separator);
     const itemId = key.slice(separator + 1);
     return Atom.make((get) => {
-      const item = get(visibleTurnItemsAtomFamily(thread)).find(
-        (visibleItem) => visibleItem.item.id === itemId,
-      )?.item;
-      return item?.type === "assistant_message" ? item.text : null;
+      const items = get(visibleTurnItemsAtomFamily(thread));
+      // Streamed messages live at the tail, so scanning backward is O(1) on the hot path.
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        const candidate = items[i]!.item;
+        if (candidate.id === itemId) {
+          return candidate.type === "assistant_message" ? candidate.text : null;
+        }
+      }
+      return null;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-assistant-message-text:${key}`));
   });
 
@@ -458,10 +463,10 @@ export function createEnvironmentThreadDetailAtoms<E>(
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue:${key}`));
   });
   const runStopAtomFamily = Atom.family((key: string) => {
-    let previous: Pick<OrchestrationV2ThreadProjection, "runs" | "turnItems"> | null = null;
+    let previous: Pick<ThreadStructure, "runs" | "turnItems"> | null = null;
     let stop: RunStopPresentation | null = null;
     return Atom.make((get) => {
-      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+      const projection = get(quietThreadAtomFamily(key))?.projection ?? null;
       if (projection === null) {
         previous = null;
         stop = null;
@@ -521,13 +526,11 @@ export function createEnvironmentThreadDetailAtoms<E>(
   });
 
   const checkpointSummariesAtomFamily = Atom.family((key: string) => {
-    let previous: Pick<
-      OrchestrationV2ThreadProjection,
-      "checkpoints" | "checkpointScopes" | "messages"
-    > | null = null;
+    let previous: Pick<ThreadStructure, "checkpoints" | "checkpointScopes" | "messages"> | null =
+      null;
     let value = EMPTY_CHECKPOINT_SUMMARIES;
     return Atom.make((get) => {
-      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+      const projection = get(quietThreadAtomFamily(key))?.projection ?? null;
       if (projection === null) {
         previous = null;
         value = EMPTY_CHECKPOINT_SUMMARIES;
@@ -571,22 +574,31 @@ export function createEnvironmentThreadDetailAtoms<E>(
     ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-worktree:${key}`)),
   );
   const pendingRequestsAtomFamily = Atom.family((key: string) => {
-    let previous: Pick<OrchestrationV2ThreadProjection, "runtimeRequests" | "turnItems"> | null =
-      null;
+    let previous: Pick<ThreadStructure, "runtimeRequests" | "turnItems"> | null = null;
+    let previousRawRuntimeRequests: ThreadStructure["runtimeRequests"] | null = null;
     let value: PendingThreadRequests | null = null;
     return Atom.make((get) => {
-      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+      const projection = get(quietThreadAtomFamily(key))?.projection ?? null;
       if (projection === null) {
         previous = null;
+        previousRawRuntimeRequests = null;
         value = null;
         return value;
       }
+      if (
+        previous !== null &&
+        previous.runtimeRequests.length === 0 &&
+        projection.runtimeRequests === previousRawRuntimeRequests
+      ) {
+        return value;
+      }
+      previousRawRuntimeRequests = projection.runtimeRequests;
       const runtimeRequests = projection.runtimeRequests.filter(
         (request) => request.status === "pending",
       );
-      const ids = new Set(runtimeRequests.map((request) => request.id));
+      const ids = runtimeRequests.length === 0 ? null : new Set(runtimeRequests.map((r) => r.id));
       const turnItems =
-        ids.size === 0
+        ids === null
           ? []
           : projection.turnItems.filter(
               (item) =>

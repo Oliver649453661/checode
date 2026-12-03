@@ -486,7 +486,14 @@ export const make = Effect.gen(function* () {
     DesktopWindowError
   > {
     if (yield* Ref.get(desktopState.quitting)) return Option.none();
-    yield* previewManager.getBrowserSession();
+    if (
+      Object.hasOwn(previewManager, "prepareBrowserUserAgent") &&
+      previewManager.prepareBrowserUserAgent
+    ) {
+      yield* previewManager.prepareBrowserUserAgent();
+    } else {
+      yield* previewManager.getBrowserSession();
+    }
     const applicationUrl = getDesktopUrl(environment.isDevelopment);
     const iconPaths = yield* assets.iconPaths;
     const trayIconPath = yield* assets.resolveTrayIconPath ?? Effect.succeed(iconPaths.ico);
