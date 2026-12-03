@@ -192,12 +192,24 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
     : "src/bin.ts";
   const hostEnvironment = yield* HostProcess.Environment;
   const serverDir = path.join(checkout, "apps/server");
-  const home = yield* fs.makeTempDirectoryScoped({ directory: root, prefix: "run-" });
+  const windows = (yield* HostProcess.Platform) === "win32";
+  const home = yield* Effect.acquireRelease(
+    fs.makeTempDirectory({ directory: root, prefix: "run-" }),
+    (dir) =>
+      fs.remove(dir, { recursive: true, force: true }).pipe(
+        Effect.retry({
+          while: (error) =>
+            windows && (error.reason._tag === "Busy" || error.reason._tag === "PermissionDenied"),
+          schedule: Schedule.spaced(Duration.millis(100)),
+          times: 10,
+        }),
+        Effect.orDie,
+      ),
+  );
   const baseDir = path.join(home, "base");
   yield* prepareHome(baseDir);
   // Every run shares one headless-shell install, so only the first run downloads it.
   yield* fs.makeDirectory(path.join(root, "tools"), { recursive: true });
-  const windows = (yield* HostProcess.Platform) === "win32";
   if (windows) yield* fs.makeDirectory(path.join(baseDir, "tools"), { recursive: true });
   else yield* fs.symlink(path.join(root, "tools"), path.join(baseDir, "tools"));
   const settingsFile = path.join(baseDir, "userdata/settings.json");
@@ -315,8 +327,9 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
     Effect.gen(function* () {
       // Replay agents and the server's headless shell run below the server.
       if (windows) {
-        if (!(yield* child.isRunning)) return;
-        yield* output("taskkill.exe", ["/PID", String(pid), "/T", "/F"]);
+        if (yield* child.isRunning)
+          yield* output("taskkill.exe", ["/PID", String(pid), "/T", "/F"]);
+        yield* child.exitCode.pipe(Effect.timeout(Duration.seconds(10)), Effect.ignore);
         return;
       }
       const spawned = yield* descendantsOf(pid).pipe(Effect.orElseSucceed(() => []));
@@ -348,7 +361,7 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
         const text = yield* Ref.get(stderr);
         yield* fs.writeFileString(log, text).pipe(Effect.ignore);
         return yield* new MetricsError({
-          message: `server never served the web app; its last ${text.length} characters of stderr are in ${log}`,
+          message: `Server startup failed (${describeFailure(cause)}). The last ${text.length} characters of server output are in ${log}.`,
           cause,
         });
       }),

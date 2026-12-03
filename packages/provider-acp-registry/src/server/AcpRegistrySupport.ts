@@ -240,7 +240,7 @@ export type AcpRegistryPlatformTarget =
 function resolveAcpRegistryPlatformTarget(
   platform: NodeJS.Platform,
   architecture: NodeJS.Architecture,
-  linuxLibc: "gnu" | "musl",
+  linuxLibc: typeof HostProcess.LinuxLibc.Service,
 ): AcpRegistryPlatformTarget | undefined {
   const os =
     platform === "darwin"

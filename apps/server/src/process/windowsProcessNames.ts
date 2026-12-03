@@ -37,6 +37,12 @@ export const makeWindowsProcessNameReader = Effect.fn("WindowsProcessNames.make"
     const now = yield* Clock.currentTimeMillis;
     if (expiresAt > now && [...pids].every((pid) => checkedPids.has(pid))) return cached;
     const next = new Map<number, Image>();
+    const remember = () => {
+      checkedPids = new Set(pids);
+      cached = next;
+      expiresAt = now + 1_000;
+      return next;
+    };
     const options = { timeout: Duration.seconds(2), maxOutputBytes: 4 * 1024 * 1024 };
     const native =
       nativeUnsupported || now < retryNativeAt ? Option.none<string>() : yield* nativePath;
@@ -49,47 +55,50 @@ export const makeWindowsProcessNameReader = Effect.fn("WindowsProcessNames.make"
           stdin: encodePids([...pids]),
         })
         .pipe(Effect.option);
-      if (Option.isNone(result)) {
+      if (
+        Option.isNone(result) ||
+        result.value.timedOut ||
+        result.value.stdoutTruncated ||
+        (result.value.code !== null && result.value.code !== 0)
+      ) {
         retryNativeAt = now + 60_000;
-        return next;
-      }
-      const rows = decodeNative(result.value.stdout);
-      if (Option.isSome(rows) && (result.value.code === null || result.value.code === 0)) {
-        for (const [pid, name, startedAt] of rows.value) {
-          if (!pids.has(pid)) continue;
-          const previous = cached.get(pid);
-          next.set(
-            pid,
-            startedAt !== null && previous?.startedAt === startedAt
-              ? previous
-              : { name: name.replace(/\.exe$/i, ""), startedAt },
-          );
-        }
       } else {
-        // Older helpers speak only the telemetry protocol. Use the system snapshot on the next poll.
-        nativeUnsupported = true;
-        return next;
-      }
-    } else {
-      const result = yield* runner
-        .run({ ...options, command: tasklist, args: ["/FO", "CSV", "/NH"] })
-        .pipe(Effect.option);
-      if (Option.isNone(result) || (result.value.code !== null && result.value.code !== 0))
-        return next;
-      for (const line of result.value.stdout.split(/\r?\n/)) {
-        const match = /^"((?:[^"]|"")+)","(\d+)"/.exec(line.trim());
-        if (match && !match[1]!.includes("\uFFFD") && pids.has(Number(match[2]))) {
-          next.set(Number(match[2]), {
-            name: match[1]!.replace(/""/g, '"').replace(/\.exe$/i, ""),
-            startedAt: null,
-          });
+        const rows = decodeNative(result.value.stdout);
+        if (Option.isSome(rows)) {
+          for (const [pid, name, startedAt] of rows.value) {
+            if (!pids.has(pid)) continue;
+            const previous = cached.get(pid);
+            next.set(
+              pid,
+              startedAt !== null && previous?.startedAt === startedAt
+                ? previous
+                : { name: name.replace(/\.exe$/i, ""), startedAt },
+            );
+          }
+          return remember();
         }
+        // Older helpers speak only the telemetry protocol.
+        nativeUnsupported = true;
       }
     }
-    // Never carry a PID's previous name across snapshots. Coalesce only immediate readers.
-    checkedPids = new Set(pids);
-    cached = next;
-    expiresAt = now + 1_000;
-    return next;
+    const result = yield* runner
+      .run({ ...options, command: tasklist, args: ["/FO", "CSV", "/NH"] })
+      .pipe(Effect.option);
+    if (
+      Option.isNone(result) ||
+      result.value.timedOut ||
+      (result.value.code !== null && result.value.code !== 0)
+    )
+      return next;
+    for (const line of result.value.stdout.split(/\r?\n/)) {
+      const match = /^"((?:[^"]|"")+)","(\d+)"/.exec(line.trim());
+      if (match && !match[1]!.includes("\uFFFD") && pids.has(Number(match[2]))) {
+        next.set(Number(match[2]), {
+          name: match[1]!.replace(/""/g, '"').replace(/\.exe$/i, ""),
+          startedAt: null,
+        });
+      }
+    }
+    return remember();
   });
 });

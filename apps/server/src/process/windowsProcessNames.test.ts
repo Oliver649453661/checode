@@ -4,6 +4,7 @@ import * as TestClock from "effect/testing/TestClock";
 import type { ProcessRunOutput } from "../processRunner.ts";
 import { ResourceMonitorBinary } from "../resourceTelemetry/ResourceMonitorBinary.ts";
 import { makeWindowsProcessNameReader } from "./windowsProcessNames.ts";
+import { ProcessSpawnError } from "../processRunner.ts";
 
 const output = (stdout: string): ProcessRunOutput => ({
   stdout,
@@ -15,6 +16,47 @@ const output = (stdout: string): ProcessRunOutput => ({
   stdoutInvalidUtf8: false,
   stderrInvalidUtf8: false,
 });
+
+it.effect.each(["missing", "older protocol", "timed out"] as const)(
+  "uses the system snapshot in the same scan when the native helper is %s",
+  (failure) =>
+    Effect.gen(function* () {
+      const commands: string[] = [];
+      const read = yield* makeWindowsProcessNameReader({
+        run: (input) => {
+          commands.push(input.command);
+          if (input.command !== "fixture-monitor")
+            return Effect.succeed(output('"node.exe","11","Console","1","200 K"'));
+          if (failure === "missing")
+            return Effect.fail(
+              new ProcessSpawnError({
+                command: input.command,
+                resolvedCommand: input.command,
+                argumentCount: 1,
+                resolvedArgumentCount: 1,
+                cause: new Error("not found"),
+              }),
+            );
+          return Effect.succeed({
+            ...output(failure === "older protocol" ? "{}" : "[]"),
+            timedOut: failure === "timed out",
+          });
+        },
+      }).pipe(
+        Effect.provideService(ResourceMonitorBinary, {
+          resolve: Effect.succeed("fixture-monitor"),
+        }),
+      );
+      const pids = new Set([11]);
+      expect((yield* read(pids)).get(11)).toEqual({ name: "node", startedAt: null });
+      yield* read(pids);
+      expect(commands).toHaveLength(2);
+      expect(commands[1]).toMatch(/tasklist\.exe$/i);
+      yield* TestClock.adjust("2 seconds");
+      yield* read(pids);
+      expect(commands.filter((name) => name === "fixture-monitor")).toHaveLength(1);
+    }),
+);
 it.effect("coalesces Windows metadata lookups and replaces a recycled PID's identity", () =>
   Effect.gen(function* () {
     let calls = 0;
