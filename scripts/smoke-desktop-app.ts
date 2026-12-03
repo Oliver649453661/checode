@@ -44,6 +44,10 @@ NodeFS.writeFileSync(NodePath.join(cheHome, "userdata/cli-command-first-launch")
 const platform = HostProcess.Platform.defaultValue();
 const windows = platform === "win32";
 const windowsProfile = NodePath.join(home, "profile");
+if (windows) {
+  for (const folder of ["AppData/Local", "AppData/Roaming"])
+    NodeFS.mkdirSync(NodePath.join(windowsProfile, folder), { recursive: true });
+}
 
 // Packaged builds turn off Electron's Node inspector fuse, so Playwright's `_electron.launch`
 // (which attaches through `--inspect`) never connects. Chromium's DevTools port still works.
