@@ -116,7 +116,7 @@ A run reports the server-ready time separately from the fresh renderer's time to
 
 ## Mobile switch metrics
 
-`mobile:metrics` is the mobile counterpart of `report:client`, built on [mobile:behavior](../../scripts/mobile-behavior/README.md)'s stack: a
+`mobile:metrics` is the mobile counterpart of `report:client`, built on [mobile:behavior](../../scripts/mobile/behavior/README.md)'s stack: a
 Simlock iOS simulator, a server whose only provider is the scripted `evalbot`, a Metro serving the
 checkout with the behavior probe, and the shared 40-file branch with its pull request on the
 fake GitHub. Every step is a real tap, swipe or typed string through agent-device inside a
@@ -126,7 +126,7 @@ thread's rows, composer keys, and JS and UI frames.
 - The pool installs only the dev client. `--build dev` (default) runs the development bundle:
   commit and render counts (`--renders`) and A/B differences are representative, absolute times
   are not. `--build release` runs the production bundle as `hermesc -O` bytecode on that same
-  client ([release-bytecode.ts](../../scripts/mobile-behavior/release-bytecode.ts)), with the
+  client ([release-bytecode.ts](../../scripts/mobile/behavior/release-bytecode.ts)), with the
   probe kept by its env flag rather than `__DEV__`. It has no commit ms (React's profiling
   fields), no `--renders`, and minified component names in soak retention.
 - `--device-target` accepts the `command` and `targetArgs` returned by `device_open` for an iOS

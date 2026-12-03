@@ -5,6 +5,21 @@ clients control it over authenticated RPC. A remote client must never substitute
 provider credentials, or machine state for the environment's. The desktop app bundles a server,
 but its renderer follows the same boundary.
 
+## Repository layout
+
+| Directory                                         | Contents                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [apps](../../apps)                                | Server and CLI, web renderer, Electron desktop shell, Expo mobile client, and marketing site.                                                                                                                                                                                                                                               |
+| [packages](../../packages)                        | Workspace libraries for contracts, client state, providers, and integrations. The private [oxlint plugin](../../packages/oxlint-plugin-checode) supplies development rules.                                                                                                                                                                 |
+| [native](../../native) and [assets](../../assets) | Native helpers and shared app artwork.                                                                                                                                                                                                                                                                                                      |
+| [infra](../../infra)                              | The optional self-hosted relay.                                                                                                                                                                                                                                                                                                             |
+| [packaging](../../packaging)                      | AUR packaging and [license inputs](../../packaging/licenses) for release bundles, including the notice configuration, SPDX templates, and the CLI runtime notice.                                                                                                                                                                           |
+| [scripts](../../scripts)                          | Build and development commands. [Release tools](../../scripts/release) manage versioning, notes, updater manifests, and release checks. [Mobile tools](../../scripts/mobile) cover device setup, screenshots, audits, and end-to-end checks. [Metrics](../../scripts/metrics) holds the performance runners for all clients and the server. |
+| [evals](../../evals) and [skills](../../skills)   | Agent behavior evaluations and the workflow authoring skill shipped with CheCode.                                                                                                                                                                                                                                                           |
+
+The root package scripts are the development entry points. The workspace manifest, lockfile,
+Vite configuration, and TypeScript base configuration live beside the root package manifest.
+
 ## Ownership boundaries
 
 - **Server (`apps/server`).** Owns provider processes, terminals, Git, checkpoints, durable state,

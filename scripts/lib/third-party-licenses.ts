@@ -10,7 +10,7 @@ import type { Plugin } from "vite-plus";
 const THIRD_PARTY_LICENSES_FILE_NAME = "third-party-licenses.json";
 const SPDX_LICENSE_LIST_VERSION = "v3.28.0";
 const SPDX_LICENSE_LIST_REVISION = "c4a7237ec8f4654e867546f9f409749300f1bf4c";
-const SPDX_TEMPLATE_DIRECTORY = "third-party-licenses/spdx";
+const SPDX_TEMPLATE_DIRECTORY = "spdx";
 
 export interface ThirdPartyLicenseEntry {
   readonly bundles: ReadonlyArray<string>;
@@ -742,7 +742,7 @@ async function readPackageNoticeText(packageRoot: string): Promise<string | null
     const isLicenseDirectory = NodePath.basename(directory).toLowerCase() === "licenses";
     await Promise.all(
       directoryEntries.map(async (entry) => {
-        const relativePath = NodePath.join(directory, entry.name);
+        const relativePath = NodePath.posix.join(directory, entry.name);
         if (
           entry.isFile() &&
           (isNoticeTextFile(entry.name) ||

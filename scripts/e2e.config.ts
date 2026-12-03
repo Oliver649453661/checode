@@ -90,7 +90,7 @@ const simlock = (device: string): DeviceProvider => {
     request.log(`preparing the ${platform} dev client`);
     yield* run(
       resolved.node,
-      ["scripts/mobile-native-client.ts", "ensure", platform, "--prepare"],
+      ["scripts/mobile/native-client.ts", "ensure", platform, "--prepare"],
       {
         cwd: APP_DIR,
       },

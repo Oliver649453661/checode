@@ -28,7 +28,7 @@ const devClientPath = Effect.gen(function* () {
   const path = yield* Path.Path;
   const prepared = yield* run(
     yield* HostProcess.ExecutablePath,
-    ["scripts/mobile-native-client.ts", "ensure", "ios", "--prepare"],
+    ["scripts/mobile/native-client.ts", "ensure", "ios", "--prepare"],
     { cwd: APP_DIR },
   );
   const { fingerprint } = yield* decodePrepared(prepared.stdout.trim().split("\n").at(-1) ?? "");

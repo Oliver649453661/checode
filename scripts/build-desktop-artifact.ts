@@ -28,7 +28,7 @@ import {
   ReleasePackageManifestError,
   releasePackageFiles,
   updateReleasePackageVersions,
-} from "./update-release-package-versions.ts";
+} from "./release/update-release-package-versions.ts";
 import { applyWebBrandAssets } from "./apply-web-brand-assets.ts";
 import {
   BRAND_ASSET_PATHS,

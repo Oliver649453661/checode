@@ -85,7 +85,7 @@ jobs:
         shell: pwsh
         run: |
           pnpm audit:independence
-          node --test scripts/audit-independence.test.ts
+          vp test run scripts/audit-independence.test.ts
           pnpm pack:validate
 
       - name: Ensure Electron runtime is installed

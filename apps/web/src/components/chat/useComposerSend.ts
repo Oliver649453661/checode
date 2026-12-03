@@ -139,7 +139,6 @@ import {
   threadContextsOutsideEnvironment,
 } from "@cheche/shared/composerContextReferences";
 import {
-  draftFanoutSelectionsAtom,
   draftSendState,
   type MultipleModelTarget,
   resolveMultipleModelTargets,
@@ -1454,7 +1453,6 @@ export function useComposerSend(input: ComposerSendInput) {
         threadId: threadIdForSend,
         project: activeProject,
         branch: activeThreadBranch!,
-        selections: multipleModelSelections,
         targets: multipleTargets,
         sendSnapshot,
         createdAt: messageCreatedAt,
@@ -1861,8 +1859,11 @@ export function useComposerSend(input: ComposerSendInput) {
   };
   const waitBeforeSend = async <T>(pending: Promise<T>) => {
     const finishWatching = watchComposerSendEdits(composerDraftTarget);
-    const fanoutSelectionsAtom = draftFanoutSelectionsAtom(routeThreadKey);
-    const fanoutSelections = appAtomRegistry.get(fanoutSelectionsAtom);
+    const readSelections = () =>
+      draftId
+        ? useComposerDraftStore.getState().getDraftSession(draftId)?.multipleModelSelections
+        : undefined;
+    const fanoutSelections = readSelections();
     sendInFlightRef.current = true;
     const result = await pending
       .catch((error: unknown) => {
@@ -1874,8 +1875,7 @@ export function useComposerSend(input: ComposerSendInput) {
       });
     const watchedStatus = finishWatching();
     const draftStatus =
-      watchedStatus === "ready" &&
-      !Equal.equals(fanoutSelections, appAtomRegistry.get(fanoutSelectionsAtom))
+      watchedStatus === "ready" && !Equal.equals(fanoutSelections, readSelections())
         ? "edited"
         : watchedStatus;
     const sameRoute = currentRouteThreadKeyRef.current === routeThreadKey;

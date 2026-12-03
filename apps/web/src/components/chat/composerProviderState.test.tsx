@@ -7,6 +7,8 @@ import {
   type ServerProviderModel,
 } from "@cheche/contracts";
 import { getComposerProviderState, getComposerReasoningStep } from "./composerProviderState";
+import { deriveProviderInstanceEntries } from "../../providerInstances";
+import { resolveMultipleModelTargets } from "./chatViewSend";
 import { readPromptUltrathink } from "./TraitsPicker";
 
 const PROVIDER: ProviderDriverKind = ProviderDriverKind.make("codex");
@@ -57,6 +59,36 @@ function selections(
 }
 
 describe("getComposerProviderState", () => {
+  it("keeps the original fanout selection when dispatch adds an implicit Fast mode override", () => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const requested = { instanceId, model: MODEL };
+    const [target] = resolveMultipleModelTargets({
+      selections: [requested],
+      providerInstanceEntries: deriveProviderInstanceEntries([
+        {
+          instanceId,
+          driver: PROVIDER,
+          enabled: true,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+          availability: "available",
+          version: null,
+          checkedAt: "2026-12-03T00:00:00Z",
+          models: modelWith([booleanDescriptor("fastMode", true)]),
+          slashCommands: [],
+          skills: [],
+        },
+      ]),
+      messageText: "Review this change.",
+    });
+    expect(target).toEqual({
+      requestedSelection: requested,
+      selection: { ...requested, options: selections(["fastMode", false]) },
+      text: expect.any(String),
+    });
+  });
+
   it("uses descriptor defaults for display without dispatching them as overrides", () => {
     const state = getComposerProviderState({
       provider: PROVIDER,

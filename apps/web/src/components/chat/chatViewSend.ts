@@ -10,7 +10,6 @@ import {
   wasBootstrapThreadDeleted,
   wasBootstrapThreadNotCreated,
 } from "@cheche/client-runtime/errors";
-import { Atom } from "effect/reactivity";
 import { msg } from "gt-react";
 import {
   squashAtomCommandFailure,
@@ -52,11 +51,7 @@ import { recallComposerMessage } from "./composerPromptHistory";
 import { fileContextReference, imageContextReference } from "../../lib/composerContextRecords";
 import { formatInlineContextReference } from "../../lib/composerContextReferences";
 
-// Kept per route so a send in flight, and the multiple-model selections, survive
-// ChatView remounting while the user navigates.
-export const draftFanoutSelectionsAtom = Atom.family((_routeKey: string) =>
-  Atom.make<ReadonlyArray<ModelSelection> | null>(null).pipe(Atom.keepAlive),
-);
+// A send in flight survives ChatView remounting while the user navigates.
 const draftSendStateByRouteKey = new Map<
   string,
   {
@@ -372,6 +367,7 @@ export function restoreComposerDraft(
 }
 
 export interface MultipleModelTarget {
+  readonly requestedSelection: ModelSelection;
   readonly selection: ModelSelection;
   readonly text: string;
 }
@@ -403,6 +399,7 @@ export function resolveMultipleModelTargets(input: {
       promptInjectionState: getComposerPromptInjectionState(messageText),
     });
     return {
+      requestedSelection: selection,
       selection: createModelSelection(
         selection.instanceId,
         selection.model,

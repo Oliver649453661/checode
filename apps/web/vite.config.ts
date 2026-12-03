@@ -314,7 +314,7 @@ export default defineConfig(({ command }) => {
         ? undefined
         : thirdPartyLicensesPlugin({
             bundleName: "web",
-            configFile: new URL("../../third-party-licenses.config.json", import.meta.url),
+            configFile: new URL("../../packaging/licenses/notices.config.json", import.meta.url),
             packageManifests: [
               { bundle: "web", path: new URL("./package.json", import.meta.url) },
               { bundle: "server", path: new URL("../server/package.json", import.meta.url) },

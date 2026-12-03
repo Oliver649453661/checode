@@ -10,6 +10,7 @@ import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 import { chromium, type Browser } from "playwright-core";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import { windowsSystem32Path } from "@cheche/shared/windowsSystem";
 
 // A snapshot from an older build on purpose: the packaged server must migrate it forward, as it
@@ -35,14 +36,27 @@ if (!executable)
   );
 const artifactsDir = NodePath.resolve(values["artifacts-dir"] ?? "desktop-launch-check");
 
-const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-desktop-launch-"));
+const platform = HostProcess.Platform.defaultValue();
+const windows = platform === "win32";
+// The seeded database follows the app's Windows drive rule even when the host TEMP is on C:.
+const fixtureParent = windows
+  ? [
+      NodeOS.tmpdir(),
+      ...(values["artifacts-dir"] ? [artifactsDir] : []),
+      NodePath.join(import.meta.dirname, "node_modules/.cache"),
+    ].find(isNonSystemWindowsDrivePath)
+  : NodeOS.tmpdir();
+if (!fixtureParent)
+  throw new Error(
+    "Pass --artifacts-dir on a non-system Windows drive for the desktop launch fixture.",
+  );
+NodeFS.mkdirSync(fixtureParent, { recursive: true });
+const home = NodeFS.mkdtempSync(NodePath.join(fixtureParent, "che-desktop-launch-"));
 const cheHome = NodePath.join(home, "che");
 NodeFS.mkdirSync(NodePath.join(cheHome, "userdata"), { recursive: true });
 NodeFS.copyFileSync(FIXTURE_DB, NodePath.join(cheHome, "userdata/statev2.sqlite"));
 // Opening a fixture must not install a CLI command in the test user's shell.
 NodeFS.writeFileSync(NodePath.join(cheHome, "userdata/cli-command-first-launch"), "");
-const platform = HostProcess.Platform.defaultValue();
-const windows = platform === "win32";
 const windowsProfile = NodePath.join(home, "profile");
 if (windows) {
   for (const folder of ["AppData/Local", "AppData/Roaming"])

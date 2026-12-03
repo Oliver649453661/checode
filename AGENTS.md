@@ -7,7 +7,7 @@ CheCode (`@cheche/*`) is an independent, MIT-licensed full-stack control plane f
 1. **Product & Service Independence**:
    - Local desktop, CLI (`che`), and web clients must run cleanly with zero cloud credentials configured (`.env` optional; Clerk, Relay, and telemetry disabled by default).
    - Never introduce runtime dependencies on upstream infrastructure (`upstream-domain`, `upstream-workers-cache`, `upstream-chat-saas`, `legacy-chat-saas`) or hardcode live third-party SaaS publishable keys in tracked defaults.
-   - Preserve third-party open-source attribution in `LICENSE`, `TRADEMARK.md`, `third-party-licenses.config.json`, and `apps/{mobile,web}/deps/README.md`.
+   - Preserve third-party open-source attribution in `LICENSE`, `TRADEMARK.md`, `packaging/licenses/notices.config.json`, and `apps/{mobile,web}/deps/README.md`.
 2. **Unified `DataHome` & Safe Coexistence**:
    - Resolve state directories exclusively through `packages/shared/src/DataHome.ts` (`--base-dir` > `CHECODE_DATA_HOME` > `CHECODE_HOME` > `CHE_HOME` > sticky `location.json` > non-`C:` initialization on Windows).
    - Never switch away from an existing `location.json` based on fluctuating disk free space, and never silently create an empty fallback database when a configured data drive is offline.

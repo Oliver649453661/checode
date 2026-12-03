@@ -88,7 +88,7 @@ jobs:
       - name: Check upstream independence & brand integrity
         run: |
           pnpm audit:independence
-          node --test scripts/audit-independence.test.ts
+          vp test run scripts/audit-independence.test.ts
           pnpm pack:validate
 
       # electron's install.js (run by ensure:electron) reads this cache before it
@@ -641,7 +641,7 @@ jobs:
         uses: ./.github/actions/setup-ci-deps
 
       - name: Exercise release-only workflow steps
-        run: node scripts/release-smoke.ts
+        run: node scripts/release/smoke.ts
 
   # Branch protection requires this job by its name, `Check`. It fails when any
   # other job fails, is cancelled, or is skipped without a reason, so splitting

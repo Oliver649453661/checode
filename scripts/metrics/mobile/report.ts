@@ -2,7 +2,7 @@
 // writes, its tables, and the series `compare` and `noise` share with client-metrics.
 import * as Schema from "effect/Schema";
 
-import { frameStats } from "../../mobile-behavior/grade.ts";
+import { frameStats } from "../../mobile/behavior/grade.ts";
 import { MachineState, median, percentile, round, slope, topCounts } from "../core/report.ts";
 
 /** One perf window as the probe's `perfStop` returns it (see behavior-probe.ts). */

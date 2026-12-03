@@ -26,9 +26,9 @@ import {
   releaseOnCrash,
   renewWhileRunning,
   type PoolAccess,
-} from "../../mobile-behavior/pool.ts";
-import { reachableHost, startSession, type Build } from "../../mobile-behavior/session.ts";
-import type { Device as PoolDevice } from "../../mobile-e2e/device.ts";
+} from "../../mobile/behavior/pool.ts";
+import { reachableHost, startSession, type Build } from "../../mobile/behavior/session.ts";
+import type { Device as PoolDevice } from "../../mobile/e2e/device.ts";
 import {
   CASE_NAMES,
   CASES,

@@ -1,8 +1,15 @@
-import * as NodeChildProcess from "node:child_process";
-import * as NodeCrypto from "node:crypto";
-import * as NodeFS from "node:fs";
-import * as NodePath from "node:path";
-import * as NodeURL from "node:url";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as Digest from "effect/crypto/Digest";
+import * as Hex from "effect/encoding/Hex";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 export interface AuditFinding {
   readonly tier: "tier1-path" | "tier1-token" | "tier2-brand" | "tier3-integrity";
@@ -125,7 +132,7 @@ function isTier2Allowlisted(relPath: string): boolean {
   return (
     relPath === "LICENSE" ||
     relPath === "TRADEMARK.md" ||
-    relPath === "third-party-licenses.config.json" ||
+    relPath === "packaging/licenses/notices.config.json" ||
     relPath.endsWith("THIRD_PARTY_NOTICES.md") ||
     relPath.endsWith("third-party-licenses.json") ||
     VENDOR_PROVENANCE_READMES.has(relPath) ||
@@ -134,27 +141,43 @@ function isTier2Allowlisted(relPath: string): boolean {
   );
 }
 
-function listTrackedFiles(rootDir: string, explicitFiles?: readonly string[]): readonly string[] {
-  if (explicitFiles) {
-    return explicitFiles.map(normalizeRelPath);
+class AuditGitError extends Schema.TaggedError<AuditGitError>()("AuditGitError", {
+  exitCode: Schema.Number,
+}) {
+  override get message() {
+    return `git ls-files exited with code ${this.exitCode}.`;
   }
-  const stdout = NodeChildProcess.execFileSync("git", ["ls-files", "-z"], {
-    cwd: rootDir,
-    encoding: "utf8",
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  return stdout
-    .split("\0")
-    .map((entry) => normalizeRelPath(entry.trim()))
-    .filter((entry) => entry.length > 0);
 }
 
-export function auditRepository(
+const listTrackedFiles = Effect.fn("IndependenceAudit.listTrackedFiles")(function* (
+  rootDir: string,
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const git = yield* spawner.spawn(
+    ChildProcess.make("git", ["ls-files", "-z"], {
+      cwd: rootDir,
+      stdout: "pipe",
+      stderr: "inherit",
+    }),
+  );
+  const [stdout, exitCode] = yield* Effect.all(
+    [Stream.mkString(Stream.decodeText(git.stdout)), git.exitCode],
+    { concurrency: 2 },
+  );
+  if (exitCode !== 0) return yield* new AuditGitError({ exitCode });
+  return stdout.split("\0").filter((entry) => entry.length > 0);
+}, Effect.scoped);
+
+export const auditRepository = Effect.fn("IndependenceAudit.auditRepository")(function* (
   rootDir: string,
   explicitFiles?: readonly string[],
-): readonly AuditFinding[] {
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const crypto = yield* Digest.Digest;
   const findings: AuditFinding[] = [];
-  const trackedFiles = listTrackedFiles(rootDir, explicitFiles);
+  const trackedFiles = (explicitFiles ?? (yield* listTrackedFiles(rootDir))).map(normalizeRelPath);
+  const decoder = new TextDecoder();
 
   for (const relPath of trackedFiles) {
     for (const forbidden of FORBIDDEN_PATHS) {
@@ -171,16 +194,16 @@ export function auditRepository(
     if (isDepsPath(relPath)) {
       const readmeRel = ALLOWED_VENDOR_TARBALLS[relPath];
       if (readmeRel !== undefined) {
-        const readmeAbs = NodePath.resolve(rootDir, readmeRel);
-        const tarballBase = NodePath.basename(relPath);
-        if (!NodeFS.existsSync(readmeAbs)) {
+        const readmeAbs = path.resolve(rootDir, readmeRel);
+        const tarballBase = path.basename(relPath);
+        if (!(yield* fs.exists(readmeAbs))) {
           findings.push({
             tier: "tier3-integrity",
             file: relPath,
             detail: `Missing vendor provenance documentation (${readmeRel}) for ${tarballBase}`,
           });
         } else {
-          const readmeText = NodeFS.readFileSync(readmeAbs, "utf8");
+          const readmeText = yield* fs.readFileString(readmeAbs);
           if (!readmeText.includes(tarballBase)) {
             findings.push({
               tier: "tier3-integrity",
@@ -193,7 +216,7 @@ export function auditRepository(
       }
 
       if (!VENDOR_PROVENANCE_READMES.has(relPath)) {
-        const ext = NodePath.extname(relPath).toLowerCase();
+        const ext = path.extname(relPath).toLowerCase();
         if (ext === ".tgz" || ext === ".gz" || ext === ".zip") {
           findings.push({
             tier: "tier3-integrity",
@@ -209,20 +232,20 @@ export function auditRepository(
     if (isSelfAuditScript(relPath) || isTier1SkippedVendorLockOrPatch(relPath)) {
       continue;
     }
-    const ext = NodePath.extname(relPath).toLowerCase();
+    const ext = path.extname(relPath).toLowerCase();
     if (BINARY_OR_SKIP_EXTENSIONS.has(ext)) {
       continue;
     }
 
-    const absPath = NodePath.resolve(rootDir, relPath);
-    if (!NodeFS.existsSync(absPath)) {
+    const absPath = path.resolve(rootDir, relPath);
+    if (!(yield* fs.exists(absPath))) {
       continue;
     }
-    const raw = NodeFS.readFileSync(absPath);
+    const raw = yield* fs.readFile(absPath);
     if (raw.includes(0)) {
       continue;
     }
-    const text = raw.toString("utf8");
+    const text = decoder.decode(raw);
 
     for (const rule of TIER1_FORBIDDEN_PATTERNS) {
       if (rule.pattern.test(text)) {
@@ -247,15 +270,15 @@ export function auditRepository(
     }
   }
 
-  const licensePath = NodePath.resolve(rootDir, "LICENSE");
-  if (!NodeFS.existsSync(licensePath)) {
+  const licensePath = path.resolve(rootDir, "LICENSE");
+  if (!(yield* fs.exists(licensePath))) {
     findings.push({
       tier: "tier3-integrity",
       file: "LICENSE",
       detail: "Missing root LICENSE file",
     });
   } else {
-    const licenseText = NodeFS.readFileSync(licensePath, "utf8");
+    const licenseText = yield* fs.readFileString(licensePath);
     if (!licenseText.includes("Copyright (c) 2026 T3 Tools Inc.")) {
       findings.push({
         tier: "tier3-integrity",
@@ -274,17 +297,15 @@ export function auditRepository(
   }
 
   const icoRel = "assets/prod/che-black-windows.ico";
-  const icoPath = NodePath.resolve(rootDir, icoRel);
-  if (!NodeFS.existsSync(icoPath)) {
+  const icoPath = path.resolve(rootDir, icoRel);
+  if (!(yield* fs.exists(icoPath))) {
     findings.push({
       tier: "tier3-integrity",
       file: icoRel,
       detail: "Missing locked Windows production icon",
     });
   } else {
-    const digest = NodeCrypto.createHash("sha256")
-      .update(NodeFS.readFileSync(icoPath))
-      .digest("hex");
+    const digest = Hex.encode(yield* crypto.digest(Digest.sha256, yield* fs.readFile(icoPath)));
     if (digest !== LOCKED_WINDOWS_ICO_SHA256) {
       findings.push({
         tier: "tier3-integrity",
@@ -296,7 +317,7 @@ export function auditRepository(
 
   const ghosttyRel =
     "apps/mobile/modules/che-terminal/Vendor/libghostty/GhosttyKit.xcframework/Info.plist";
-  if (!NodeFS.existsSync(NodePath.resolve(rootDir, ghosttyRel))) {
+  if (!(yield* fs.exists(path.resolve(rootDir, ghosttyRel)))) {
     findings.push({
       tier: "tier3-integrity",
       file: ghosttyRel,
@@ -305,18 +326,22 @@ export function auditRepository(
   }
 
   return findings;
-}
+});
 
-const currentFile = NodeURL.fileURLToPath(import.meta.url);
-if (process.argv[1] && NodePath.resolve(process.argv[1]) === NodePath.resolve(currentFile)) {
-  const repoRoot = NodePath.resolve(NodeURL.fileURLToPath(new URL("..", import.meta.url)));
-  const findings = auditRepository(repoRoot);
-  if (findings.length > 0) {
-    console.error(`Independence audit failed with ${findings.length} finding(s):`);
-    for (const finding of findings) {
-      console.error(`  [${finding.tier}] ${finding.file}: ${finding.detail}`);
+if (import.meta.main) {
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const findings = yield* auditRepository(
+      yield* path.fromFileUrl(new URL("..", import.meta.url)),
+    );
+    if (findings.length > 0) {
+      yield* Console.error(`Independence audit failed with ${findings.length} finding(s):`);
+      for (const finding of findings) {
+        yield* Console.error(`  [${finding.tier}] ${finding.file}: ${finding.detail}`);
+      }
+      process.exitCode = 1;
+    } else {
+      yield* Console.log("Independence audit passed (0 Tier-1/Tier-2/Tier-3 violations).");
     }
-    process.exit(1);
-  }
-  console.log("Independence audit passed (0 Tier-1/Tier-2/Tier-3 violations).");
+  }).pipe(Effect.provide([NodeServices.layer, NodeCrypto.layer]), NodeRuntime.runMain);
 }

@@ -309,7 +309,7 @@ const bundleLinuxLibatomic = Effect.fn("bundleLinuxLibatomic")(function* (input:
   ].join("\n");
   // Vendored because CI runner images strip /usr/share/doc.
   const license = yield* fs.readFileString(
-    path.join(input.repoRoot, "scripts/licenses/libatomic.LICENSE"),
+    path.join(input.repoRoot, "packaging/licenses/libatomic.LICENSE"),
   );
   yield* fs.writeFileString(
     path.join(input.contentDir, "lib/libatomic.so.1.LICENSE"),

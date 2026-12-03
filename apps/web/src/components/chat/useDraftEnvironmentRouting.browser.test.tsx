@@ -1,4 +1,3 @@
-import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentProject } from "@cheche/client-runtime/state/shell";
 import { PrimaryConnectionTarget } from "@cheche/client-runtime/connection";
 import * as Option from "effect/Option";
@@ -6,11 +5,7 @@ import type { VcsListRefsInput, VcsRef } from "@cheche/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 import type { EnvironmentPresentation } from "../../state/environments";
 import type { ProjectReadFileResult, ServerProvider } from "@cheche/contracts";
-import {
-  scopedThreadKey,
-  scopeProjectRef,
-  scopeThreadRef,
-} from "@cheche/client-runtime/environment";
+import { scopeProjectRef } from "@cheche/client-runtime/environment";
 import { createModelSelection } from "@cheche/shared/model";
 import { DEFAULT_UNIFIED_SETTINGS } from "@cheche/contracts/settings";
 import {
@@ -26,7 +21,6 @@ import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { useDraftEnvironmentRouting } from "./useDraftEnvironmentRouting";
 import { appAtomRegistry, AppAtomRegistryProvider } from "../../rpc/atomRegistry";
 import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
-import { draftFanoutSelectionsAtom } from "./chatViewSend";
 import { readProjects } from "../../state/entities";
 
 const resources = vi.hoisted(() => ({
@@ -242,11 +236,7 @@ function Harness(props: HarnessProps) {
 function RoutingProbe({ input, onPrepared }: HarnessProps) {
   const routing = useDraftEnvironmentRouting(input);
   const draft = useComposerDraftStore((state) => state.getDraftSession(input.draftId!));
-  const selections = useAtomValue(
-    draftFanoutSelectionsAtom(
-      scopedThreadKey(scopeThreadRef(draft!.environmentId, draft!.threadId)),
-    ),
-  );
+  const selections = draft?.multipleModelSelections;
   return (
     <>
       <output>
@@ -281,16 +271,8 @@ it("refreshes a stored automatic choice before sending an unsent draft", async (
   const selections = ["model-a", "model-b"].map((model) =>
     createModelSelection(ProviderInstanceId.make("codex"), model),
   );
-  const threadId = input.draftThread!.threadId;
-  const destinationSelections = draftFanoutSelectionsAtom(
-    scopedThreadKey(scopeThreadRef(b, threadId)),
-  );
-  appAtomRegistry.set(destinationSelections, null);
-  appAtomRegistry.set(
-    draftFanoutSelectionsAtom(scopedThreadKey(scopeThreadRef(a, threadId))),
-    selections,
-  );
   store.setDraftThreadContext(draftId, {
+    multipleModelSelections: selections,
     branch: "main",
     envMode: "worktree",
     workspaceExplicit: true,
@@ -310,7 +292,7 @@ it("refreshes a stored automatic choice before sending an unsent draft", async (
     envMode: "worktree",
   });
   expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
-  expect(appAtomRegistry.get(destinationSelections)).toEqual(selections);
+  expect(store.getDraftSession(draftId)?.multipleModelSelections).toEqual(selections);
 });
 
 it.each(["manual", "attachments", "promoted"] as const)(
@@ -378,20 +360,16 @@ function fanoutSetup() {
     createdAt: "2026-11-10T01:00:00.000Z",
     updatedAt: "2026-11-10T01:00:00.000Z",
   }));
-  const threadId = input.draftThread!.threadId;
-  const selectionsOn = (environmentId: EnvironmentId) =>
-    draftFanoutSelectionsAtom(scopedThreadKey(scopeThreadRef(environmentId, threadId)));
   const models = (...names: string[]) =>
     names.map((model) => createModelSelection(ProviderInstanceId.make("codex"), model));
-  appAtomRegistry.set(selectionsOn(b), null);
-  appAtomRegistry.set(selectionsOn(a), models("gpt-6.1-sol", "gpt-6.1-luna"));
   store.setDraftThreadContext(draftId, {
+    multipleModelSelections: models("gpt-6.1-sol", "gpt-6.1-luna"),
     environmentSelection: "manual",
     loadBalancedEnvironmentId: null,
     branch: "main",
     envMode: "worktree",
   });
-  return { ...routing, selectionsOn, models };
+  return { ...routing, models };
 }
 
 it.each([false, true])(
@@ -549,7 +527,7 @@ it("drops the source branch when Send moves to a current checkout", async () => 
 });
 
 it("keeps the selected models when the draft switches machine by hand", async () => {
-  const { a, b, draftId, input, store, selectionsOn, models } = fanoutSetup();
+  const { a, b, draftId, input, store, models } = fanoutSetup();
   await using screen = await render(
     <Harness
       input={{ ...input, automaticEnvironment: false, draftThread: store.getDraftSession(draftId) }}
@@ -562,7 +540,9 @@ it("keeps the selected models when the draft switches machine by hand", async ()
   expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
 
   // Changes made on the new machine come back with the draft.
-  await act(async () => appAtomRegistry.set(selectionsOn(b), models("gpt-6.1-sol")));
+  await act(async () =>
+    store.setDraftThreadContext(draftId, { multipleModelSelections: models("gpt-6.1-sol") }),
+  );
   await screen.getByRole("button", { name: `Switch to ${a}` }).click();
   await expect.element(screen.getByText(a)).toBeInTheDocument();
   await expect.element(screen.getByText("gpt-6.1-sol", { exact: true })).toBeInTheDocument();

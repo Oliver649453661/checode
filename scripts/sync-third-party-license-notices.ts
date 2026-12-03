@@ -1,9 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off - This is a build-time filesystem script.
-
-import * as NodePath from "node:path";
-
 import { syncThirdPartyLicenseNotices } from "./lib/third-party-licenses.ts";
 
-const configFile = NodePath.resolve("third-party-licenses.config.json");
+const configFile = new URL("../packaging/licenses/notices.config.json", import.meta.url);
 
 await syncThirdPartyLicenseNotices(configFile);

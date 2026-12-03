@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import { getTableName, type SQL, type Table } from "drizzle-orm";
+import { EffectDrizzleQueryError } from "drizzle-orm/effect-core";
 import { PgDialect } from "drizzle-orm/pg-core";
 import * as Mac from "effect/crypto/Mac";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -239,7 +240,13 @@ describe("AccountDeletion", () => {
             getTableName(table) === "relay_managed_tunnel_limits" &&
             targetParams.includes("user_broken")
           ) {
-            const failEffect = Effect.fail(new Error("simulated database write failure"));
+            const failEffect = Effect.fail(
+              new EffectDrizzleQueryError({
+                query: "delete from relay_managed_tunnel_limits where user_id = $1",
+                params: targetParams,
+                cause: new Error("simulated database write failure"),
+              }),
+            );
             return Object.assign(failEffect, { returning: () => failEffect });
           }
           const done = Effect.sync(() => {

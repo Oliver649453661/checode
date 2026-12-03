@@ -71,7 +71,7 @@ import {
 import {
   ReleasePackageManifestError,
   releasePackageFiles,
-} from "./update-release-package-versions.ts";
+} from "./release/update-release-package-versions.ts";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { symlinksSupported } from "@cheche/shared/testing/symlinks";
 
@@ -1186,7 +1186,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
-  it.effect("probes fff through the packaged Windows primary instead of helper executables", () => {
+  it.effect("preloads the desktop bootstrap and probes fff in the packaged Windows primary", () => {
     const commands: Array<{
       readonly command: string;
       readonly args: ReadonlyArray<string>;
@@ -1223,14 +1223,19 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           primaryProbe.command,
           path.join(fixture.packagedAppDir, fixture.appExecutableName),
         );
-        assert.deepStrictEqual(primaryProbe.args.slice(0, 3), [
+        assert.deepStrictEqual(primaryProbe.args.slice(0, 5), [
           "--no-global-search-paths",
+          "--require",
+          path.join(
+            fixture.packagedAppDir,
+            "resources/app.asar/apps/desktop/dist-electron/compileCache.cjs",
+          ),
           "--input-type=module",
           "--eval",
         ]);
-        assert.include(primaryProbe.args[3], "FileFinder.create");
+        assert.include(primaryProbe.args[5], "FileFinder.create");
         assert.equal(
-          primaryProbe.args[4],
+          primaryProbe.args[6],
           path.join(
             fixture.packagedAppDir,
             "resources/server.asar/node_modules/@ff-labs/fff-node/dist/index.js",

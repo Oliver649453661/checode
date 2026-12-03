@@ -68,7 +68,7 @@ jobs:
           set -euo pipefail
 
           base_version="$(node -p "require('./apps/desktop/package.json').version")"
-          node scripts/update-release-package-versions.ts "${base_version}-pr.${PR_NUMBER}.${GITHUB_RUN_NUMBER}"
+          node scripts/release/update-release-package-versions.ts "${base_version}-pr.${PR_NUMBER}.${GITHUB_RUN_NUMBER}"
           # Public Cheche Connect identifiers (Clerk publishable key, relay URL).
           cp .env.example .env
 

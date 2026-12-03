@@ -22,7 +22,7 @@ on:
       - packages/shared/**
       - assets/**
       - patches/**
-      - scripts/mobile-native-client.ts
+      - scripts/mobile/native-client.ts
       - package.json
       - pnpm-lock.yaml
       - pnpm-workspace.yaml
@@ -30,7 +30,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/mobile-dev-client.yml
-      - scripts/mobile-native-client.ts
+      - scripts/mobile/native-client.ts
   workflow_dispatch:
     inputs:
       ref:
@@ -169,7 +169,7 @@ jobs:
       - name: Build native client
         shell: bash # pipefail: a failed build fails the step through tee
         run: |
-          node scripts/mobile-native-client.ts ensure android --prepare --abi "$ABI" ${EXPECTED_FINGERPRINT:+--expect-fingerprint "$EXPECTED_FINGERPRINT"} | tee "$RUNNER_TEMP/dev-client.log"
+          node scripts/mobile/native-client.ts ensure android --prepare --abi "$ABI" ${EXPECTED_FINGERPRINT:+--expect-fingerprint "$EXPECTED_FINGERPRINT"} | tee "$RUNNER_TEMP/dev-client.log"
           result="$(tail -n 1 "$RUNNER_TEMP/dev-client.log")"
           echo "### android dev client: \`$(jq -r '.source' <<<"$result")\` for fingerprint \`$(jq -r '.fingerprint' <<<"$result")\`" >> "$GITHUB_STEP_SUMMARY"
 
@@ -246,6 +246,6 @@ jobs:
       - name: Build native client
         shell: bash # pipefail: a failed build fails the step through tee
         run: |
-          node scripts/mobile-native-client.ts ensure ios --prepare ${EXPECTED_FINGERPRINT:+--expect-fingerprint "$EXPECTED_FINGERPRINT"} | tee "$RUNNER_TEMP/dev-client.log"
+          node scripts/mobile/native-client.ts ensure ios --prepare ${EXPECTED_FINGERPRINT:+--expect-fingerprint "$EXPECTED_FINGERPRINT"} | tee "$RUNNER_TEMP/dev-client.log"
           result="$(tail -n 1 "$RUNNER_TEMP/dev-client.log")"
           echo "### ios dev client: \`$(jq -r '.source' <<<"$result")\` for fingerprint \`$(jq -r '.fingerprint' <<<"$result")\`" >> "$GITHUB_STEP_SUMMARY"

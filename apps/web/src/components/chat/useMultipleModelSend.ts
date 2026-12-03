@@ -10,12 +10,13 @@ import {
   type ThreadId,
 } from "@cheche/contracts";
 import { scopeThreadRef } from "@cheche/client-runtime/environment";
+import { modelSelectionsEqual } from "@cheche/shared/model";
 import { settlePromise, squashAtomCommandFailure } from "@cheche/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@cheche/client-runtime/state/shell";
 import { useNavigate } from "@tanstack/react-router";
 import { useServerConfigs } from "../../state/entities";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { finishFanoutDraft, reserveFanoutDraft } from "./fanoutDraft";
+import { confirmFanoutStarts, reserveFanoutDraft } from "./fanoutDraft";
 import { newMessageId } from "~/lib/utils";
 import { collapseExpandedComposerCursor } from "../../composer-logic";
 import {
@@ -27,7 +28,6 @@ import {
 import type { ComposerHandleRef } from "../../composerHandleContext";
 import { releaseDraftAttachments } from "../../lib/attachmentUploadQueue";
 import type { buildMessageContext } from "../../lib/composerContextRecords";
-import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -41,7 +41,6 @@ import {
   withMessageContext,
 } from "../ChatView.logic";
 import {
-  draftFanoutSelectionsAtom,
   draftSendState,
   type MultipleModelTarget,
   type prepareTurnAttachments,
@@ -94,7 +93,6 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     reportFailure: false,
   });
   const clearComposerDraftContent = useComposerDraftStore((store) => store.clearComposerContent);
-  const fanoutSelectionsAtom = draftFanoutSelectionsAtom(routeThreadKey);
   const { sendInFlight: sendInFlightRef, uncertainSubmissions: uncertainSubmissionsRef } =
     draftSendState(routeThreadKey);
 
@@ -102,7 +100,6 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     threadId,
     project,
     branch,
-    selections,
     targets,
     sendSnapshot,
     createdAt,
@@ -116,7 +113,6 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     readonly threadId: ThreadId;
     readonly project: EnvironmentProject;
     readonly branch: string;
-    readonly selections: ReadonlyArray<ModelSelection>;
     readonly targets: ReadonlyArray<MultipleModelTarget>;
     readonly sendSnapshot: ComposerSendSnapshot;
     readonly createdAt: string;
@@ -131,12 +127,13 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     readonly draftChangedDuringPreparation: () => boolean;
   }) => {
     const { attachments: attachmentsSnapshot } = sendSnapshot;
+    const selections = targets.map((target) => target.requestedSelection);
     const failedSelections: ModelSelection[] = [];
     let clearedDraft = false;
     let releasedComposer = false;
     let canRestoreDraft = () => false;
     let startedCount = 0;
-    let firstComparedThread: ThreadId | undefined;
+    const startedMembers: ThreadId[] = [];
     // Anything thrown here (an attachment the server can no longer take)
     // fails every selection; the draft restore below still runs.
     const sendResult = await settlePromise(async () => {
@@ -160,13 +157,17 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
       const clearedDraftSnapshot = useComposerDraftStore
         .getState()
         .getComposerDraft(composerDraftTarget);
-      const submittedSelections = appAtomRegistry.get(fanoutSelectionsAtom);
+      const readSelections = () =>
+        draftId
+          ? useComposerDraftStore.getState().getDraftSession(draftId)?.multipleModelSelections
+          : undefined;
+      const submittedSelections = readSelections();
       canRestoreDraft = () =>
         currentRouteThreadKeyRef.current === routeThreadKey &&
         isCurrentSend() &&
         useComposerDraftStore.getState().getComposerDraft(composerDraftTarget) ===
           clearedDraftSnapshot &&
-        appAtomRegistry.get(fanoutSelectionsAtom) === submittedSelections;
+        readSelections() === submittedSelections;
       setThreadError(threadId, null);
       const reservation = groupsSupported
         ? await reserveFanoutDraft(
@@ -195,8 +196,8 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
       }
       const starts = Promise.all(
         targets.map(async (target) => {
-          const member = reservation?.group.members.find(
-            (m) => JSON.stringify(m.selection) === JSON.stringify(target.selection),
+          const member = reservation?.group.members.find((m) =>
+            modelSelectionsEqual(m.selection, target.requestedSelection),
           );
           let failure: string | undefined;
           const started = await startFanoutThread({
@@ -269,9 +270,9 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
           });
           if (started) {
             startedCount += 1;
-            firstComparedThread ??= member?.threadId;
+            if (member) startedMembers.push(member.threadId);
           } else {
-            failedSelections.push(target.selection);
+            failedSelections.push(target.requestedSelection);
             if (member && reservation && failure)
               await recordFailure({
                 environmentId,
@@ -288,8 +289,9 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
       resetLocalDispatch();
       releasedComposer = true;
       await starts;
-      if (reservation && failedSelections.length === 0)
-        finishFanoutDraft(routeThreadKey, reservation.group.groupId);
+      if (reservation && startedMembers.length)
+        await confirmFanoutStarts(routeThreadKey, reservation, startedMembers);
+      const firstComparedThread = startedMembers[0];
       if (startedCount > 0) {
         toastManager.add(
           stackedThreadToast({
@@ -327,7 +329,10 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
       setThreadError(threadId, thrownErrorMessage(error, m) ?? m(msg("Failed to send messages.")));
     }
     const restoreFailedDraft = () => {
-      appAtomRegistry.set(fanoutSelectionsAtom, failedSelections);
+      if (draftId)
+        useComposerDraftStore.getState().setDraftThreadContext(draftId, {
+          multipleModelSelections: failedSelections,
+        });
       if (clearedDraft) {
         restoreComposerDraft(composerDraftTarget, sendSnapshot);
         if (composerRef.current && currentRouteThreadKeyRef.current === routeThreadKey) {

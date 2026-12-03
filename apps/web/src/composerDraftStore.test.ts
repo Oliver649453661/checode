@@ -733,6 +733,27 @@ describe("composerDraftStore context persistence", () => {
 
   beforeEach(resetComposerDraftStore);
 
+  it("restores only the failed models with their prompt after the composer reloads", () => {
+    const draftId = DraftId.make("fanout-retry");
+    const store = useComposerDraftStore.getState();
+    store.setProjectDraftThreadId(
+      scopeProjectRef(TEST_ENVIRONMENT_ID, ProjectId.make("repo")),
+      draftId,
+    );
+    const failed = [createModelSelection(CODEX_INSTANCE, "model-b")];
+    store.setPrompt(draftId, "review the change");
+    store.setDraftThreadContext(draftId, { multipleModelSelections: failed });
+    const persisted = JSON.parse(
+      JSON.stringify(partializeComposerDraftStoreState(useComposerDraftStore.getState())),
+    );
+    const restored = useComposerDraftStore.persist.getOptions().merge!(
+      persisted,
+      useComposerDraftStore.getInitialState(),
+    );
+    expect(restored.draftThreadsByThreadKey[draftId]?.multipleModelSelections).toEqual(failed);
+    expect(restored.draftsByThreadKey[draftId]?.prompt).toBe("review the change");
+  });
+
   it("preserves snapshots and inline positions through repeated persistence and hydration", () => {
     const terminal = {
       ...makeTerminalContext({ id: "checkout-console" }),

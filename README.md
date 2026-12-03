@@ -59,6 +59,7 @@ CheCode requires at least one installed and authenticated agent CLI on the host 
 
 ## Documentation
 
+- [Architecture and repository layout](./docs/internals/01_architecture.md#repository-layout)
 - [Install and first run](./docs/user/install.md)
 - [Remote access from a phone or another machine](./docs/user/remote-access.md)
 - [Permission modes](./docs/user/permission-modes.md)

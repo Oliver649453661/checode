@@ -408,8 +408,6 @@ describe("ManagedTunnelLimits", () => {
   );
 
   it.effect("lets an environment already holding a counted slot relink when above the cap", () =>
-    Effect.gen(function* () {
-      yield* reserve({ activeTunnels: 10, ownSlot: true });
-    }),
+    reserve({ activeTunnels: 10, ownSlot: true }),
   );
 });

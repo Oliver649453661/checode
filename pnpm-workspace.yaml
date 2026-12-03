@@ -2,7 +2,6 @@ packages:
   - apps/*
   - evals
   - infra/*
-  - oxlint-plugin-checode
   - packages/*
   - scripts
 
