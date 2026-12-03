@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests use Node's glob matcher to verify electron-builder exclusions.
 import * as NodeCrypto from "node:crypto";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -245,6 +246,27 @@ const makePackagedAppFixture = Effect.fn("test.makePackagedAppFixture")(function
 });
 
 it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
+  it.effect("lets silent Windows upgrades exit when the previous uninstaller fails", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const desktop = NodeModule.createRequire(
+        new URL("../apps/desktop/package.json", import.meta.url),
+      );
+      const builder = NodeModule.createRequire(desktop.resolve("electron-builder/package.json"));
+      const template = yield* fs.readFileString(
+        builder.resolve("app-builder-lib/templates/nsis/include/installUtil.nsh"),
+      );
+      const handler = /^Function handleUninstallResult\r?\n([\s\S]*?)^FunctionEnd/m.exec(
+        template,
+      )?.[1];
+      assert.isDefined(handler);
+      for (const dialog of handler!.match(/^\s*MessageBox[^\r\n]*/gm) ?? []) {
+        assert.match(dialog, /\/SD\s+\w+\b/, "A silent installer must not wait for this dialog");
+      }
+      assert.match(handler!, /SetErrorLevel 2\s+Quit/);
+    }),
+  );
+
   it.effect("rejects overlapping builds from another process until restoration finishes", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
