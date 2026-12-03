@@ -63,4 +63,6 @@ export const BUILT_IN_USAGE_DRIVERS: ReadonlyArray<
   MuseDriver,
   AntigravityDriver,
   CursorDriver,
+  FxDriver,
+  KiroDriver,
 ];

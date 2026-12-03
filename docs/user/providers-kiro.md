@@ -15,6 +15,10 @@ Run the [Kiro CLI](https://kiro.dev/docs/cli/) (V3 engine) in CheCode with your 
 - **Models**: Listed from your signed-in Kiro account (defaults to `auto` unless your account/org sets another). Supported models expose a **Reasoning** effort selector.
 - **Custom agents**: Pick built-in agents (e.g. Spec, Plan) or user agents from `~/.kiro/agents` in the **Agent** selector next to the model (refresh provider after adding/removing agents). Project `.kiro/agents` are not listed yet. The thread's model takes precedence over an agent's `model` field.
 
+## Account quota
+
+**Usage → Limits** can read included monthly credits from Kiro's native `/usage` command after usage access is enabled. Versions and plans that do not return a recognizable credit allowance show guidance for viewing it in Kiro.
+
 ## Permission modes
 
 - **Supervised**: Prompts for writes and commands, disables Kiro Autopilot, and asks you to review file changes at the end of a turn.

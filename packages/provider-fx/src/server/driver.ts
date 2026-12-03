@@ -16,9 +16,11 @@ import { ProviderDriverError } from "@cheche/provider-core/server/errors";
 import {
   buildInitialFxProviderSnapshot,
   checkFxProviderStatus,
+  readFxAccountUsage,
   readFxDefaultChoice,
 } from "./status.ts";
 import { makeManagedServerProvider } from "@cheche/provider-core/server/managedProvider";
+import { withUsageAccess } from "@cheche/provider-core/server/usageLimits";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
@@ -75,6 +77,7 @@ export type FxDriverEnv =
 
 export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
   driverKind: FX_DRIVER_KIND,
+  usage: { kind: "limits", provider: "fx" },
   metadata: {
     displayName: "fx",
     supportsMultipleInstances: true,
@@ -86,6 +89,7 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
     displayName,
     accentColor,
     environment,
+    usageAccess = Effect.succeed(false),
     enabled,
     config,
   }) {
@@ -139,6 +143,14 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       initialSnapshot: (settings) =>
         buildInitialFxProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
+      checkUsageLimits: withUsageAccess(
+        usageAccess,
+        readFxAccountUsage(effectiveConfig, processEnv),
+      ).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      ),
       checkProvider: checkFxProviderStatus(effectiveConfig, processEnv).pipe(
         Effect.map(stampIdentity),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

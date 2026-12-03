@@ -3,7 +3,9 @@ import { assert, it } from "@effect/vitest";
 import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@cheche/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
@@ -13,6 +15,8 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderLatestVersions from "@cheche/provider-core/server/ProviderLatestVersions";
+import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSessions";
 import * as TestProviderHost from "@cheche/provider-testing/TestProviderHost";
@@ -75,7 +79,7 @@ const makePiSpawner = Effect.fnUntraced(function* (
               ? {
                   commands: [
                     personalSkill,
-                    ...(cwd?.endsWith("/pi-status-probe")
+                    ...(/[\\/]pi-status-probe$/.test(cwd ?? "")
                       ? []
                       : [
                           {
@@ -124,6 +128,45 @@ const create = (config: Partial<PiSettings> = {}, enabled = true) =>
   });
 
 it.layer(layerTest)("PiDriver workspace discovery", (it) => {
+  it.effect(
+    "uses a runtime installed after the Pi instance was created for version and RPC probes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const host = yield* ProviderHost.ProviderHost;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-pi-install-" });
+        const { spawner, launches } = yield* makePiSpawner();
+        const instance = yield* create({ binaryPath: "pi" }).pipe(
+          Effect.provideService(ProviderHost.ProviderHost, {
+            ...host,
+            paths: { ...host.paths, baseDir },
+          }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const root = path.join(baseDir, "providers");
+        const dir = path.join(root, "bin", "pi", "versions", "1.7.0");
+        const exe =
+          (yield* HostProcess.Platform) === "win32"
+            ? path.join(dir, "pi.exe")
+            : path.join(dir, "pi", "pi");
+        yield* fs.makeDirectory(path.dirname(exe), { recursive: true });
+        yield* fs.writeFileString(exe, "", { mode: 0o755 });
+        yield* fs.writeFileString(
+          path.join(root, "setup.json"),
+          JSON.stringify({ pi: { version: "1.7.0" } }),
+        );
+        yield* instance.snapshot.refresh;
+        yield* instance.snapshotForCwd!("/after-install");
+        assert.isTrue(
+          launches.some((launch) => launch.command === exe && launch.args.includes("--version")),
+        );
+        assert.isTrue(
+          launches.some((launch) => launch.command === exe && launch.args.includes("rpc")),
+        );
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("keeps each workspace's skills and commands separate from the machine catalog", () =>
     Effect.gen(function* () {
       const { spawner, launches } = yield* makePiSpawner();
@@ -173,7 +216,7 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
       // network refresh at launch.
       assert.isFalse(launches.some((launch) => launch.options.cwd === "/machine"));
       for (const isLaunch of [
-        (cwd: string | undefined) => cwd?.endsWith("/pi-status-probe") === true,
+        (cwd: string | undefined) => /[\\/]pi-status-probe$/.test(cwd ?? ""),
         (cwd: string | undefined) => cwd === "/first",
       ]) {
         const discovery = launches.find(

@@ -16,6 +16,7 @@ import {
   dedupeTurnItemBodies,
 } from "@cheche/shared/orchestrationV2DedupedBodies";
 import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@cheche/shared/mcpApp";
+import { recordedFileChanges } from "../checkpointing/recordedFileChanges.ts";
 import {
   commandIndicatesFailure,
   compactDynamicToolOutput,
@@ -63,7 +64,7 @@ export function boundFileChangeForStorage(item: OrchestrationV2TurnItem): Orches
   };
   return bounded.diffStr === diffStr && bounded.oldStr === oldStr && bounded.newStr === newStr
     ? item
-    : bounded;
+    : { ...bounded, changes: recordedFileChanges(item) };
 }
 
 function summarizeDynamicValue(value: unknown): unknown {

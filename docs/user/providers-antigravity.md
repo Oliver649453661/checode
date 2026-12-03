@@ -52,6 +52,6 @@ Add a separate Antigravity instance in **Settings → Providers** for each Googl
 
 ## Usage and troubleshooting
 
-- CheCode does not read your Google account's Antigravity allowances; **Usage** shows tokens and cost from Antigravity's local history.
+- For a personal Google sign-in, **Usage → Limits** shows each model group's remaining quota and next reset from the connected instance's `agy usage --json` command (CLI 1.5.22 or later). Allow usage access for the instance to enable this read. Tokens and cost come from local conversation history.
 - Use **Refresh provider status** (web/desktop) or **Refresh models** (mobile) to reload models and access.
 - For `SUBSCRIPTION_REQUIRED` or account restriction errors, see [Google's account plans](https://antigravity.google/docs/plans).

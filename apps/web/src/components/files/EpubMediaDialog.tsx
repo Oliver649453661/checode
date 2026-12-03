@@ -43,7 +43,7 @@ export function EpubMediaDialog(props: {
         <DialogHeader>
           <DialogTitle className="me-10">{title}</DialogTitle>
         </DialogHeader>
-        <div className="px-4 pb-4">
+        <div className="px-6 pb-6">
           {isVideo ? (
             <video
               aria-label={title}

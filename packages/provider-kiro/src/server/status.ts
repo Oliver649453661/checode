@@ -5,11 +5,18 @@ import {
   type ProviderOptionDescriptor,
   type ServerProviderAuth,
   type ServerProviderModel,
+  type ServerProviderUsageLimits,
 } from "@cheche/contracts";
 import type { KiroSettings } from "../settings.ts";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { createModelCapabilities } from "@cheche/shared/model";
 import { resolveSpawnCommand } from "@cheche/shared/shell";
+import { compareSemverVersions } from "@cheche/shared/semver";
+import {
+  makeUnavailableUsageLimits,
+  makeUsageLimits,
+  clampPercent,
+} from "@cheche/provider-core/server/usageLimits";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -133,6 +140,95 @@ const KiroWhoami = Schema.fromJsonString(
   }),
 );
 const decodeKiroWhoami = Schema.decodeUnknownOption(KiroWhoami);
+
+const kiroUsageGuide = (checkedAt: string) =>
+  makeUnavailableUsageLimits({
+    checkedAt,
+    reason: "unsupported",
+    message: "Open /usage in Kiro CLI to view this account's credits.",
+  });
+
+export function kiroAccountUsage(stdout: string, checkedAt: string): ServerProviderUsageLimits {
+  const report = stdout.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "");
+  const start = report.indexOf("Estimated Usage");
+  if (start === -1) return kiroUsageGuide(checkedAt);
+  const table = report.slice(start);
+  // The total used can include bonuses or overages. Only the covered pair belongs to the plan.
+  const covered = table.split(/\r?\n/).find((line) => /covered in plan/i.test(line));
+  const match = covered?.match(/\(([\d,.]+)\s+of\s+([\d,.]+)\b/i);
+  if (!match) return kiroUsageGuide(checkedAt);
+  const used = Number(match[1]?.replaceAll(",", ""));
+  const total = Number(match[2]?.replaceAll(",", ""));
+  if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0)
+    return kiroUsageGuide(checkedAt);
+  const reset = /resets on\s+(\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d))/i.exec(table)?.[1];
+  return makeUsageLimits({
+    checkedAt,
+    windows: [
+      {
+        id: "plan-credits",
+        kind: "monthly",
+        label: "Monthly plan credits",
+        usedPercent: clampPercent((used / total) * 100),
+        // Included credits can run out while an account still has add-on credits or overages.
+        modelIds: [],
+        ...(reset !== undefined
+          ? Option.match(DateTime.make(reset), {
+              onNone: () => ({}),
+              onSome: (dt) => ({ resetsAt: DateTime.formatIso(dt) }),
+            })
+          : {}),
+      },
+    ],
+  });
+}
+
+export const readKiroAccountUsage = Effect.fn("KiroProvider.readAccountUsage")(function* (
+  settings: KiroSettings,
+  environment: NodeJS.ProcessEnv,
+) {
+  const checkedAt = DateTime.formatIso(yield* DateTime.now);
+  const env = providerProbeEnvironment(environment);
+  return yield* Effect.gen(function* () {
+    const [versionRun, whoamiResult] = yield* Effect.all(
+      [
+        runKiroCli(settings, ["--version"], env),
+        runKiroCli(settings, ["whoami", "--format", "json"], env).pipe(Effect.result),
+      ],
+      { concurrency: 2 },
+    );
+    const version = parseCliVersionResult(versionRun);
+    // Older V3 engines may submit a non-interactive slash command as a model prompt.
+    const engine = version?.startsWith("2.")
+      ? "v2"
+      : version && compareSemverVersions(version, "3.1.0") >= 0
+        ? "v3"
+        : undefined;
+    if (!engine) return kiroUsageGuide(checkedAt);
+    if (Result.isFailure(whoamiResult)) return yield* whoamiResult.failure;
+    const whoami = whoamiResult.success;
+    const status = kiroAuthFromWhoami(whoami, environment).status;
+    if (status === "unauthenticated") return kiroUsageGuide(checkedAt);
+    if (status !== "authenticated")
+      return makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
+    const result = yield* runKiroCli(
+      settings,
+      ["chat", "--agent-engine=" + engine, "--no-interactive", "/usage"],
+      env,
+    );
+    if (result.code === 0) return kiroAccountUsage(result.stdout, checkedAt);
+    if (
+      /unknown (?:option|flag)|unexpected argument|invalid value .*agent-engine/i.test(
+        result.stderr,
+      )
+    )
+      return kiroUsageGuide(checkedAt);
+    return makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
+  }).pipe(
+    Effect.timeout("20 seconds"),
+    Effect.orElseSucceed(() => makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" })),
+  );
+});
 
 /**
  * Reads `kiro-cli whoami --format json`: `{"account":null}` with exit 1 means

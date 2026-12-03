@@ -1140,8 +1140,8 @@ export function GeneralSettingsPanel() {
             {...setting("windows-close-to-tray")}
             description={
               <T>
-                Minimize CheCode to the Windows notification area when clicking the window close
-                button. Use the tray menu or Quit shortcut to exit completely.
+                Show a tray icon while CheCode is running. Closing the window hides it. To exit, use
+                the tray menu or Quit shortcut.
               </T>
             }
             resetAction={

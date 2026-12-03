@@ -18,7 +18,7 @@ import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { workEntryDisplayIndicatesToolFailure } from "../../session-logic";
 import ChatMarkdown from "../ChatMarkdown";
 import { assetMediaActionsSource } from "./ChatMarkdownMedia";
-import { Minimize2Icon, XIcon } from "lucide-react";
+import { Minimize2Icon } from "lucide-react";
 import { Button } from "../ui/button";
 import { getVirtualizedScrollFadeClassName } from "../ui/scroll-area";
 import {
@@ -43,6 +43,7 @@ import {
 } from "./timelineRowContext";
 import { ProviderStartingIcon } from "./ProviderStartingIcon";
 import { TimelineRowTimestamp, ActivityShimmerOverlay } from "./TimelineRowParts";
+import { WorkActivityIcon } from "./ActivityIcons";
 import {
   failedToolIconClassName,
   toolIconAcceptsTint,
@@ -515,6 +516,7 @@ function LiveActivityRow({
         failed={failed}
         announceFailure={failed}
         active={animated && !shimmer}
+        animateIcon={animated}
       />
       {showShimmer ? (
         <ActivityShimmerOverlay>
@@ -523,6 +525,7 @@ function LiveActivityRow({
             iconName={iconName}
             iconNode={iconNode}
             toolIcon={toolIcon}
+            animateIcon={animated}
             highlighted
           />
         </ActivityShimmerOverlay>
@@ -539,6 +542,7 @@ function LiveActivityContent({
   failed = false,
   announceFailure = false,
   active = false,
+  animateIcon = false,
   highlighted = false,
 }: {
   label: ReactNode;
@@ -548,6 +552,7 @@ function LiveActivityContent({
   failed?: boolean;
   announceFailure?: boolean;
   active?: boolean;
+  animateIcon?: boolean;
   highlighted?: boolean;
 }) {
   const gt = useGT();
@@ -561,11 +566,7 @@ function LiveActivityContent({
           <span
             className={cn(
               "flex size-4 items-center justify-center",
-              failed
-                ? failedToolIconClassName
-                : highlighted
-                  ? "text-foreground"
-                  : "text-icon-muted",
+              failed ? failedToolIconClassName : "text-primary",
             )}
             role={announceFailure ? "img" : undefined}
             aria-label={announceFailure ? gt("Tool call failed") : undefined}
@@ -576,8 +577,10 @@ function LiveActivityContent({
               <ToolActivityIconView
                 icon={toolIcon}
                 fallbackName={iconName}
-                className="block size-4 shrink-0 stroke-2"
-                muted={!highlighted}
+                className="block size-4 shrink-0"
+                muted={!highlighted && !animateIcon}
+                animated={animateIcon}
+                observeVisibility={false}
               />
             )}
           </span>
@@ -596,7 +599,7 @@ function LiveActivityContent({
       }
       trailing={
         showTrailingFailureMark ? (
-          <XIcon aria-hidden className={cn("size-3 shrink-0", failedToolIconClassName)} />
+          <WorkActivityIcon name="x" className={cn("size-3 shrink-0", failedToolIconClassName)} />
         ) : null
       }
     />
@@ -651,11 +654,11 @@ export function LiveWorkEntryTimelineRow({
       {thoughtLine ? (
         <WorkLogRow
           icon={
-            <span className="flex size-4 items-center justify-center text-icon-muted">
+            <span className="flex size-4 items-center justify-center text-primary">
               <ToolActivityIconView
                 icon={undefined}
                 fallbackName="brain"
-                className="block size-4 shrink-0 stroke-2"
+                className="block size-4 shrink-0"
                 muted
               />
             </span>
@@ -751,7 +754,7 @@ function WorkGroupHeader(props: {
         <ToolActivityIconView
           icon={props.toolIcon}
           fallbackName={props.iconName}
-          className="size-4 shrink-0 stroke-2 text-icon-muted"
+          className="size-4 shrink-0 text-primary"
           muted
         />
       }

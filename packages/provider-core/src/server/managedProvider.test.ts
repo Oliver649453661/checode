@@ -144,6 +144,37 @@ const enrichedSnapshotSecond: ServerProvider = {
 };
 
 describe("makeManagedServerProvider", () => {
+  it.effect(
+    "keeps dedicated quota readings through ordinary health checks for the same account",
+    () =>
+      Effect.gen(function* () {
+        const auth = yield* Ref.make<ServerProvider["auth"]>({
+          status: "authenticated",
+          email: "first@example.test",
+        });
+        const limits = {
+          checkedAt: refreshedSnapshot.checkedAt,
+          windows: [{ id: "week", kind: "weekly" as const, label: "Weekly", usedPercent: 25 }],
+        };
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: () => false,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Ref.get(auth).pipe(
+            Effect.map((current) => ({ ...refreshedSnapshot, auth: current })),
+          ),
+          checkUsageLimits: Effect.succeed(limits),
+          refreshOnInterval: false,
+        });
+        yield* provider.refresh;
+        yield* provider.refreshUsage!;
+        assert.deepEqual((yield* provider.refresh).usageLimits, limits);
+        yield* Ref.set(auth, { status: "authenticated", email: "second@example.test" });
+        assert.isUndefined((yield* provider.refresh).usageLimits);
+      }).pipe(Effect.scoped, Effect.provide(layerAlwaysRunTest)),
+  );
   it.effect("invalidates cached usage and queues one refresh behind an in-flight refresh", () =>
     Effect.scoped(
       Effect.gen(function* () {

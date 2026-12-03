@@ -104,7 +104,7 @@ const BINARY_OR_SKIP_EXTENSIONS = new Set([
 ]);
 
 const LOCKED_WINDOWS_ICO_SHA256 =
-  "5a6c4c47262d315bc76a2016263ebd42b667f9568bc5049b0cce7637d4f395f2";
+  "3635dcc5925d11f475e8378521291a26b427500e45d3b4617f1a12e3c9320088";
 
 function normalizeRelPath(relPath: string): string {
   return relPath.replace(/\\/g, "/");
@@ -310,7 +310,7 @@ export const auditRepository = Effect.fn("IndependenceAudit.auditRepository")(fu
       findings.push({
         tier: "tier3-integrity",
         file: icoRel,
-        detail: `Windows production icon SHA-256 (${digest}) does not match locked 2A V4 (${LOCKED_WINDOWS_ICO_SHA256})`,
+        detail: `Windows production icon SHA-256 (${digest}) does not match locked CheCode icon (${LOCKED_WINDOWS_ICO_SHA256})`,
       });
     }
   }

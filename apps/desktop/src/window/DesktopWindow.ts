@@ -156,6 +156,7 @@ export class DesktopWindow extends Context.Service<
     readonly zoomMain: (direction: MainWindowZoomDirection) => Effect.Effect<void>;
     readonly runMainContentsCommand: (command: MainWindowContentsCommand) => Effect.Effect<void>;
     readonly syncAppearance: Effect.Effect<void>;
+    readonly syncWindowsTray: Effect.Effect<void>;
     readonly onMainWindowHide?: (listener: (window: Electron.BrowserWindow) => void) => () => void;
   }
 >()("@cheche/desktop/window/DesktopWindow") {}
@@ -426,6 +427,7 @@ export const make = Effect.gen(function* () {
     Effect.suspend(() => pendingMainReveals.get(window) ?? electronWindow.reveal(window)),
   );
   let flushMainWindowBounds: Effect.Effect<void> = Effect.void;
+  let activeWindowsTray: ReturnType<typeof makeWindowsCloseToTray> | undefined;
   let remoteRequestHeaderOwner: Electron.BrowserWindow | null = null;
   let cachedClientSettings: ClientSettings = DEFAULT_CLIENT_SETTINGS;
   const mainWindowHideListeners = new Set<(window: Electron.BrowserWindow) => void>();
@@ -950,6 +952,7 @@ export const make = Effect.gen(function* () {
     window.on("move", scheduleBoundsPersist);
     window.on("maximize", scheduleBoundsPersist);
     window.on("unmaximize", scheduleBoundsPersist);
+    activeWindowsTray?.dispose();
     const closeToTray =
       environment.platform === "win32"
         ? makeWindowsCloseToTray(window, {
@@ -962,6 +965,7 @@ export const make = Effect.gen(function* () {
             onHide: notifyHiddenOnce,
           })
         : undefined;
+    activeWindowsTray = closeToTray;
     window.on("show", () => {
       pendingQuitConcealed = false;
       hideNotified = false;
@@ -1175,6 +1179,7 @@ export const make = Effect.gen(function* () {
 
     window.on("closed", () => {
       closeToTray?.dispose();
+      if (activeWindowsTray === closeToTray) activeWindowsTray = undefined;
       if (!backendHasStarted) mainClosedDuringStartup = true;
       clearDevelopmentLoadRetry();
       clearBoundsPersist();
@@ -1400,6 +1405,9 @@ export const make = Effect.gen(function* () {
       if (command === "reload") webContents.reload();
       else if (command === "forceReload") webContents.reloadIgnoringCache();
       else webContents.toggleDevTools();
+    }),
+    syncWindowsTray: Effect.sync(() => {
+      activeWindowsTray?.syncEnabled();
     }),
     syncAppearance: Effect.gen(function* () {
       const shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;

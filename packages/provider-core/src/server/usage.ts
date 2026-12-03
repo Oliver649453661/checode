@@ -116,6 +116,7 @@ interface ProviderUsageRateModel {
 }
 
 export type ProviderUsageReader<Config, R> =
+  | (ProviderUsageRateModel & { readonly kind: "limits"; readonly provider: UsageProviderKind })
   | (ProviderUsageRateModel & {
       readonly kind: "transcripts";
       readonly provider: UsageProviderKind;

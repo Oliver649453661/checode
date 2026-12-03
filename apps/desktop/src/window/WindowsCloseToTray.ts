@@ -16,7 +16,9 @@ export function makeWindowsCloseToTray(
   },
 ) {
   let tray: Electron.Tray | undefined;
-  let trayFailed = false;
+  let enabled = false;
+  let hiddenToTray = false;
+  let minimizedAfterFailure = false;
   let sessionEnding = false;
   let disposed = false;
   let unsubscribeLocale: (() => void) | undefined;
@@ -33,9 +35,49 @@ export function makeWindowsCloseToTray(
     tray?.destroy();
     tray = undefined;
   };
+  const canInteract = () =>
+    !disposed && !sessionEnding && !options.isQuitting() && !window.isDestroyed();
+  const reveal = () => {
+    if (canInteract()) options.reveal();
+  };
+  const ensureTray = () => {
+    if (tray || !options.iconPath) return;
+    try {
+      tray = new Electron.Tray(options.iconPath);
+      tray.setToolTip(options.tooltip ?? options.appName);
+      tray.on("click", reveal);
+      tray.setContextMenu(buildMenu());
+      unsubscribeLocale = onLocaleChange(() => {
+        if (tray && !window.isDestroyed()) tray.setContextMenu(buildMenu());
+      });
+    } catch {
+      destroyTray();
+    }
+  };
+  const syncEnabled = () => {
+    if (!canInteract()) {
+      destroyTray();
+      return false;
+    }
+    const nextEnabled = options.isEnabled?.() ?? true;
+    if (nextEnabled === enabled) return enabled;
+    enabled = nextEnabled;
+    minimizedAfterFailure = false;
+    if (enabled) {
+      ensureTray();
+    } else {
+      if (hiddenToTray) {
+        hiddenToTray = false;
+        reveal();
+      }
+      destroyTray();
+    }
+    return enabled;
+  };
   const onShow = () => {
-    trayFailed = false;
-    destroyTray();
+    hiddenToTray = false;
+    minimizedAfterFailure = false;
+    if (enabled && canInteract()) ensureTray();
   };
   const onSessionEnd = () => {
     sessionEnding = true;
@@ -47,51 +89,25 @@ export function makeWindowsCloseToTray(
     window.removeListener("show", onShow);
     window.removeListener("session-end", onSessionEnd);
   };
-  const reveal = () => {
-    if (!disposed && !sessionEnding && !options.isQuitting() && !window.isDestroyed()) {
-      options.reveal();
-    }
-  };
   window.on("show", onShow);
   window.once("session-end", onSessionEnd);
+  syncEnabled();
 
   return {
+    syncEnabled,
     handleClose(event: Electron.Event) {
-      if (
-        disposed ||
-        sessionEnding ||
-        options.isQuitting() ||
-        options.isEnabled?.() === false ||
-        (!tray && (trayFailed || !window.isVisible()))
-      ) {
+      if (!syncEnabled() || minimizedAfterFailure || (!hiddenToTray && !window.isVisible())) {
         return;
       }
       event.preventDefault();
-      if (!tray) {
-        if (options.iconPath) {
-          try {
-            tray = new Electron.Tray(options.iconPath);
-            tray.setToolTip(options.tooltip ?? options.appName);
-            tray.on("click", reveal);
-            tray.setContextMenu(buildMenu());
-            unsubscribeLocale = onLocaleChange(() => {
-              if (tray && !disposed && !window.isDestroyed()) {
-                tray.setContextMenu(buildMenu());
-              }
-            });
-          } catch {
-            // Without a working tray icon, minimize once and let a subsequent close exit cleanly.
-            trayFailed = true;
-            destroyTray();
-          }
-        } else {
-          trayFailed = true;
-        }
-      }
+      ensureTray();
       if (tray) {
+        hiddenToTray = true;
         window.hide();
         options.onHide?.();
       } else {
+        // Keep the window on the taskbar and allow a subsequent close to exit.
+        minimizedAfterFailure = true;
         window.minimize();
       }
     },

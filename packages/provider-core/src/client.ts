@@ -36,6 +36,8 @@ export interface ProviderClientDefinition {
   readonly driverKind: ProviderDriverKind;
   readonly label: string;
   readonly icon?: ProviderIcon;
+  /** Official setup guide for CLIs installed outside CheCode. */
+  readonly installationGuideUrl?: string;
   /** Model-name family prefixes the provider's own icon already shows, e.g. "Claude ". */
   readonly modelFamilies?: ReadonlyArray<string>;
   readonly settingsSchema: ProviderSettingsSchema;

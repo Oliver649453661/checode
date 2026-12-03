@@ -1436,7 +1436,11 @@ function ProviderInstanceRow({
             }
           />
         ) : mode === "editor" &&
-          (driver === "claudeAgent" || driver === "kiro" || driver === "opencode") ? (
+          driver !== "codex" &&
+          (liveProvider?.setup?.canInstall ||
+            driver === "claudeAgent" ||
+            driver === "kiro" ||
+            driver === "opencode") ? (
           <ManagedCliSetupSection
             key={`${environmentId}:${instanceId}:managed-cli`}
             cliLabel={
@@ -1444,8 +1448,11 @@ function ProviderInstanceRow({
                 ? gt("Claude Code CLI")
                 : driver === "kiro"
                   ? gt("Kiro CLI")
-                  : gt("OpenCode CLI")
+                  : driver === "opencode"
+                    ? gt("OpenCode CLI")
+                    : (driverOption?.label ?? driver)
             }
+            driver={driver}
             environmentId={environmentId}
             environmentLabel={environmentLabel}
             instanceId={instanceId}
@@ -1465,6 +1472,28 @@ function ProviderInstanceRow({
             instanceId={instanceId}
             provider={liveProvider}
             readOnly={readOnly}
+          />
+        ) : mode === "editor" &&
+          liveProvider?.installed === false &&
+          driverOption?.installationGuideUrl ? (
+          <SettingsRow
+            title={gt("CLI installation")}
+            description={
+              driver === "fx"
+                ? gt("fx runs on macOS and Linux. On Windows, select a WSL environment.")
+                : undefined
+            }
+            control={
+              <Button
+                size="sm"
+                variant="outline"
+                render={
+                  <a href={driverOption.installationGuideUrl} target="_blank" rel="noreferrer" />
+                }
+              >
+                <T>Open docs</T>
+              </Button>
+            }
           />
         ) : mode === "editor" &&
           !readOnly &&

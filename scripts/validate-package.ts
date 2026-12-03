@@ -10,7 +10,7 @@ const REPO_ROOT = NodePath.resolve(HERE, "..");
 const DESKTOP_DIR = NodePath.join(REPO_ROOT, "apps", "desktop");
 
 const LOCKED_WINDOWS_ICO_SHA256 =
-  "5a6c4c47262d315bc76a2016263ebd42b667f9568bc5049b0cce7637d4f395f2";
+  "3635dcc5925d11f475e8378521291a26b427500e45d3b4617f1a12e3c9320088";
 
 const NSIS_FLAGS: ReadonlyArray<readonly [key: string, expected: string]> = [
   ["oneClick", "false"],
@@ -91,7 +91,7 @@ function checkBrandIcons(): readonly string[] {
   const digest = NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(icoPath)).digest("hex");
   if (digest !== LOCKED_WINDOWS_ICO_SHA256) {
     return [
-      `assets/prod/che-black-windows.ico unexpected digest ${digest} (expected locked 2A V4 ${LOCKED_WINDOWS_ICO_SHA256})`,
+      `assets/prod/che-black-windows.ico unexpected digest ${digest} (expected locked CheCode icon ${LOCKED_WINDOWS_ICO_SHA256})`,
     ];
   }
   const dmgLatest = NodePath.join(DESKTOP_DIR, "resources", "dmg", "dmg-background-latest.svg");

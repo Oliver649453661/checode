@@ -3,16 +3,14 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
 import { ProviderDriverKind, type ProviderInstallState } from "@cheche/contracts";
 import {
-  CLAUDE_RECIPE,
-  KIRO_RECIPE,
   LifecycleError,
-  OPENCODE_RECIPE,
   assertNotProtectedManagedBinary,
   binDir,
   createNodeRuntime,
   installRecipe,
   installedExecutable,
   readInstallRecords,
+  recipeForDriver,
   removeRecipeInstallation,
   resolveLatest,
   resolveRegistryMirrorOverride,
@@ -24,6 +22,7 @@ import {
 import {
   applyDataHomeTempEnvironment,
   discoverLocalProviderExecutable,
+  isLocalProviderCli,
   managedProvidersRoot,
   resolveConfiguredCheDataHomeEnv,
   resolveDefaultCheBaseDir,
@@ -43,19 +42,6 @@ export class ManagedRecipeInstallationError extends Schema.TaggedError<ManagedRe
 ) {
   override get message(): string {
     return this.detail;
-  }
-}
-
-export function recipeForDriver(driver: ProviderDriverKind): CliRecipe | undefined {
-  switch (driver) {
-    case "claudeAgent":
-      return CLAUDE_RECIPE;
-    case "kiro":
-      return KIRO_RECIPE;
-    case "opencode":
-      return OPENCODE_RECIPE;
-    default:
-      return undefined;
   }
 }
 
@@ -120,14 +106,9 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
         message: null,
       };
     }
-    const localExe =
-      recipe.id === "claude" ||
-      recipe.id === "codex" ||
-      recipe.id === "kiro" ||
-      recipe.id === "opencode" ||
-      recipe.id === "gemini"
-        ? (discoverLocalProviderExecutable(recipe.id) ?? null)
-        : null;
+    const localExe = isLocalProviderCli(recipe.id)
+      ? (discoverLocalProviderExecutable(recipe.id) ?? null)
+      : null;
     return {
       driver,
       operationId: null,

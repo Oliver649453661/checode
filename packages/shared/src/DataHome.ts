@@ -739,13 +739,20 @@ export function withInAppProviderEnvironment(
   return next;
 }
 
-const MANAGED_BINARY_CANDIDATES: Readonly<Record<string, readonly string[]>> = {
+const MANAGED_BINARY_CANDIDATES = {
   claude: ["package/claude.exe", "package/claude", "package/cli.js", "claude.exe", "claude"],
   codex: ["package/vendor/codex.exe", "package/vendor/codex", "codex.exe", "codex"],
   kiro: ["kirocli/bin/kiro-cli.exe", "kirocli/bin/kiro-cli", "kiro-cli.exe", "kiro-cli"],
   opencode: ["package/bin/opencode.exe", "package/bin/opencode", "opencode.exe", "opencode"],
   gemini: ["package/bundle/gemini.js", "gemini.js"],
-};
+  pi: ["pi.exe", "pi/pi"],
+} as const;
+
+type LocalCli = keyof typeof MANAGED_BINARY_CANDIDATES;
+
+export function isLocalProviderCli(id: string): id is LocalCli {
+  return Object.hasOwn(MANAGED_BINARY_CANDIDATES, id);
+}
 
 function isRegularFile(filePath: string): boolean {
   try {
@@ -758,7 +765,7 @@ function isRegularFile(filePath: string): boolean {
 /** Resolves an Agent CLI binary installed in-app under `<baseDir>/providers/bin/<cliId>/versions/<ver>/`. */
 export function resolveManagedProviderExecutable(
   baseDir: string,
-  cliId: "claude" | "codex" | "kiro" | "opencode" | "gemini",
+  cliId: LocalCli,
 ): string | undefined {
   const p = pathModuleFor(baseDir);
   const providersRoot = p.join(baseDir, "providers");
@@ -778,7 +785,7 @@ export function resolveManagedProviderExecutable(
   }
   if (!version) return undefined;
   const verRoot = p.join(providersRoot, "bin", cliId, "versions", version);
-  const candidates = MANAGED_BINARY_CANDIDATES[cliId] ?? [];
+  const candidates: readonly string[] = MANAGED_BINARY_CANDIDATES[cliId];
   for (const rel of candidates) {
     const direct = p.join(verRoot, ...rel.split("/"));
     if (isRegularFile(direct)) return direct;
@@ -829,7 +836,6 @@ function isCommandOnPath(
   return undefined;
 }
 
-type LocalCli = "claude" | "codex" | "kiro" | "opencode" | "gemini";
 interface LocalCliOptions {
   readonly env?: NodeJS.ProcessEnv | undefined;
   readonly homeDirectory?: string | undefined;
@@ -892,6 +898,10 @@ export function findOffPathProviderExecutable(
       if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "opencode.cmd"));
     } else if (cliId === "gemini") {
       if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "gemini.cmd"));
+    } else if (cliId === "pi") {
+      const agentDir = env["PI_CODING_AGENT_DIR"] || NodePath.win32.join(home, ".pi", "agent");
+      fallbacks.push(NodePath.win32.join(agentDir, "bin", "pi.cmd"));
+      if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "pi.cmd"));
     }
   } else {
     if (cliId === "claude") {
@@ -918,6 +928,12 @@ export function findOffPathProviderExecutable(
     } else if (cliId === "gemini") {
       if (home) fallbacks.push(NodePath.posix.join(home, ".local", "bin", "gemini"));
       fallbacks.push("/opt/homebrew/bin/gemini", "/usr/local/bin/gemini");
+    } else if (cliId === "pi") {
+      const agentDir = env["PI_CODING_AGENT_DIR"] || NodePath.posix.join(home, ".pi", "agent");
+      fallbacks.push(
+        NodePath.posix.join(agentDir, "bin", "pi"),
+        NodePath.posix.join(home, ".local", "bin", "pi"),
+      );
     }
   }
 
@@ -928,7 +944,7 @@ export function findOffPathProviderExecutable(
 export function resolveEffectiveProviderBinary(input: {
   readonly configuredPath: string;
   readonly defaultCommand: string;
-  readonly cliId: "claude" | "codex" | "kiro" | "opencode" | "gemini";
+  readonly cliId: LocalCli;
   readonly baseDir?: string | undefined;
   readonly env?: NodeJS.ProcessEnv | undefined;
   readonly homeDirectory: string;

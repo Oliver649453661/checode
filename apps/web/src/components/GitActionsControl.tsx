@@ -36,7 +36,6 @@ import {
   ChevronDownIcon,
   CloudDownloadIcon,
   CloudUploadIcon,
-  FileDiffIcon,
   GitBranchPlusIcon,
   GitCommitIcon,
   InfoIcon,
@@ -59,7 +58,6 @@ import {
   type GitQuickAction,
   type DefaultBranchConfirmableAction,
   requiresDefaultBranchConfirmation,
-  resolveChangesTotals,
   resolveDefaultBranchActionDialogCopy,
   resolveFeatureBranchUnavailableReason,
   resolveGitActionProgressPresentation,
@@ -89,7 +87,6 @@ import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { Textarea } from "~/components/ui/textarea";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { useOpenInPreferredEditor } from "~/editorPreferences";
 import {
@@ -103,15 +100,6 @@ import { useQuietThreadProjection, useQuietThreadShell } from "~/state/entities"
 import { useProjectClone } from "~/state/projectClones";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useEnvironmentQuery } from "~/state/query";
-import { useFilesystemReadAccess } from "~/state/filesystem";
-import { reviewEnvironment } from "~/state/review";
-import { revisionedQuery } from "~/state/revisionedQuery";
-import {
-  selectThreadBranchBaseRef,
-  useDiffPanelSessionStore,
-  useDiffPanelStore,
-} from "~/diffPanelStore";
-import { useClientSettings } from "~/hooks/useSettings";
 import { serverEnvironment } from "~/state/server";
 import { sourceControlEnvironment } from "~/state/sourceControl";
 import { threadEnvironment } from "~/state/threads";
@@ -135,7 +123,6 @@ import {
 import { sourceControlClients } from "@cheche/client-runtime/source-control-clients";
 import { scopeProjectRef } from "@cheche/client-runtime/environment";
 import { formatDiffCount } from "@cheche/client-runtime/diff-count";
-import { ChangeBreakdownGrid } from "./pullRequest/ChangeBreakdownGrid";
 import { useOpenLink } from "~/browser/useOpenLink";
 
 /** The folder a Git actions control acts on: a thread's own folder or a tracked repository. */
@@ -156,9 +143,6 @@ export interface GitActionsBranchFollower {
 interface GitActionsViewProps {
   compact?: boolean;
   showActions?: boolean;
-  showChanges?: boolean;
-  onOpenChanges?: () => void;
-  workspaceMutationId?: string | null;
 }
 
 interface GitActionsControlProps extends GitActionsViewProps {
@@ -169,10 +153,8 @@ interface GitActionsControlProps extends GitActionsViewProps {
   owner?: { readonly threadId?: ThreadId; readonly projectId?: ProjectId };
   /** Absent when no thread's branch follows this folder; a new branch then needs no thread. */
   branchFollower?: GitActionsBranchFollower;
-  /** Hides the action and changes rows until there is something to commit, push, or review. */
+  /** Hides disabled actions on a fresh draft. */
   quietUntilWork?: boolean;
-  /** The ref the Changes row compares against, when the viewer picked one. */
-  changesBaseRef?: string | null;
 }
 
 interface ThreadGitActionsControlProps extends GitActionsViewProps {
@@ -1000,12 +982,8 @@ function CheckoutGitActionsControl({
   owner,
   branchFollower,
   quietUntilWork = false,
-  changesBaseRef = null,
   compact = false,
   showActions = true,
-  showChanges = true,
-  onOpenChanges,
-  workspaceMutationId = null,
 }: GitActionsControlProps) {
   const gt = useGT();
   const messages = useMessages();
@@ -1059,58 +1037,6 @@ function CheckoutGitActionsControl({
   const isRepo = gitStatus?.isRepo ?? true;
   const hasPrimaryRemote = gitStatus?.hasPrimaryRemote ?? false;
   const gitStatusForActions = gitStatus;
-  const ignoreWhitespaceSetting = useClientSettings((settings) => settings.diffIgnoreWhitespace);
-  const ignoreWhitespace =
-    useDiffPanelSessionStore((state) => state.ignoreWhitespace) ?? ignoreWhitespaceSetting;
-  const { canReadFiles } = useFilesystemReadAccess(activeEnvironmentId, messages);
-  // Same input and workspace revision as the Diff panel's branch query, so both read one
-  // cached result. Status totals are this reader's own revision because edits, pulls and
-  // resets outside a turn leave the mutation id as is.
-  const changesStatusRevision = gitStatusForActions
-    ? JSON.stringify([
-        gitStatusForActions.refName,
-        gitStatusForActions.workingTree.insertions,
-        gitStatusForActions.workingTree.deletions,
-        gitStatusForActions.branchChanges?.baseRef,
-        gitStatusForActions.branchChanges?.insertions,
-        gitStatusForActions.branchChanges?.deletions,
-      ])
-    : null;
-  const changesPreview = useEnvironmentQuery(
-    showChanges &&
-      isRepo &&
-      canReadFiles &&
-      changesStatusRevision !== null &&
-      activeEnvironmentId !== null &&
-      gitCwd !== null
-      ? revisionedQuery(
-          reviewEnvironment.diffPreview({
-            environmentId: activeEnvironmentId,
-            input: {
-              cwd: gitCwd,
-              ...(changesBaseRef ? { baseRef: changesBaseRef } : {}),
-              ignoreWhitespace,
-              metadataOnly: true,
-              sourceKind: "branch-range",
-            },
-          }),
-          workspaceMutationId,
-          { detail: changesStatusRevision },
-        )
-      : null,
-  );
-  const resolvedChangesTotals = resolveChangesTotals(
-    gitStatusForActions,
-    changesPreview.data?.sources.find((source) => source.kind === "branch-range"),
-  );
-  const changesTotals = resolvedChangesTotals ?? { insertions: 0, deletions: 0 };
-  const changesBreakdown = resolvedChangesTotals?.breakdown ?? null;
-  const changesBaseLabel = resolvedChangesTotals
-    ? resolvedChangesTotals.baseRef === null
-      ? gt("Uncommitted")
-      : gt("vs {ref}", { ref: resolvedChangesTotals.baseRef })
-    : null;
-
   const [selectionBranch, setSelectionBranch] = useState(gitStatusForActions?.refName ?? null);
   // Status can announce the checkout before the commit action reports its outcome.
   if (
@@ -1161,14 +1087,15 @@ function CheckoutGitActionsControl({
       ? (quickAction.hint ?? gt("This action is currently unavailable."))
       : null;
   const gitActionProgress = resolveGitActionProgressPresentation(vcsActionState, messages);
-  // A fresh draft or a thread with no turns hides commit, push, and diff rows until there is work.
+  // A fresh draft or a thread with no turns hides commit and push rows until there is work.
   const quietEmptyDraft =
     quietUntilWork &&
     gitActionProgress === null &&
     !gitStatusError &&
     quickAction.disabled &&
-    !changesTotals.insertions &&
-    !changesTotals.deletions;
+    !gitStatusForActions?.hasWorkingTreeChanges &&
+    !gitStatusForActions?.branchChanges?.insertions &&
+    !gitStatusForActions?.branchChanges?.deletions;
   const pendingDefaultBranchActionCopy = pendingDefaultBranchAction
     ? resolveDefaultBranchActionDialogCopy(
         {
@@ -1724,70 +1651,6 @@ function CheckoutGitActionsControl({
         </div>
       )}
 
-      {showChanges && isRepo && !quietEmptyDraft ? (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <ThreadDetailsControl
-                type="button"
-                variant="ghost"
-                size="sm"
-                part="row"
-                disabled={!onOpenChanges}
-                onClick={onOpenChanges}
-              />
-            }
-          >
-            <FileDiffIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
-            <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-              <span className="shrink-0">
-                <T>Changes</T>
-              </span>
-              {changesBaseLabel ? (
-                <SharedTooltipTrigger
-                  render={
-                    <span className="pointer-events-auto min-w-0 truncate font-normal text-muted-foreground" />
-                  }
-                  label={changesBaseLabel}
-                  className="max-w-96 break-words"
-                >
-                  {changesBaseLabel}
-                </SharedTooltipTrigger>
-              ) : null}
-              <span className="ml-auto flex shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums">
-                <span
-                  className={
-                    changesTotals.insertions
-                      ? "text-diff-addition-foreground"
-                      : "text-muted-foreground"
-                  }
-                >
-                  +{formatDiffCount(changesTotals.insertions)}
-                </span>
-                <span
-                  className={
-                    changesTotals.deletions
-                      ? "text-diff-deletion-foreground"
-                      : "text-muted-foreground"
-                  }
-                >
-                  -{formatDiffCount(changesTotals.deletions)}
-                </span>
-              </span>
-            </span>
-          </TooltipTrigger>
-          {changesBreakdown && (changesTotals.insertions > 0 || changesTotals.deletions > 0) ? (
-            // Base UI fixes the popup width on open; remeasure when the breakdown changes.
-            <TooltipPopup key={JSON.stringify(changesBreakdown)} side="bottom">
-              <ChangeBreakdownGrid
-                breakdown={changesBreakdown}
-                total={{ additions: changesTotals.insertions, deletions: changesTotals.deletions }}
-              />
-            </TooltipPopup>
-          ) : null}
-        </Tooltip>
-      ) : null}
-
       <Dialog
         open={isCommitDialogOpen}
         onOpenChange={(open) => {
@@ -2082,9 +1945,6 @@ export default function ThreadGitActionsControl({
     activeServerThreadShell ?? activeServerThreadProjection?.projection.thread ?? null;
   const isLocalDraftThread = activeDraftThread !== null && activeServerThread === null;
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
-  const changesBaseRef = useDiffPanelStore((state) =>
-    selectThreadBranchBaseRef(state, activeThreadRef),
-  );
   const sourceControlScope = { environmentId: activeEnvironmentId, cwd: gitCwd };
   // The same subscription the control below holds, so this adds no read of its own.
   const { data: gitStatus } = useEnvironmentQuery(
@@ -2192,7 +2052,6 @@ export default function ThreadGitActionsControl({
         follow: (branch) => persistThreadBranchSync(branch, true),
       }}
       quietUntilWork={draftId !== undefined || activeServerThreadShell?.latestRun === null}
-      changesBaseRef={changesBaseRef}
     />
   );
 }

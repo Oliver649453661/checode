@@ -16,7 +16,10 @@ export function UsageAccessReads({ driver }: { readonly driver: ProviderDriverKi
     case "opencode":
       return <T>Reads its usage database, and its Go key to ask OpenCode for your Go limits.</T>;
     case "antigravity":
-      return <T>Reads its conversation history.</T>;
+      return <T>Reads its conversation history and asks the signed-in CLI for account quota.</T>;
+    case "fx":
+    case "kiro":
+      return <T>Asks the signed-in CLI for its account quota.</T>;
     case "cursor":
       return <T>Asks Cursor for your account's usage, using the API key you gave CheCode.</T>;
     default:

@@ -17,17 +17,7 @@ export function CheWordmark(props: {
       viewBox="0 0 24 24"
     >
       <ThemedPath
-        d="M14 5.25H8.75C6.40279 5.25 4.5 7.15279 4.5 9.5V14.5C4.5 16.8472 6.40279 18.75 8.75 18.75H14"
-        color={props.color}
-        colorClassName={props.colorClassName}
-        stroke="currentColor"
-        strokeWidth={2.75}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        fill="none"
-      />
-      <ThemedPath
-        d="M16.75 7.6C17.05 10.45 18.15 11.7 21.15 12C18.15 12.3 17.05 13.55 16.75 16.4C16.45 13.55 15.35 12.3 12.35 12C15.35 11.7 16.45 10.45 16.75 7.6Z"
+        d="M 16.2 5.16 A 1.68 1.68 0 0 1 16.2 8.52 H 12.48 A 3.48 3.48 0 0 0 9 12 A 3.48 3.48 0 0 0 12.48 15.48 H 16.2 A 1.68 1.68 0 0 1 16.2 18.84 H 12.48 A 6.84 6.84 0 0 1 5.64 12 A 6.84 6.84 0 0 1 12.48 5.16 Z"
         color={props.color}
         colorClassName={props.colorClassName}
         fill="currentColor"

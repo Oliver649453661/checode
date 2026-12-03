@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-import { CheCodeAppIcon } from "../CheCodeAppIcon";
+import { CheBrandMark } from "../CheCodeAppIcon";
 
 export function StandalonePage({ children }: { readonly children: ReactNode }) {
   return (
@@ -24,11 +24,11 @@ export function StandalonePageHeader({
     <>
       <div className="flex items-baseline justify-between gap-3 text-muted-foreground">
         <span className="flex items-center gap-2" role="img" aria-label="CheCode">
-          <CheCodeAppIcon className="size-5 shrink-0 shadow-2xs" />
+          <CheBrandMark className="h-5.5 w-auto shrink-0" />
           <span className="text-lg font-semibold tracking-tight text-foreground">
             {/* oxlint-disable-next-line checode/no-untranslated-copy -- product wordmark */}
             {"Che"}
-            <span className="font-medium text-primary">
+            <span className="font-normal text-muted-foreground">
               {/* oxlint-disable-next-line checode/no-untranslated-copy -- product wordmark */}
               {"Code"}
             </span>

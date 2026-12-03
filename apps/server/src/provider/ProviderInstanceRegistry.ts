@@ -26,6 +26,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as SecretResolver from "@cheche/secret-provider-core/server/SecretResolver";
+import { recipeForDriver, supportsManagedRecipe } from "@cheche/provider-setup";
 
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
@@ -89,8 +90,13 @@ const withLivePresentation = (
   defaultSnapshotDisplayName: string | undefined,
 ) => {
   let current = created;
+  const recipe = recipeForDriver(instance.driverKind);
+  const canInstall = recipe && supportsManagedRecipe(recipe);
   const restamp = <S extends ServerProvider>(snapshot: S): S => {
     const next: { -readonly [K in keyof S]: S[K] } = { ...snapshot };
+    if (canInstall !== undefined && snapshot.setup?.canInstall !== canInstall) {
+      next.setup = { canAuthenticate: false, ...snapshot.setup, canInstall };
+    }
     for (const key of ["displayName", "accentColor"] as const) {
       const value = current[key];
       if (value === created[key]) continue;

@@ -5,6 +5,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderAuthState,
+  type ProviderInstallState,
   type ServerProvider,
   type UnifiedSettings,
 } from "@cheche/contracts";
@@ -22,6 +23,9 @@ const state = vi.hoisted(() => ({
   providers: null as unknown as Atom.Writable<ReadonlyArray<ServerProvider>>,
   providerAuthQuery: null as unknown,
   providerAuth: null as ProviderAuthState | null,
+  installQuery: null as unknown,
+  installState: null as ProviderInstallState | null,
+  startInstall: vi.fn(),
   settings: null as unknown as UnifiedSettings,
   canManageProviders: true,
   canWriteSettings: true,
@@ -48,8 +52,11 @@ vi.mock(import("../../state/server"), async (original) => {
   const config = Atom.make(null);
   const providerAuth = Atom.make(null);
   state.providerAuthQuery = providerAuth;
+  const install = Atom.make(null);
+  state.installQuery = install;
   const commandLabels = {
     refreshProviders: "refresh",
+    startProviderInstall: "start-install",
     updateProvider: "update",
     uninstallAcpRegistryManagedBinary: "uninstall",
     acceptAcpRegistryUrlAuth: "accept-url-auth",
@@ -68,6 +75,7 @@ vi.mock(import("../../state/server"), async (original) => {
       ...labelled,
       configValueAtom: (() => config) as never,
       providerAuthState: (() => providerAuth) as never,
+      providerInstallState: (() => install) as never,
       providersValueAtom: (() => providers) as never,
     } as never,
   };
@@ -77,6 +85,7 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
   useAtomCommand: ((command: { label?: string }) =>
     ({
       refresh: state.refresh,
+      "start-install": state.startInstall,
       update: state.updateProvider,
       uninstall: state.uninstall,
       "accept-url-auth": state.acceptUrlAuth,
@@ -93,7 +102,12 @@ vi.mock(import("~/localApi"), async (original) => {
 vi.mock(import("../../state/query"), async (original) => ({
   ...(await original()),
   useEnvironmentQuery: ((query: unknown) => ({
-    data: query === state.providerAuthQuery ? state.providerAuth : null,
+    data:
+      query === state.providerAuthQuery
+        ? state.providerAuth
+        : query === state.installQuery
+          ? state.installState
+          : null,
     error: null,
     isPending: false,
     refresh: vi.fn(),
@@ -234,6 +248,8 @@ async function setup() {
   state.canWriteSettings = true;
   state.searchTargetId = null;
   state.providerAuth = null;
+  state.installState = null;
+  state.startInstall.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.readEnvironmentIds = [];
   state.updateEnvironmentIds = [];
   state.mutationEnvironmentIds = [];
@@ -250,6 +266,74 @@ async function setup() {
 }
 
 describe("EnvironmentProviderSettings routing", () => {
+  it("installs Pi for the selected environment and instance", async () => {
+    await setup();
+    const piId = ProviderInstanceId.make("pi-work");
+    const driver = ProviderDriverKind.make("pi");
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: { [piId]: { driver, enabled: true } },
+    };
+    state.installState = {
+      driver,
+      phase: "idle",
+      operationId: null,
+      downloadedBytes: 0,
+      totalBytes: null,
+      version: null,
+      installedVersion: null,
+      source: null,
+      executablePath: null,
+      installDirectory: "E:/Che/providers/bin/pi",
+      canRemove: false,
+      message: null,
+    };
+    await setProviders([
+      {
+        ...provider(),
+        driver,
+        instanceId: piId,
+        installed: false,
+        version: null,
+        status: "error",
+        setup: { canAuthenticate: false, canInstall: true },
+      },
+    ]);
+    await using screen = await render(panel({ targetInstanceId: piId }));
+    const download = screen.getByRole("button", { name: "Download & install CLI" });
+    await expect.element(download).toBeVisible();
+    await download.click();
+    expect(state.startInstall).toHaveBeenCalledWith({ environmentId, input: { instanceId: piId } });
+  });
+
+  it("opens the official guide for a missing external Muse CLI", async () => {
+    await setup();
+    const museId = ProviderInstanceId.make("muse-work");
+    const driver = ProviderDriverKind.make("muse");
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: { [museId]: { driver, enabled: true } },
+    };
+    await setProviders([
+      {
+        ...provider(),
+        driver,
+        instanceId: museId,
+        installed: false,
+        version: null,
+        status: "error",
+        setup: { canAuthenticate: false, canInstall: false },
+      },
+    ]);
+    await using screen = await render(panel({ targetInstanceId: museId }));
+    await expect
+      .element(screen.getByRole("link", { name: "Open docs" }))
+      .toHaveAttribute("href", "https://dev.meta.ai/docs/muse-code");
+    await expect
+      .element(screen.getByRole("button", { name: "Download & install CLI" }))
+      .not.toBeInTheDocument();
+  });
+
   it("does not substitute another account when the requested instance was removed", async () => {
     await setup();
     await setProviders([provider()]);

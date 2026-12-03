@@ -16,6 +16,16 @@ vi.mock("electron", () => ({
   Menu: { buildFromTemplate: (items: Electron.MenuItemConstructorOptions[]) => items },
 }));
 
+function mockTray() {
+  const tray = Object.assign(new NodeEvents.EventEmitter(), {
+    setToolTip: vi.fn(),
+    setContextMenu: vi.fn<(items: Electron.MenuItemConstructorOptions[]) => void>(),
+    destroy: vi.fn(),
+  });
+  createTray.mockReturnValueOnce(tray);
+  return tray;
+}
+
 function setup(overrides: Partial<Parameters<typeof makeWindowsCloseToTray>[1]> = {}) {
   const window = Object.assign(new NodeEvents.EventEmitter(), {
     hide: vi.fn(),
@@ -38,7 +48,7 @@ function setup(overrides: Partial<Parameters<typeof makeWindowsCloseToTray>[1]> 
     handler.handleClose({ preventDefault } as unknown as Electron.Event);
     return preventDefault;
   };
-  return { window, close, reveal, isQuitting, dispose: handler.dispose };
+  return { window, close, reveal, isQuitting, ...handler };
 }
 
 const switchLanguage = (language: string) =>
@@ -48,85 +58,104 @@ const switchLanguage = (language: string) =>
     } as unknown as ElectronApp.ElectronApp["Service"]),
   );
 
-it.effect(
-  "keeps the same window reachable from the tray and releases the icon after a reveal",
-  () =>
-    Effect.gen(function* () {
-      yield* switchLanguage("en");
-      const { window, close, reveal, dispose } = setup();
-      const tray = Object.assign(new NodeEvents.EventEmitter(), {
-        setToolTip: vi.fn(),
-        setContextMenu: vi.fn<(items: Electron.MenuItemConstructorOptions[]) => void>(),
-        destroy: vi.fn(),
-      });
-      createTray.mockReturnValueOnce(tray);
-      expect(close()).toHaveBeenCalledOnce();
-      expect(window.hide).toHaveBeenCalledOnce();
-      expect(tray.setToolTip).toHaveBeenCalledWith("CheCode (Dev)");
-      window.isVisible.mockReturnValue(false);
-      expect(close()).toHaveBeenCalledOnce();
-      expect(tray.setContextMenu).toHaveBeenCalledOnce();
-      const [items] = tray.setContextMenu.mock.calls[0]!;
-      expect(items).toMatchObject([
-        { label: "Show CheCode", click: expect.any(Function) },
-        { label: "Quit CheCode", role: "quit" },
-      ]);
-      tray.emit("click");
-      expect(reveal).toHaveBeenCalledOnce();
-      window.emit("show");
-      dispose();
-      expect(tray.destroy).toHaveBeenCalledOnce();
-      yield* switchLanguage("zh");
-    }),
+it.effect("keeps one tray icon from startup through minimize, close to tray, and reveal", () =>
+  Effect.gen(function* () {
+    yield* switchLanguage("en");
+    createTray.mockReset();
+    const tray = mockTray();
+    const { window, close, reveal, isQuitting, dispose } = setup();
+    expect(createTray).toHaveBeenCalledWith("checode.ico");
+    window.isVisible.mockReturnValue(false);
+    expect(close()).not.toHaveBeenCalled();
+    window.isVisible.mockReturnValue(true);
+    window.emit("show");
+    window.emit("minimize");
+    window.emit("restore");
+    expect(close()).toHaveBeenCalledOnce();
+    expect(window.hide).toHaveBeenCalledOnce();
+    expect(tray.setToolTip).toHaveBeenCalledWith("CheCode (Dev)");
+    window.isVisible.mockReturnValue(false);
+    expect(close()).toHaveBeenCalledOnce();
+    expect(tray.setContextMenu).toHaveBeenCalledOnce();
+    const [items] = tray.setContextMenu.mock.calls[0]!;
+    expect(items).toMatchObject([
+      { label: "Show CheCode", click: expect.any(Function) },
+      { label: "Quit CheCode", role: "quit" },
+    ]);
+    tray.emit("click");
+    expect(reveal).toHaveBeenCalledOnce();
+    window.isVisible.mockReturnValue(true);
+    window.emit("show");
+    expect(createTray).toHaveBeenCalledOnce();
+    expect(tray.destroy).not.toHaveBeenCalled();
+    isQuitting.mockReturnValue(true);
+    expect(close()).not.toHaveBeenCalled();
+    dispose();
+    expect(tray.destroy).toHaveBeenCalledOnce();
+    yield* switchLanguage("zh");
+  }),
 );
 
 vitestIt(
-  "minimizes to the taskbar if the tray fails, does not retry Tray, and allows explicit quit",
+  "minimizes once if the tray is unavailable and retries after the window is shown again",
   () => {
-    const { window, close, isQuitting } = setup();
-    createTray.mockImplementationOnce(() => {
+    createTray.mockReset().mockImplementation(() => {
       throw new Error("icon unavailable");
     });
+    const { window, close, isQuitting, dispose } = setup();
     expect(close()).toHaveBeenCalledOnce();
     expect(window.minimize).toHaveBeenCalledOnce();
     expect(window.hide).not.toHaveBeenCalled();
 
-    // Subsequent close after tray failure must NOT preventDefault so the window can close cleanly
     expect(close()).not.toHaveBeenCalled();
-    expect(createTray).toHaveBeenCalledOnce();
+    expect(createTray).toHaveBeenCalledTimes(2);
     expect(window.minimize).toHaveBeenCalledOnce();
 
+    const recoveredTray = mockTray();
+    window.emit("show");
+    expect(close()).toHaveBeenCalledOnce();
+    expect(window.hide).toHaveBeenCalledOnce();
     isQuitting.mockReturnValue(true);
     expect(close()).not.toHaveBeenCalled();
     isQuitting.mockReturnValue(false);
     window.emit("session-end");
     expect(close()).not.toHaveBeenCalled();
+    dispose();
+    expect(recoveredTray.destroy).toHaveBeenCalledOnce();
   },
 );
 
 it.effect(
-  "allows window close when isEnabled returns false and cleans up listeners on dispose",
+  "applies setting changes immediately and keeps a hidden window reachable when disabled",
   () =>
     Effect.gen(function* () {
       yield* switchLanguage("en");
+      createTray.mockReset();
       let enabled = false;
       const onHide = vi.fn();
-      const { window, close, dispose } = setup({
+      const { window, close, reveal, syncEnabled, dispose } = setup({
         isEnabled: () => enabled,
         onHide,
       });
 
+      expect(createTray).not.toHaveBeenCalled();
       expect(close()).not.toHaveBeenCalled();
       expect(window.hide).not.toHaveBeenCalled();
       expect(onHide).not.toHaveBeenCalled();
 
       enabled = true;
-      const tray = Object.assign(new NodeEvents.EventEmitter(), {
-        setToolTip: vi.fn(),
-        setContextMenu: vi.fn<(items: Electron.MenuItemConstructorOptions[]) => void>(),
-        destroy: vi.fn(),
-      });
-      createTray.mockReturnValueOnce(tray);
+      const firstTray = mockTray();
+      syncEnabled();
+      syncEnabled();
+      expect(createTray).toHaveBeenCalledOnce();
+      enabled = false;
+      syncEnabled();
+      expect(firstTray.destroy).toHaveBeenCalledOnce();
+      expect(reveal).not.toHaveBeenCalled();
+
+      enabled = true;
+      const tray = mockTray();
+      syncEnabled();
       expect(close()).toHaveBeenCalledOnce();
       expect(onHide).toHaveBeenCalledOnce();
       expect(tray.setContextMenu).toHaveBeenCalledOnce();
@@ -134,8 +163,13 @@ it.effect(
       yield* switchLanguage("zh");
       expect(tray.setContextMenu).toHaveBeenCalledTimes(2);
 
+      window.isVisible.mockReturnValue(false);
+      enabled = false;
+      syncEnabled();
+      expect(reveal).toHaveBeenCalledOnce();
+      expect(tray.destroy).toHaveBeenCalledOnce();
+      expect(close()).not.toHaveBeenCalled();
       dispose();
-      // Further locale changes must not invoke tray.setContextMenu after dispose()
       yield* switchLanguage("en");
       yield* switchLanguage("zh");
       expect(tray.setContextMenu).toHaveBeenCalledTimes(2);

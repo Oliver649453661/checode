@@ -1,5 +1,5 @@
-import type { OrchestrationV2PlanStep } from "@cheche/contracts";
-import { CheckIcon, ChevronDownIcon, CircleDotIcon, CircleIcon } from "lucide-react";
+import type { OrchestrationV2PlanStep, RunId } from "@cheche/contracts";
+import { ChevronDownIcon } from "lucide-react";
 import { msg, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 
@@ -7,6 +7,7 @@ import { cn } from "../../lib/utils";
 import { formatDuration } from "@cheche/shared/orchestrationTimingCopy";
 import { type TaskListPlan } from "../../session-logic";
 import { Button } from "../ui/button";
+import { TaskStatusIcon } from "./ActivityIcons";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 
 const STATUS_LABEL = {
@@ -19,9 +20,13 @@ const STATUS_LABEL = {
 export function ThreadDetailsTasks({
   plan,
   compact,
+  isWorking,
+  activeRunId,
 }: {
   readonly plan: TaskListPlan;
   readonly compact: boolean;
+  readonly isWorking?: boolean;
+  readonly activeRunId?: RunId | null;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -34,7 +39,7 @@ export function ThreadDetailsTasks({
     <span
       className={cn(
         "text-2xs font-medium tabular-nums",
-        done === plan.steps.length ? "text-success-foreground" : "text-muted-foreground",
+        done === plan.steps.length ? "text-primary" : "text-muted-foreground",
       )}
     >
       {done}/{plan.steps.length}
@@ -100,19 +105,24 @@ export function ThreadDetailsTasks({
               className={cn(
                 "flex h-4 shrink-0 items-center [&>svg]:size-3.5",
                 step.status === "completed"
-                  ? "text-success"
+                  ? "text-primary/75"
                   : step.status === "running"
                     ? "text-primary"
-                    : "text-muted-foreground/40",
+                    : "text-primary/42",
               )}
             >
-              {step.status === "completed" ? (
-                <CheckIcon />
-              ) : step.status === "running" ? (
-                <CircleDotIcon />
-              ) : (
-                <CircleIcon />
-              )}
+              <TaskStatusIcon
+                status={step.status}
+                animated={
+                  (isWorking ?? true) &&
+                  (activeRunId === undefined ||
+                    plan.runId === null ||
+                    plan.runId === activeRunId) &&
+                  step.status === "running" &&
+                  plan.status !== "completed" &&
+                  plan.status !== "superseded"
+                }
+              />
             </span>
             <span
               className={cn(

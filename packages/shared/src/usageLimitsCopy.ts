@@ -4,6 +4,7 @@ import type {
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
 } from "@cheche/contracts";
+import { isProviderAvailable } from "@cheche/contracts";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -12,7 +13,6 @@ import {
   cursorUsageWindowDetails as cursorUsageWindowDetailsBase,
   type LimitPool,
   type LimitPresentations,
-  providersWithLimits,
   type ResetCreditChoice,
   resetCountdown,
   unshownFailedHubAccounts,
@@ -65,6 +65,19 @@ export function collectExternalUsageLinks(
   );
 }
 
+const cliQuotaNotices = new Map(
+  [
+    msg("Open /usage in Kiro CLI to view this account's credits."),
+    msg("Antigravity could not read this account's quota."),
+    msg("Update Antigravity CLI to read quotas with agy usage --json."),
+    msg("Antigravity CLI reports plan quotas for personal Google sign-ins."),
+    msg("Could not start Antigravity CLI to read this account's quota."),
+    msg("fx could not read the selected provider's account usage."),
+    msg("The selected fx connection does not report an account quota."),
+    msg("This fx account reports no plan window or spend cap."),
+  ].map((message) => [mFallback(message), message] as const),
+);
+
 /** @public */
 export function limitsNotice(
   limits: ServerProviderUsageLimits,
@@ -73,12 +86,19 @@ export function limitsNotice(
   if (limits.needsUsageAccess) {
     return resolve(msg("Allow usage access to show this agent's limits."));
   }
+  const message = limits.unavailable?.message;
+  if (message) {
+    const translated = cliQuotaNotices.get(message);
+    return translated === undefined ? message : resolve(translated);
+  }
   if (limits.unavailable?.reason === "unsupported") {
-    return limits.unavailable.message ?? resolve(msg("This account has no subscription limits."));
+    return resolve(msg("This account has no subscription limits."));
   }
   if (limits.unavailable?.reason === "probeFailed") {
-    return limits.unavailable.message ?? resolve(msg("Could not read limits."));
+    return resolve(msg("Could not read limits."));
   }
+  if (limits.zeroSpendCap && !limits.windows.length)
+    return resolve(msg("This account's spend cap is zero."));
   return limits.windows.length === 0 ? resolve(msg("No limits reported.")) : null;
 }
 
@@ -94,17 +114,29 @@ export function collectLimitNotices(
   const failedAccounts = unshownFailedHubAccounts(presentations);
   for (const presentation of presentations.values()) {
     const environmentLabel = presentation.entry.target.label;
-    for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
+    for (const provider of presentation.serverConfig?.providers ?? []) {
+      if (!provider.enabled || !provider.installed || !isProviderAvailable(provider)) continue;
+      const name = provider.displayName?.trim() || String(provider.driver);
       const limits = provider.usageLimits;
+      if (!limits) {
+        if (provider.auth.status !== "authenticated") continue;
+        const notice =
+          provider.driver === "kiro"
+            ? resolve(msg("Open /usage in Kiro CLI to view this account's credits."))
+            : provider.driver === "muse"
+              ? resolve(msg("Limits appear when Muse reports them during a session."))
+              : resolve(msg("No account quota has been reported by this CLI."));
+        notices.add(label(environmentLabel, name) + ": " + notice);
+        continue;
+      }
       // A bare unsupported means the account has no limits; an external usage link shows its message.
       if (
-        limits?.unavailable?.reason === "unsupported" &&
+        limits.unavailable?.reason === "unsupported" &&
         (!limits.unavailable.message || limits.externalUsage)
       ) {
         continue;
       }
-      const notice = limits ? limitsNotice(limits, resolve) : null;
-      const name = provider.displayName?.trim() || String(provider.driver);
+      const notice = limitsNotice(limits, resolve);
       if (notice) notices.add(`${label(environmentLabel, name)}: ${notice}`);
     }
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {

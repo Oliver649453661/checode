@@ -2943,6 +2943,48 @@ describe("UsageService", () => {
     }),
   );
 
+  it.effect("offers access for limits-only drivers without inventing transcript sources", () =>
+    Effect.gen(function* () {
+      const { settings, home } = yield* setup;
+      yield* Effect.gen(function* () {
+        const store = yield* ServerSettings.ServerSettingsService;
+        const current = yield* store.getSettings;
+        yield* store.updateSettings({
+          providerInstances: {
+            ...current.providerInstances,
+            [ProviderInstanceId.make("fx")]: {
+              driver: ProviderDriverKind.make("fx"),
+              enabled: true,
+            },
+            [ProviderInstanceId.make("kiro")]: {
+              driver: ProviderDriverKind.make("kiro"),
+              enabled: true,
+            },
+          },
+        });
+        const service = yield* UsageService.make;
+        const summary = yield* service.readSummary(WINDOW);
+        assert.deepStrictEqual(
+          summary.accessRequests
+            ?.filter((r) => r.driver === "fx" || r.driver === "kiro")
+            .map((r) => [r.provider, r.paths]),
+          [
+            ["fx", []],
+            ["kiro", []],
+          ],
+        );
+        assert.isFalse(
+          summary.sources.some(
+            (s) => s.fingerprint.provider === "fx" || s.fingerprint.provider === "kiro",
+          ),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(layerService({ prefix: "usage-limits-only-test", home, settings })),
+      );
+    }),
+  );
+
   it.effect("asks before reading an enabled instance's history and reads it once allowed", () =>
     Effect.gen(function* () {
       const { transcript, settings, home } = yield* setup;

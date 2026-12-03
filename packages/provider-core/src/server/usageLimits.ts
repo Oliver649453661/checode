@@ -117,6 +117,8 @@ export function resolveUsageLimitsAfterProbe(input: {
   readonly probed: ServerProviderUsageLimits | undefined;
 }): ServerProviderUsageLimits | undefined {
   const { published, probed } = input;
+  // Consent changes clear the previous reading independently of its clock or the refresh order.
+  if (probed?.needsUsageAccess || published?.needsUsageAccess) return probed;
   if (probed?.unavailable?.reason === "probeFailed" && published && !published.unavailable) {
     return published;
   }
@@ -139,8 +141,11 @@ export const needsUsageAccessLimits: Effect.Effect<ServerProviderUsageLimits> = 
 );
 
 /** Runs a limits read that opens the provider's own sign-in files only once the user allows usage access. */
-export const withUsageAccess = <E, R>(
+export const withUsageAccess = Effect.fn("ProviderUsageLimits.withUsageAccess")(function* <E, R>(
   usageAccess: Effect.Effect<boolean>,
   read: Effect.Effect<ServerProviderUsageLimits, E, R>,
-): Effect.Effect<ServerProviderUsageLimits, E, R> =>
-  Effect.flatMap(usageAccess, (allowed) => (allowed ? read : needsUsageAccessLimits));
+): Effect.fn.Return<ServerProviderUsageLimits, E, R> {
+  if (!(yield* usageAccess)) return yield* needsUsageAccessLimits;
+  const limits = yield* read;
+  return (yield* usageAccess) ? limits : yield* needsUsageAccessLimits;
+});

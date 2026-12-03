@@ -479,7 +479,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         status: "error",
         auth: { status: "unknown" },
         message: isCommandMissingCause(error)
-          ? "Pi CLI (`pi`) is not installed or not on PATH. Install with `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`."
+          ? "Pi CLI could not be found. Download Pi in provider settings or select an existing executable."
           : "Failed to execute Pi CLI health check.",
       },
     });

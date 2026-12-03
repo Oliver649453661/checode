@@ -149,7 +149,6 @@ const RepositorySection = memo(function RepositorySection(props: {
             threadRef={props.threadRef}
             owner={props.owner}
             showActions={props.showActions}
-            showChanges={false}
           />
           {props.removable ? (
             <ThreadDetailsControl

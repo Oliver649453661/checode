@@ -359,10 +359,9 @@ export function DraftHeroHeadline({
     <div className="mx-auto flex w-full max-w-5xl flex-col items-center">
       <div
         aria-hidden="true"
-        className="relative mb-3.5 flex items-center justify-center [@media(max-height:36rem)]:hidden"
+        className="relative mb-5 flex items-center justify-center [@media(max-height:36rem)]:hidden"
       >
-        <span className="pointer-events-none absolute -inset-3 rounded-full bg-brand-capsule-halo blur-xl dark:opacity-65" />
-        <CheAppIcon className="relative size-12 shadow-brand-seal" />
+        <CheAppIcon elevated className="relative size-17" />
       </div>
       {hasResolvedProject && !isScratchDraft ? (
         <DraftHeroProjectHeading projectName={activeProjectTitle ?? gt("Choose a project")}>

@@ -5,6 +5,7 @@ import { GrokSettings } from "./settings.ts";
 
 export const grokClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("grok"),
+  installationGuideUrl: "https://x.ai/cli",
   label: "Grok",
   modelFamilies: ["Grok "],
   acpRegistryAgentIds: ["grok-build"],

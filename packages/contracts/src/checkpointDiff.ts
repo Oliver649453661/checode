@@ -1,8 +1,16 @@
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as Struct from "effect/Struct";
+import { PullRequestChangeBreakdown } from "./pullRequest.ts";
 
-import { NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  NonNegativeInt,
+  PositiveInt,
+  RunId,
+  ThreadId,
+  TrimmedNonEmptyString,
+  TurnItemId,
+} from "./baseSchemas.ts";
 
 /** Ends a checkpoint diff the server cut off at its output size limit. */
 export const CHECKPOINT_DIFF_TRUNCATED_MARKER = "\n\n[truncated]";
@@ -65,6 +73,37 @@ export type OrchestrationGetFullThreadDiffInput = typeof OrchestrationGetFullThr
 
 export const OrchestrationGetFullThreadDiffResult = ThreadTurnDiff;
 export type OrchestrationGetFullThreadDiffResult = typeof OrchestrationGetFullThreadDiffResult.Type;
+
+/** A recorded file edit, or the checkpoint that covers its turn and path. */
+export const ThreadChangeEntry = Schema.Struct({
+  path: Schema.NonEmptyString,
+  runId: RunId,
+  turn: PositiveInt,
+  additions: Schema.NullOr(NonNegativeInt),
+  deletions: Schema.NullOr(NonNegativeInt),
+  source: Schema.Union([
+    Schema.Struct({ kind: Schema.Literal("tool"), itemId: TurnItemId, revision: Schema.String }),
+    Schema.Struct({ kind: Schema.Literal("checkpoint"), filePath: Schema.NonEmptyString }),
+  ]),
+});
+export type ThreadChangeEntry = typeof ThreadChangeEntry.Type;
+
+export const OrchestrationGetThreadChangesInput = Schema.Struct({
+  threadId: ThreadId,
+  /** Omit for totals alone. A detail page contains at most 100 entries, newest turns first. */
+  offset: Schema.optionalKey(NonNegativeInt),
+});
+export type OrchestrationGetThreadChangesInput = typeof OrchestrationGetThreadChangesInput.Type;
+export const OrchestrationGetThreadChangesResult = Schema.Struct({
+  additions: NonNegativeInt,
+  deletions: NonNegativeInt,
+  fileCount: NonNegativeInt,
+  entryCount: NonNegativeInt,
+  breakdown: PullRequestChangeBreakdown,
+  incomplete: Schema.Boolean,
+  entries: Schema.Array(ThreadChangeEntry),
+});
+export type OrchestrationGetThreadChangesResult = typeof OrchestrationGetThreadChangesResult.Type;
 
 export class OrchestrationGetTurnDiffError extends Schema.TaggedError<OrchestrationGetTurnDiffError>()(
   "OrchestrationGetTurnDiffError",

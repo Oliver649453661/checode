@@ -1,6 +1,6 @@
 import "~/index.css";
 
-import type { ComponentProps } from "react";
+import { createRef, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { act, fakeTimers, render } from "../../../test/render";
 
@@ -14,6 +14,7 @@ vi.mock("../SidebarStageBackdrop", () => ({
 }));
 
 import { CollapsedComposerStopAction, ComposerPrimaryActions } from "./ComposerPrimaryActions";
+import { SendInkBurst, type SendInkBurstHandle } from "./SendInkBurst";
 
 function setup() {
   return {
@@ -193,4 +194,68 @@ it("swaps the collapsed composer's send button for Stop while a turn can be stop
     .toBeDisabled();
   await screen.rerender(collapsed({ canInterrupt: false }));
   await expect.element(screen.getByRole("button", { name: "Send message" })).toBeVisible();
+});
+
+it("matches Stop button color to message-action and keeps SendInkBurst centered across Send-to-Stop swap", async () => {
+  const burstRef = createRef<SendInkBurstHandle>();
+  const props = setup();
+  const host = (running: boolean) => (
+    <div className="relative flex w-60 items-center justify-end gap-2">
+      <span className="h-7 w-24 shrink-0" />
+      <ComposerPrimaryActions
+        {...props}
+        isRunning={running}
+        canInterrupt={running}
+        hasSendableContent={!running}
+      />
+      <SendInkBurst ref={burstRef} />
+    </div>
+  );
+
+  await using screen = await render(host(false));
+  using _timers = fakeTimers();
+  const submitEl = screen
+    .getByRole("button", { name: "Submit message" })
+    .element() as HTMLButtonElement;
+  const sendBg = getComputedStyle(submitEl).backgroundColor;
+  const btnRect = submitEl.getBoundingClientRect();
+
+  burstRef.current?.burst();
+  const canvas = document.querySelector<HTMLCanvasElement>('canvas[data-send-ink-burst="true"]');
+  if (!canvas) throw new Error("Missing SendInkBurst canvas");
+
+  const canvasRect = canvas.getBoundingClientRect();
+  expect(
+    Math.abs(canvasRect.left + canvasRect.width / 2 - (btnRect.left + btnRect.width / 2)),
+  ).toBeLessThanOrEqual(1);
+  expect(
+    Math.abs(canvasRect.top + canvasRect.height / 2 - (btnRect.top + btnRect.height / 2)),
+  ).toBeLessThanOrEqual(1);
+
+  await screen.rerender(host(true));
+  const stopEl = screen
+    .getByRole("button", { name: "Stop generation" })
+    .element() as HTMLButtonElement;
+  expect(getComputedStyle(stopEl).backgroundColor).toBe(sendBg);
+
+  const countVisiblePixels = () => {
+    const ctx = canvas.getContext("2d")!;
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let nonEmpty = 0;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i]! > 10) nonEmpty++;
+    }
+    return nonEmpty;
+  };
+
+  await act(() => vi.advanceTimersByTime(220));
+  expect(canvas.isConnected).toBe(true);
+  expect(countVisiblePixels()).toBeGreaterThan(20);
+
+  await act(() => vi.advanceTimersByTime(380));
+  expect(canvas.isConnected).toBe(true);
+  expect(countVisiblePixels()).toBeGreaterThan(10);
+
+  await act(() => vi.advanceTimersByTime(440));
+  expect(countVisiblePixels()).toBe(0);
 });

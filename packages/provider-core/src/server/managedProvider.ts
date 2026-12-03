@@ -98,6 +98,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   readonly initialSnapshot: (settings: Settings) => Effect.Effect<ServerProvider>;
   readonly checkProvider: Effect.Effect<ServerProvider, ServerSettingsError>;
   readonly checkUsageLimits?: Effect.Effect<UsageLimitsProbeResult>;
+  /** The enrichment stream carries the provider's authoritative account and quota together. */
+  readonly enrichmentOwnsUsageLimits?: boolean;
   /** While usage reads probeFailed, the interval reruns only `checkUsageLimits`, not the full check. */
   readonly recoverUsageOnInterval?: boolean;
   readonly invalidateUsageCache?: Effect.Effect<void>;
@@ -155,7 +157,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
               ...nextSnapshot,
               auth: { ...nextSnapshot.auth, label: state.usageAuthLabel ?? undefined },
             },
-        state.snapshot.usageLimits,
+        input.enrichmentOwnsUsageLimits ? nextSnapshot.usageLimits : state.snapshot.usageLimits,
       );
       if (Equal.equals(state.snapshot, merged)) {
         return [null, state] as const;
@@ -260,7 +262,12 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         const usageLimits = switchedAccount
           ? probedSnapshot.usageLimits
           : probedSnapshot.usageLimits === undefined &&
-              state.snapshot.usageLimits !== usageBeforeProbe
+              (state.snapshot.usageLimits !== usageBeforeProbe ||
+                (input.checkUsageLimits !== undefined &&
+                  probedSnapshot.enabled &&
+                  probedSnapshot.installed &&
+                  probedSnapshot.auth.status === "authenticated" &&
+                  Equal.equals(previous, probedSnapshot.auth)))
             ? state.snapshot.usageLimits
             : resolveUsageLimitsAfterProbe({
                 published: state.snapshot.usageLimits,

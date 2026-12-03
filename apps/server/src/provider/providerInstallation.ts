@@ -9,6 +9,7 @@ import {
   type ProviderSetupInput,
 } from "@cheche/contracts";
 import { resolveCommandPath } from "@cheche/shared/shell";
+import { recipeForDriver, supportsManagedRecipe } from "@cheche/provider-setup";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -27,7 +28,6 @@ import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import * as ServerConfig from "../config.ts";
 import {
   makeManagedRecipeController,
-  recipeForDriver,
   type ManagedRecipeInstallationError,
 } from "./ManagedRecipeInstallation.ts";
 import { deriveProviderInstanceConfigMap } from "./ProviderInstanceRegistryHydration.ts";
@@ -122,6 +122,19 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       });
     }
     if (recipeCtrl) {
+      const recipe = recipeForDriver(instance.driverKind);
+      if (
+        recipe &&
+        !supportsManagedRecipe(recipe) &&
+        (operation === "install" ||
+          (operation === "observe-install" && !(yield* recipeCtrl.state).canRemove))
+      ) {
+        return yield* new ProviderSetupError({
+          instanceId,
+          operation,
+          detail: `${recipe.displayName} has no managed CLI release for this operating system and architecture.`,
+        });
+      }
       return { installation: recipeCtrl, driver: instance.driverKind };
     }
     const installation = isCodex ? codexInstallation : antigravityInstallation;

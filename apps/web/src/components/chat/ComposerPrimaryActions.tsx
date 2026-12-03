@@ -1,7 +1,6 @@
 import {
   memo,
   useEffect,
-  useRef,
   useState,
   type MouseEventHandler,
   type PointerEventHandler,
@@ -26,7 +25,6 @@ import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { SendInkBurst, type SendInkBurstHandle } from "./SendInkBurst";
 import {
   alternateComposerDispatchAction,
   resolveComposerDispatchMode,
@@ -146,6 +144,7 @@ function StopGenerationButton({
   canOperateThread,
   insidePendingAction,
   preserveComposerFocusOnPointerDown,
+  stageBackdropVariant = null,
   onStopRequested,
   onInterrupt,
 }: {
@@ -153,6 +152,7 @@ function StopGenerationButton({
   canOperateThread: boolean;
   insidePendingAction: boolean;
   preserveComposerFocusOnPointerDown: boolean;
+  stageBackdropVariant?: ReturnType<typeof useSidebarStageBackdropVariant>;
   onStopRequested: () => void;
   onInterrupt: () => void;
 }) {
@@ -163,8 +163,12 @@ function StopGenerationButton({
       render={
         <button
           type="button"
+          data-composer-primary-action="true"
           className={cn(
-            "flex shrink-0 cursor-pointer items-center justify-center rounded-full bg-destructive/90 text-white shadow-xs shadow-destructive/24 inset-shadow-control-highlight transition-colors duration-150 hover:bg-destructive active:inset-shadow-control-pressed active:shadow-none disabled:cursor-default disabled:opacity-64 disabled:hover:bg-destructive/90 [&_svg]:pointer-events-none",
+            "relative isolate flex shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-full shadow-xs inset-shadow-control-highlight transition-all duration-150 active:inset-shadow-control-pressed active:shadow-none disabled:cursor-default disabled:opacity-64 disabled:shadow-none [&_svg]:pointer-events-none",
+            stageBackdropVariant
+              ? "bg-transparent text-white enabled:shadow-black/24 enabled:hover:brightness-110"
+              : "bg-message-action text-message-action-foreground shadow-message-action/24 hover:bg-message-action-hover disabled:hover:bg-message-action",
             insidePendingAction ? "size-8 sm:size-7" : "size-8 sm:h-8 sm:w-8",
           )}
           onPointerDown={preserveComposerFocusOnPointerDown ? preventPointerFocus : undefined}
@@ -183,6 +187,11 @@ function StopGenerationButton({
           : gt("Interrupt", { $context: "verb, stops the running agent" })
       }
     >
+      {stageBackdropVariant ? (
+        <span className="pointer-events-none absolute inset-0 -z-10" aria-hidden="true">
+          <StageBackdropButtonArt variant={stageBackdropVariant} />
+        </span>
+      ) : null}
       <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
         <rect x="2" y="2" width="8" height="8" rx="1.5" />
       </svg>
@@ -209,6 +218,7 @@ export function CollapsedComposerStopAction({
   onInterrupt: () => void;
 }) {
   const [stopPhase, setStopPhase] = useStopPhase({ runId, canInterrupt, canOperateThread });
+  const stageBackdropVariant = useSidebarStageBackdropVariant(useEnvironmentIdentificationMode());
   if (
     !(canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") ||
     hasSendableContent ||
@@ -227,6 +237,7 @@ export function CollapsedComposerStopAction({
         canOperateThread={canOperateThread}
         insidePendingAction={false}
         preserveComposerFocusOnPointerDown
+        stageBackdropVariant={stageBackdropVariant}
         onStopRequested={() => setStopPhase("pending")}
         onInterrupt={onInterrupt}
       />
@@ -266,7 +277,6 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
 }: ComposerPrimaryActionsProps) {
   const gt = useGT();
   const m = useMessages();
-  const inkBurstRef = useRef<SendInkBurstHandle>(null);
   const [stopPhase, setStopPhase] = useStopPhase({ runId, canInterrupt, canOperateThread });
   const pointerFocusProps = preserveComposerFocusOnPointerDown
     ? { onPointerDown: preventPointerFocus }
@@ -292,6 +302,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       canOperateThread={canOperateThread}
       insidePendingAction={insidePendingAction}
       preserveComposerFocusOnPointerDown={preserveComposerFocusOnPointerDown}
+      stageBackdropVariant={stageBackdropVariant}
       onStopRequested={() => setStopPhase("pending")}
       onInterrupt={onInterrupt}
     />
@@ -337,6 +348,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         {children}
         <button
           type="submit"
+          data-composer-primary-action="true"
           className={cn(messageActionPillClassName, "h-8 sm:h-7", compact ? "px-3" : "px-4")}
           {...pointerFocusProps}
           onClick={(event) => {
@@ -442,6 +454,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   const sendButton = (
     <button
       type={showResume ? "button" : "submit"}
+      data-composer-primary-action="true"
       className={cn(
         "relative isolate flex h-9 w-9 items-center justify-center overflow-hidden rounded-full shadow-xs transition-all duration-150 enabled:cursor-pointer enabled:inset-shadow-control-highlight hover:scale-105 active:inset-shadow-control-pressed active:shadow-none disabled:pointer-events-none disabled:shadow-none disabled:hover:scale-100 sm:h-8 sm:w-8 [&_svg]:pointer-events-none",
         stageBackdropVariant
@@ -457,7 +470,6 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         if (showResume) {
           onResume?.();
         } else {
-          inkBurstRef.current?.burst();
           onSubmitMessage?.(event);
         }
       }}
@@ -505,17 +517,11 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       <TooltipPopup>{submitTooltip}</TooltipPopup>
     </Tooltip>
   );
-  const submitWithBurst = (
-    <span className="relative inline-flex shrink-0 items-center justify-center">
-      {submit}
-      <SendInkBurst ref={inkBurstRef} />
-    </span>
-  );
   if (compactTokens === null || hideCompactToggle) {
     return withStopButton(
       <>
         {children}
-        {submitWithBurst}
+        {submit}
       </>,
     );
   }
@@ -558,7 +564,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         <span className="text-muted-foreground">{compactTokens}</span>
       </SharedTooltipTrigger>
       {children}
-      {submitWithBurst}
+      {submit}
     </div>,
   );
 });

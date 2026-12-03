@@ -10,6 +10,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
@@ -48,6 +49,9 @@ const DEFAULT_VERSION_STDOUT = "opencode 1.14.19\n";
 it.effect("reads Go limits with the instance's XDG credentials and preserves reset times", () =>
   Effect.gen(function* () {
     const resetsAt = "2026-09-17T12:00:00.000Z";
+    const expectedAuthPath = yield* Effect.map(Path.Path, (pathService) =>
+      pathService.join("/instance/data", "opencode", "auth.json"),
+    ).pipe(Effect.provide(NodeServices.layer));
     const limits = yield* readOpenCodeGoUsageLimits({
       enabled: true,
       serverUrl: "",
@@ -56,8 +60,8 @@ it.effect("reads Go limits with the instance's XDG credentials and preserves res
       Effect.provideService(
         FileSystem.FileSystem,
         FileSystem.makeNoop({
-          readFileString: (path) => {
-            NodeAssert.equal(path, "/instance/data/opencode/auth.json");
+          readFileString: (filePath) => {
+            NodeAssert.equal(filePath, expectedAuthPath);
             return Effect.succeed(
               JSON.stringify({ "opencode-go": { type: "api", key: "instance-key" } }),
             );

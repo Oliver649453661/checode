@@ -6,6 +6,7 @@ import type { ReleaseAsset } from "./Types.ts";
 const SAFE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/i;
 const SHA512_HEX_LENGTH = 128;
+const KIRO_RELEASE_BASE = "https://prod.download.cli.kiro.dev/stable/";
 
 // oxlint-disable-next-line checode/no-global-process-runtime -- Default host values when caller omits explicit platform/arch.
 const hostPlatform = (): NodeJS.Platform => NodeOS.platform();
@@ -133,8 +134,9 @@ export const KIRO_RECIPE: CliRecipe = {
   acpCommand: undefined,
   acpArgs: ["acp", "--agent-engine=v3", "--auth-method=cli"],
   needsNode: false,
-  releaseBase: "https://prod.download.cli.kiro.dev/stable/",
-  releaseUrl: (base) => `${base}manifest.json`,
+  releaseBase: KIRO_RELEASE_BASE,
+  // The official stable manifest moved under latest/. Existing mirrors serve manifest.json at their root.
+  releaseUrl: (base) => `${base}${base === KIRO_RELEASE_BASE ? "latest/" : ""}manifest.json`,
   selectAsset: selectKiroAsset,
   archive: "msi",
   archiveFor: (platform) => (platform === "win32" ? "msi" : "tar-gz"),
@@ -275,13 +277,15 @@ function selectCodexAsset(
   }
   const versions = raw["versions"] as Record<string, unknown>;
   const taggedVersion = `${latest}-${codexPlatformSuffix(platform, arch)}`;
-  if (taggedVersion in versions) {
-    const tagged = decodeNpmVersionEntry(taggedVersion, versions[taggedVersion]);
-    if (tagged !== undefined) {
-      return { ...tagged, version: latest };
-    }
-  }
-  return decodeNpmVersionEntry(latest, versions[latest]);
+  // npm publishes the native packages as aliased versions of @openai/codex.
+  const wrapper = versions[latest] as
+    | { optionalDependencies?: Record<string, unknown> }
+    | undefined;
+  const alias =
+    wrapper?.optionalDependencies?.[decodeURIComponent(codexPlatformPackage(platform, arch))];
+  if (alias !== undefined && alias !== `npm:@openai/codex@${taggedVersion}`) return undefined;
+  const tagged = decodeNpmVersionEntry(taggedVersion, versions[taggedVersion]);
+  return tagged && { ...tagged, version: latest };
 }
 
 export const CODEX_RECIPE: CliRecipe = {
@@ -292,8 +296,7 @@ export const CODEX_RECIPE: CliRecipe = {
   acpArgs: ["app-server"],
   needsNode: false,
   releaseBase: "https://registry.npmjs.org/",
-  releaseUrl: (base, platform = hostPlatform(), arch = hostArch()) =>
-    `${base}${codexPlatformPackage(platform, arch)}`,
+  releaseUrl: (base) => `${base}@openai%2Fcodex`,
   selectAsset: selectCodexAsset,
   archive: "tar-gz",
   binaryPath: "package/vendor/codex",
@@ -369,13 +372,106 @@ export const OPENCODE_RECIPE: CliRecipe = {
   maxDownloadBytes: 768 * 1024 * 1024,
 };
 
+function selectPiAsset(
+  platform: NodeJS.Platform,
+  arch: string,
+  manifest: unknown,
+): ReleaseAsset | undefined {
+  if (!isNativeCliPlatform(platform, arch) || typeof manifest !== "object" || manifest === null) {
+    return undefined;
+  }
+  const release = manifest as {
+    tag_name?: unknown;
+    assets?: unknown;
+    draft?: unknown;
+    prerelease?: unknown;
+  };
+  const version = typeof release.tag_name === "string" ? release.tag_name.replace(/^v/, "") : "";
+  if (
+    !SAFE_VERSION_PATTERN.test(version) ||
+    release.draft ||
+    release.prerelease ||
+    !Array.isArray(release.assets)
+  ) {
+    return undefined;
+  }
+  const name = platform === "win32" ? `pi-windows-${arch}.zip` : `pi-${platform}-${arch}.tar.gz`;
+  for (const item of release.assets as readonly unknown[]) {
+    if (typeof item !== "object" || item === null) continue;
+    const asset = item as {
+      name?: unknown;
+      browser_download_url?: unknown;
+      digest?: unknown;
+      size?: unknown;
+    };
+    if (
+      asset.name !== name ||
+      typeof asset.browser_download_url !== "string" ||
+      typeof asset.digest !== "string" ||
+      typeof asset.size !== "number" ||
+      !Number.isSafeInteger(asset.size) ||
+      asset.size <= 0
+    )
+      continue;
+    const digest = /^sha256:([a-f0-9]{64})$/i.exec(asset.digest)?.[1];
+    if (digest)
+      return {
+        version,
+        url: asset.browser_download_url,
+        digest: { algorithm: "sha256", value: digest },
+        size: asset.size,
+      };
+  }
+  return undefined;
+}
+
+export const PI_RECIPE: CliRecipe = {
+  id: "pi",
+  displayName: "Pi",
+  commandName: "pi",
+  acpCommand: undefined,
+  acpArgs: ["--mode", "rpc"],
+  needsNode: false,
+  releaseBase: "https://api.github.com/repos/earendil-works/pi/releases/",
+  releaseUrl: (base) => `${base}latest`,
+  selectAsset: selectPiAsset,
+  archive: "tar-gz",
+  archiveFor: (platform) => (platform === "win32" ? "zip" : "tar-gz"),
+  binaryPath: "pi/pi",
+  binaryPathFor: (platform) => (platform === "win32" ? "pi.exe" : "pi/pi"),
+  versionArgs: ["--version"],
+  loginArgs: [],
+  profileEnv: (profile) => ({ PI_CODING_AGENT_DIR: profile.home, TMP: profile.tmp }),
+  maxDownloadBytes: 256 * 1024 * 1024,
+};
+
+function isNativeCliPlatform(platform: NodeJS.Platform, arch: string): boolean {
+  return (
+    (platform === "win32" || platform === "darwin" || platform === "linux") &&
+    (arch === "x64" || arch === "arm64")
+  );
+}
+
+/** Native releases handled by the in-app installer on the selected environment. */
+export function supportsManagedRecipe(
+  recipe: CliRecipe,
+  platform: NodeJS.Platform = hostPlatform(),
+  arch: string = hostArch(),
+): boolean {
+  return (
+    isNativeCliPlatform(platform, arch) &&
+    !(recipe.id === "kiro" && platform === "win32" && arch !== "x64")
+  );
+}
+
 export function resolveRegistryMirrorOverride(
   recipeId: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
-  if (recipeId === "kiro") {
-    const kiroMirror = env["CHECODE_KIRO_RELEASE_BASE"]?.trim();
-    return kiroMirror ? (kiroMirror.endsWith("/") ? kiroMirror : `${kiroMirror}/`) : undefined;
+  if (recipeId === "kiro" || recipeId === "pi") {
+    const base =
+      env[recipeId === "kiro" ? "CHECODE_KIRO_RELEASE_BASE" : "CHECODE_PI_RELEASE_BASE"]?.trim();
+    return base ? (base.endsWith("/") ? base : `${base}/`) : undefined;
   }
   const npmMirror = (env["CHECODE_NPM_REGISTRY"] ?? env["NPM_CONFIG_REGISTRY"])?.trim();
   return npmMirror ? (npmMirror.endsWith("/") ? npmMirror : `${npmMirror}/`) : undefined;
@@ -387,4 +483,16 @@ export const BUILT_IN_RECIPES: readonly CliRecipe[] = [
   KIRO_RECIPE,
   GEMINI_RECIPE,
   OPENCODE_RECIPE,
+  PI_RECIPE,
 ];
+
+// Codex and Antigravity have their own installation controllers.
+const managedDriverRecipes = new Map<string, CliRecipe>([
+  ["claudeAgent", CLAUDE_RECIPE],
+  ["kiro", KIRO_RECIPE],
+  ["opencode", OPENCODE_RECIPE],
+  ["pi", PI_RECIPE],
+]);
+
+export const recipeForDriver = (driver: string): CliRecipe | undefined =>
+  managedDriverRecipes.get(driver);

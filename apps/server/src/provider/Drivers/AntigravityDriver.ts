@@ -16,6 +16,7 @@ import {
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
@@ -85,6 +86,9 @@ import {
 } from "@cheche/provider-core/server/driver";
 import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdentity";
+import { makeUnavailableUsageLimits } from "@cheche/provider-core/server/usageLimits";
+import { compareSemverVersions, parseSemver } from "@cheche/shared/semver";
+import { readAntigravityCliUsageLimits } from "../antigravityUsageLimits.ts";
 import { discoverAntigravitySkills, resolveAntigravityUserHome } from "./AntigravitySkills.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
@@ -140,6 +144,7 @@ export const AntigravityDriver: ProviderDriver<
     displayName,
     accentColor,
     environment,
+    usageAccess = Effect.succeed(false),
     enabled,
     config,
   }) {
@@ -166,8 +171,9 @@ export const AntigravityDriver: ProviderDriver<
     };
     const authConfigIssue = antigravityAuthConfigIssue(auth);
     const processEnvironment = yield* mergeProviderInstanceEnvironment(environment);
+    const platform = yield* HostProcess.Platform;
     const userHome = resolveAntigravityUserHome(
-      yield* HostProcess.Platform,
+      platform,
       processEnvironment,
       yield* HostProcess.HomeDirectory,
     );
@@ -552,7 +558,8 @@ export const AntigravityDriver: ProviderDriver<
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
       instanceId,
       makeRuntime: makeDisposableRuntime,
-      onAuthenticated: publishCatalog,
+      onAuthenticated: (started, runtime) =>
+        provider.onSignedIn.pipe(Effect.andThen(publishCatalog(started, runtime))),
       onSignedOut: Effect.suspend(() => provider.onSignedOut),
       usesBrowser: antigravityAuthUsesBrowser(auth.authMethod),
       codeLogin,
@@ -628,6 +635,53 @@ export const AntigravityDriver: ProviderDriver<
       environment: processEnvironment,
       stampIdentity: classifyModels,
       probe,
+      usageAccess,
+      probeUsage: Effect.fn("AntigravityDriver.probeUsage")(function* (
+        snapshot: ServerProviderDraft,
+      ) {
+        const checkedAt = DateTime.formatIso(yield* DateTime.now);
+        if (auth.authMethod !== "oauth-personal") {
+          return makeUnavailableUsageLimits({
+            checkedAt,
+            reason: "unsupported",
+            message: "Antigravity CLI reports plan quotas for personal Google sign-ins.",
+          });
+        }
+        if (
+          snapshot.version &&
+          parseSemver(snapshot.version) &&
+          compareSemverVersions(snapshot.version, "1.5.22") < 0
+        ) {
+          return makeUnavailableUsageLimits({
+            checkedAt,
+            reason: "unsupported",
+            message: "Update Antigravity CLI to read quotas with agy usage --json.",
+          });
+        }
+        return yield* installation.acquire(settings.binaryPath, processEnvironment).pipe(
+          Effect.flatMap((executable) =>
+            readAntigravityCliUsageLimits({
+              executable: executable.executablePath,
+              profileDirectory,
+              cacheDirectory: host.paths.providerStatusCacheDir,
+              platform,
+              environment: processEnvironment,
+              models: snapshot.models,
+            }),
+          ),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+          Effect.scoped,
+          Effect.orElseSucceed(() =>
+            makeUnavailableUsageLimits({
+              checkedAt,
+              reason: "probeFailed",
+              message: "Could not start Antigravity CLI to read this account's quota.",
+            }),
+          ),
+        );
+      }),
       auth: { type: auth.authMethod, label: antigravityAuthLabel(auth.authMethod) },
       ...(rememberedRuntimeModes ? { rememberedRuntimeModes } : {}),
       rememberRuntimeModes: (modes) =>

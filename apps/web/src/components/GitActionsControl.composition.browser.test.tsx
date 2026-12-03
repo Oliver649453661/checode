@@ -141,7 +141,6 @@ it("keeps edits to a retry selection when branch status arrives after the failur
     <GitActionsControl
       threadRef={{ environmentId: EnvironmentId.make("test"), threadId: ThreadId.make("test") }}
       target={{ key: "repo", cwd: "/repo", name: "Repo" }}
-      showChanges={false}
     />
   );
   await using screen = await render(ui());

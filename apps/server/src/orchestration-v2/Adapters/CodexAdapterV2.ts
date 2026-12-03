@@ -2408,7 +2408,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }),
             );
         // Read per thread: a workspace's project config can add its own servers.
-        const readStdioMcpServers = (cwd: string | null | undefined) =>
+        const readThreadConfig = (cwd: string | null | undefined) =>
           ensureInitialized.pipe(
             Effect.andThen(
               client.request("config/read", {
@@ -2416,7 +2416,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 includeLayers: false,
               }),
             ),
-            Effect.map((response) => codexStdioMcpServerNames(response.config.mcp_servers)),
+            Effect.map((response) => response.config),
+          );
+        const readStdioMcpServers = (cwd: string | null | undefined) =>
+          readThreadConfig(cwd).pipe(
+            Effect.map((config) => codexStdioMcpServerNames(config.mcp_servers)),
             Effect.catch(() =>
               Effect.logDebug("Codex config read failed.").pipe(
                 Effect.as<ReadonlyArray<string>>([]),
@@ -8753,10 +8757,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* rejectIfRetired;
               const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
-              if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
-              const stdioMcpServers = yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd);
-              const resume = resumeNativeThread(nativeThreadId, stdioMcpServers, {
+              const config = yield* readThreadConfig(threadInput.runtimePolicy?.cwd).pipe(
+                Effect.catch(() =>
+                  Effect.logDebug("Codex config read failed.").pipe(Effect.as(undefined)),
+                ),
+                withAppServerDeadline("config/read"),
+              );
+              const stdioMcpServers =
+                config === undefined ? [] : codexStdioMcpServerNames(config.mcp_servers);
+              // Codex reports null for its built-in OpenAI provider. Older protocols may omit it.
+              const modelProvider =
+                config?.model_provider === null ? "openai" : config?.model_provider;
+              const params = {
                 excludeTurns: true,
+                ...(modelProvider === undefined ? {} : { modelProvider }),
                 ...codexThreadRuntimeParams({
                   threadId: appThreadId,
                   mcpSession: yield* readMcpSession(appThreadId),
@@ -8768,14 +8782,38 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),
                 }),
-              });
+              };
+              const previousAppThreadId = appThreadByNativeThread.get(nativeThreadId);
+              if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
               // Codex resumes an active goal's turns right after the response; own them before it.
               const previousRoot = rootProviderThreads.get(nativeThreadId);
               rootProviderThreads.set(nativeThreadId, threadInput.providerThread);
               goalUpdatesHeld.add(nativeThreadId);
-              const response = yield* ensureInitialized.pipe(
-                Effect.andThen(appThreadId == null ? resume : reportingResume(appThreadId, resume)),
+              const load = resumeNativeThread(nativeThreadId, stdioMcpServers, params).pipe(
                 withAppServerDeadline("thread/resume"),
+                // A persisted provider is immutable on resume. Forking through app-server carries
+                // the native history over to the selected provider without changing the source.
+                Effect.catchIf(
+                  (cause) =>
+                    modelProvider !== undefined &&
+                    isCodexAppServerRequestError(cause) &&
+                    cause.method === "thread/resume" &&
+                    /cannot change this thread's model provider .* on resume/i.test(
+                      cause.errorMessage,
+                    ),
+                  () =>
+                    Effect.gen(function* () {
+                      if (previousRoot) rootProviderThreads.set(nativeThreadId, previousRoot);
+                      else rootProviderThreads.delete(nativeThreadId);
+                      if (previousAppThreadId)
+                        appThreadByNativeThread.set(nativeThreadId, previousAppThreadId);
+                      else appThreadByNativeThread.delete(nativeThreadId);
+                      yield* releaseGoalUpdates(nativeThreadId);
+                      return yield* client.raw
+                        .request("thread/fork", { threadId: nativeThreadId, ...params })
+                        .pipe(withAppServerDeadline("thread/fork"));
+                    }),
+                ),
                 Effect.flatMap(decodeCodexResumeMetadata),
                 // Stay registered: a lost or undecodable response may still have resumed the thread.
                 Effect.onError(() =>
@@ -8787,6 +8825,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   }),
                 ),
               );
+              const response = yield* appThreadId == null
+                ? load
+                : reportingResume(appThreadId, load);
+              const loadedId = response.thread.id;
+              const forked = loadedId !== nativeThreadId;
+              if (forked) {
+                if (appThreadId != null) appThreadByNativeThread.set(loadedId, appThreadId);
+                pinStdioMcpServers(loadedId, stdioMcpServers);
+              }
               const resumed = {
                 ...threadInput.providerThread,
                 providerSessionId: input.providerSessionId,
@@ -8797,12 +8844,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   nativeId: response.thread.id,
                   strength: "strong",
                 },
-                nativeConversationHeadRef: threadInput.providerThread.nativeConversationHeadRef,
+                nativeConversationHeadRef: forked
+                  ? null
+                  : threadInput.providerThread.nativeConversationHeadRef,
+                ...(forked ? { goal: null } : {}),
                 updatedAt: codexTimestamp(response.thread.updatedAt),
               } satisfies OrchestrationV2ProviderThread;
-              rootProviderThreads.set(nativeThreadId, resumed);
-              yield* releaseGoalUpdates(nativeThreadId);
-              return rootProviderThreads.get(nativeThreadId) ?? resumed;
+              rootProviderThreads.set(loadedId, resumed);
+              yield* releaseGoalUpdates(loadedId);
+              return rootProviderThreads.get(loadedId) ?? resumed;
             },
             (effect, threadInput) =>
               effect.pipe(

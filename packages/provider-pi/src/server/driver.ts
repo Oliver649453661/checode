@@ -1,5 +1,10 @@
 // User-wide ~/.pi/agent state makes continuation identity use default instance grouping.
 import { ProviderDriverKind, type ServerProvider } from "@cheche/contracts";
+import {
+  resolveEffectiveProviderBinary,
+  resolveManagedProviderExecutable,
+} from "@cheche/shared/DataHome";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import { PiSettings } from "../settings.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -30,6 +35,7 @@ import type { ServerProviderDraft } from "@cheche/provider-core/server/snapshotP
 import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import {
   makeCachedProviderMaintenanceResolution,
+  makeManualOnlyProviderMaintenanceCapabilities,
   makePackageManagedProviderMaintenanceResolver,
   resolveProviderMaintenanceCapabilitiesEffect,
 } from "@cheche/provider-core/server/maintenanceResolver";
@@ -110,18 +116,48 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
-    const effectiveConfig = { ...config, enabled } satisfies PiSettings;
-    const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
-      resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
-        binaryPath: effectiveConfig.binaryPath,
-        env: processEnv,
-        npmCacheDir: pathService.join(host.paths.providerStatusCacheDir, "npm"),
-      }).pipe(
+    const homeDirectory = yield* HostProcess.HomeDirectory;
+    const platform = yield* HostProcess.Platform;
+    const effectiveConfig = {
+      ...config,
+      enabled,
+      // An install or update may complete while this provider instance is already running.
+      get binaryPath() {
+        return resolveEffectiveProviderBinary({
+          configuredPath: config.binaryPath,
+          defaultCommand: "pi",
+          cliId: "pi",
+          baseDir: host.paths.baseDir,
+          env: processEnv,
+          homeDirectory,
+          platform,
+        });
+      },
+    } satisfies PiSettings;
+    const externalMaintenance = yield* makeCachedProviderMaintenanceResolution(
+      Effect.suspend(() =>
+        resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
+          binaryPath: effectiveConfig.binaryPath,
+          env: processEnv,
+          npmCacheDir: pathService.join(host.paths.providerStatusCacheDir, "npm"),
+        }),
+      ).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, pathService),
       ),
     );
+    const managedMaintenance = makeManualOnlyProviderMaintenanceCapabilities({
+      provider: DRIVER_KIND,
+      packageName: null,
+    });
+    const resolveMaintenance: typeof externalMaintenance = (options) =>
+      Effect.suspend(() => {
+        const managed = resolveManagedProviderExecutable(host.paths.baseDir, "pi");
+        return managed !== undefined && effectiveConfig.binaryPath === managed
+          ? Effect.succeed(managedMaintenance)
+          : externalMaintenance(options);
+      });
 
     const orchestrationAdapter = yield* PiAdapterV2Driver.create({
       instanceId,
@@ -129,7 +165,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
       accentColor,
       environment,
       enabled,
-      config,
+      config: effectiveConfig,
     }).pipe(
       Effect.mapError(
         (cause) =>

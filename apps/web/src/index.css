@@ -207,13 +207,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
      by the composer, its context strip and attached banners. */
   --shadow-composer: 0 10px 28px -12px rgb(20 20 30 / 8%), 0 2px 6px -1px rgb(20 20 30 / 4%);
   --shadow-composer-dark: 0 16px 36px -16px rgb(0 0 0 / 72%), 0 2px 8px -2px rgb(0 0 0 / 48%);
-  --shadow-brand-seal: 0 8px 20px -6px rgb(20 20 30 / 16%), 0 2px 5px -1px rgb(20 20 30 / 8%);
-  --background-image-brand-capsule-halo: linear-gradient(
-    45deg,
-    rgb(165 180 252 / 32%),
-    rgb(249 168 212 / 28%),
-    rgb(253 230 138 / 24%)
-  );
+  --drop-shadow-brand-seal: 0 10px 22px rgb(48 38 98 / 15%);
+  --drop-shadow-brand-seal-dark: 0 12px 26px rgb(0 0 0 / 46%);
   --background-image-hero-glow: radial-gradient(
     ellipse 75% 48% at 50% 0%,
     color-mix(in srgb, var(--primary) 8.5%, transparent),
@@ -628,6 +623,89 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
   animation: var(--animate-spin);
   animation-play-state: var(--visible-animation-state, paused);
   will-change: var(--visible-animation-will-change, auto);
+}
+
+/* Compositor-only transform & opacity animations for active timeline & task icons.
+ * Paused off-screen, on hidden tabs, and under prefers-reduced-motion via --visible-animation-state. */
+@keyframes che-icon-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes che-icon-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes che-icon-blink {
+  0%,
+  48% {
+    opacity: 1;
+  }
+  52%,
+  100% {
+    opacity: 0.18;
+  }
+}
+
+@keyframes che-icon-spark {
+  0%,
+  100% {
+    transform: scale(0.92);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scale(1.04);
+    opacity: 1;
+  }
+}
+
+@utility che-icon-anim-spin {
+  transform-origin: 8px 8px;
+  animation: che-icon-spin 1.05s linear infinite;
+  animation-play-state: var(--visible-animation-state, paused);
+  will-change: var(--visible-animation-will-change, auto);
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+    will-change: auto;
+  }
+}
+
+@utility che-icon-anim-pulse {
+  animation: che-icon-pulse 1.4s ease-in-out infinite;
+  animation-play-state: var(--visible-animation-state, paused);
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+}
+
+@utility che-icon-anim-blink {
+  animation: che-icon-blink 1s steps(2) infinite;
+  animation-play-state: var(--visible-animation-state, paused);
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+}
+
+@utility che-icon-anim-spark {
+  transform-origin: 7px 7.5px;
+  animation: che-icon-spark 1.6s ease-in-out infinite;
+  animation-play-state: var(--visible-animation-state, paused);
+  will-change: var(--visible-animation-will-change, auto);
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+    will-change: auto;
+  }
 }
 
 @keyframes live-activity-focus {

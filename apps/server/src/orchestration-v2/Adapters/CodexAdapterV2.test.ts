@@ -908,6 +908,11 @@ function withConfigReadBeforeTurnStart(
       else if (
         isThreadRequest &&
         failedMethod !== frame.method &&
+        !(
+          frame.method === "thread/fork" &&
+          failedMethod === "thread/resume" &&
+          params.modelProvider
+        ) &&
         previousOutbound?.method !== "thread/unarchive"
       ) {
         exchanges.push([
@@ -5975,6 +5980,102 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ),
       ),
     ),
+  );
+
+  it.effect.each([
+    { configured: "openai_token_sharing", saved: "openai" },
+    { configured: null, saved: "openai_token_sharing" },
+  ])(
+    "forks native history when an account switch changes provider ($saved)",
+    ({ configured, saved }) =>
+      Effect.gen(function* () {
+        const target = configured ?? "openai";
+        const sourceId = "account-source";
+        const forkId = "account-fork";
+        const params = {
+          threadId: sourceId,
+          modelProvider: target,
+          excludeTurns: true,
+          cwd: CODEX_TEST_RUNTIME_POLICY.cwd,
+          model: CODEX_TEST_MODEL_SELECTION.model,
+          config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+        };
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "codex-switch-account-" + target,
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId: sourceId,
+                nativeTurnId: "unused",
+                prompt: "unused",
+              }).slice(0, 5),
+              {
+                type: "expect_outbound",
+                label: "read target account configuration",
+                frame: {
+                  id: 3,
+                  method: "config/read",
+                  params: { cwd: CODEX_TEST_RUNTIME_POLICY.cwd, includeLayers: false },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "target model provider",
+                frame: { id: 3, result: { config: { model_provider: configured }, origins: {} } },
+              },
+              {
+                type: "expect_outbound",
+                label: "resume with the selected provider",
+                frame: { id: 4, method: "thread/resume", params },
+              },
+              {
+                type: "emit_inbound",
+                label: "immutable provider",
+                frame: {
+                  id: 4,
+                  error: {
+                    code: -32600,
+                    message:
+                      "Cannot change this thread's model provider from " +
+                      saved +
+                      " to " +
+                      target +
+                      " on resume.",
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "fork on the target account",
+                frame: { id: 5, method: "thread/fork", params },
+              },
+              {
+                type: "emit_inbound",
+                label: "forked native thread",
+                frame: { id: 5, result: { thread: { id: forkId, updatedAt: 1782622450 } } },
+              },
+            ],
+          }),
+        );
+        const resumed = yield* harness.runtime.resumeThread({
+          providerThread: harness.providerThread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        assert.equal(harness.providerThread.nativeThreadRef?.nativeId, sourceId);
+        assert.equal(resumed.id, harness.providerThread.id);
+        assert.equal(resumed.nativeThreadRef?.nativeId, forkId);
+        assert.isNull(resumed.nativeConversationHeadRef);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   // regression: #15389 archived native Codex sessions resume via thread/unarchive

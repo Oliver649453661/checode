@@ -3,6 +3,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ModelSelection,
+  type ProviderOptionSelection,
 } from "@cheche/contracts";
 import { compileResolvedKeybindingsConfig } from "@cheche/shared/keybindings";
 import { useState } from "react";
@@ -14,6 +15,7 @@ import "~/index.css";
 import { act, fakeTimers, render } from "../../../test/render";
 import { __setClientSettingsForTests } from "../../hooks/useSettings";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
+import { ComposerPickerFooter } from "./ComposerModelEffort";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 
 it("keeps each registry image when adding a model from another ACP agent", async () => {
@@ -96,7 +98,7 @@ it("keeps each registry image when adding a model from another ACP agent", async
   await vi.waitFor(() => expect(imageWidths()).toEqual([11, 17]));
 });
 
-it("keeps a docked picker open after a pick and hands focus to that model's effort", async () => {
+it("focuses the selected model's effort and keeps speed selectable without an effort column", async () => {
   const instanceId = ProviderInstanceId.make("codex");
   const entries = deriveProviderInstanceEntries([
     {
@@ -108,30 +110,43 @@ it("keeps a docked picker open after a pick and hands focus to that model's effo
       status: "ready",
       auth: { status: "authenticated" },
       checkedAt: "2026-01-01T00:00:00.000Z",
-      models: [],
+      models: [
+        { slug: "original", name: "Original model", isCustom: false, capabilities: null },
+        { slug: "second", name: "Second model", isCustom: false, capabilities: null },
+        {
+          slug: "plain",
+          name: "Plain model",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "serviceTier",
+                label: "Service Tier",
+                type: "select",
+                currentValue: "priority",
+                options: [
+                  { id: "default", label: "Standard" },
+                  { id: "priority", label: "Fast", isDefault: true },
+                ],
+              },
+            ],
+          },
+        },
+      ],
       slashCommands: [],
       skills: [],
     },
   ]);
-  const options = new Map([
-    [
-      instanceId,
-      [
-        { slug: "original", name: "Original model" },
-        { slug: "second", name: "Second model" },
-        { slug: "plain", name: "Plain model" },
-      ],
-    ],
-  ]);
+  const options = new Map(entries.map((entry) => [entry.instanceId, entry.models]));
   // The last level is the selected one; "plain" has no effort to pick.
   const levels: Record<string, ReadonlyArray<string>> = {
     original: ["Low", "High"],
     second: ["Medium"],
-    plain: [],
   };
 
   function Picker() {
     const [model, setModel] = useState("original");
+    const [modelOptions, setModelOptions] = useState<ReadonlyArray<ProviderOptionSelection>>();
     return (
       <ProviderModelPicker
         environmentId={null}
@@ -142,7 +157,7 @@ it("keeps a docked picker open after a pick and hands focus to that model's effo
         modelOptionsByInstance={options}
         triggerAriaLabel="Choose model"
         onInstanceModelChange={(_, selected) => setModel(selected)}
-        effortColumn={(levels[model] ?? []).map((level, index, all) => (
+        effortColumn={levels[model]?.map((level, index, all) => (
           <button
             key={level}
             type="button"
@@ -154,6 +169,21 @@ it("keeps a docked picker open after a pick and hands focus to that model's effo
             {level}
           </button>
         ))}
+        footer={
+          <ComposerPickerFooter
+            traits={{
+              provider: entries[0]!.driverKind,
+              instanceId,
+              model,
+              models: entries[0]!.models,
+              modelOptions,
+              onModelOptionsChange: setModelOptions,
+            }}
+            runtimeMode="full-access"
+            runtimeModeOptions={[]}
+            onRuntimeModeChange={() => {}}
+          />
+        }
       />
     );
   }
@@ -171,9 +201,16 @@ it("keeps a docked picker open after a pick and hands focus to that model's effo
   await expect.element(page.getByRole("radio", { name: "Medium" })).toHaveFocus();
 
   await page.getByRole("option", { name: /Plain model/ }).click();
-  await page.getByRole("option", { name: /Second model/ }).click();
-  await expect.element(page.getByRole("radio", { name: "Medium" })).toHaveFocus();
+  const fast = page.getByRole("radio", { name: "Fast", exact: true });
+  const standard = page.getByRole("radio", { name: "Standard", exact: true });
+  await expect.element(fast).toBeChecked();
+  await standard.click();
   await userEvent.keyboard("{Escape}");
+  await screen.getByRole("button", { name: "Choose model" }).click();
+  await expect.element(standard).toBeChecked();
+  await fast.click();
+  await expect.element(fast).toBeChecked();
+  await page.getByRole("option", { name: /Second model/ }).click();
   await expect.element(search).not.toBeInTheDocument();
 });
 

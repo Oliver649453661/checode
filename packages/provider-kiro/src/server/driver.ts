@@ -21,6 +21,7 @@ import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/i
 import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdentity";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@cheche/provider-core/server/maintenanceResolver";
 import { makeManagedServerProvider } from "@cheche/provider-core/server/managedProvider";
+import { withUsageAccess } from "@cheche/provider-core/server/usageLimits";
 import {
   haveProviderSnapshotSettingsChanged,
   makeProviderSnapshotSettingsSource,
@@ -31,6 +32,7 @@ import { type KiroAdapterV2DriverEnv, makeKiroAdapterV2Driver } from "./adapter.
 import {
   buildInitialKiroProviderSnapshot,
   checkKiroProviderStatus,
+  readKiroAccountUsage,
   kiroDefaultModelId,
 } from "./status.ts";
 
@@ -67,6 +69,7 @@ export type KiroDriverEnv =
 
 export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
   driverKind: DRIVER_KIND,
+  usage: { kind: "limits", provider: "kiro" },
   metadata: {
     displayName: "Kiro",
     supportsMultipleInstances: true,
@@ -78,6 +81,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
     displayName,
     accentColor,
     environment,
+    usageAccess = Effect.succeed(false),
     enabled,
     config,
   }) {
@@ -129,6 +133,13 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       initialSnapshot: (settings) =>
         buildInitialKiroProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
+      checkUsageLimits: withUsageAccess(
+        usageAccess,
+        Effect.suspend(() => {
+          const live = resolveLiveKiro();
+          return readKiroAccountUsage(live.config, live.env);
+        }),
+      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
       checkProvider: Effect.suspend(() => {
         const live = resolveLiveKiro();
         return checkKiroProviderStatus(live.config, live.env);

@@ -31,7 +31,7 @@ export function NoProjectsHero() {
         <Empty size="hero" className="flex-1">
           <div className="w-full max-w-lg px-8 py-12">
             <EmptyHeader className="max-w-none items-center">
-              <CheAppIcon className="mb-4 size-12 shadow-brand-seal" />
+              <CheAppIcon elevated className="mb-5 size-17" />
               <EmptyTitle>
                 <T>What should we work on?</T>
               </EmptyTitle>

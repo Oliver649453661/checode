@@ -21,7 +21,11 @@ import {
   CODEX_RECIPE,
   KIRO_RECIPE,
   OPENCODE_RECIPE,
+  PI_RECIPE,
   launchCommand,
+  recipeForDriver,
+  resolveRegistryMirrorOverride,
+  supportsManagedRecipe,
 } from "./Recipes.ts";
 import { resolveLatest } from "./Releases.ts";
 import { createNodeRuntime } from "./Runtime.ts";
@@ -163,6 +167,15 @@ NodeTest.describe("kiro & opencode & claude asset selection", () => {
 
   NodeTest.it("picks Windows MSI and Linux tarball with dynamic archiveFor/binaryPathFor", () => {
     const win = KIRO_RECIPE.selectAsset("win32", "x64", kiroManifest);
+    NodeAssert.equal(
+      KIRO_RECIPE.releaseUrl(KIRO_RECIPE.releaseBase!),
+      "https://prod.download.cli.kiro.dev/stable/latest/manifest.json",
+    );
+    NodeAssert.equal(
+      KIRO_RECIPE.releaseUrl("https://mirror.example/kiro/"),
+      "https://mirror.example/kiro/manifest.json",
+    );
+    NodeAssert.equal(supportsManagedRecipe(KIRO_RECIPE, "win32", "arm64"), false);
     NodeAssert.equal(win?.url, "1.9.2/kiro-cli-x86_64-pc-windows-msvc.msi");
     NodeAssert.equal(KIRO_RECIPE.archiveFor?.("win32"), "msi");
     NodeAssert.equal(KIRO_RECIPE.binaryPathFor?.("win32"), "kirocli/bin/kiro-cli.exe");
@@ -187,6 +200,13 @@ NodeTest.describe("kiro & opencode & claude asset selection", () => {
             JSON.stringify({
               "dist-tags": { latest: "2.1.333" },
               versions: {
+                "2.1.333-win32-x64": {
+                  dist: {
+                    tarball:
+                      "https://registry.npmjs.org/@openai/codex/-/codex-2.1.333-win32-x64.tgz",
+                    integrity: sri,
+                  },
+                },
                 "2.1.333": {
                   dist: {
                     tarball:
@@ -221,12 +241,77 @@ NodeTest.describe("kiro & opencode & claude asset selection", () => {
       });
       NodeAssert.equal(urls[1], "https://mirror.example/npm/opencode-linux-x64");
 
-      await resolveLatest(CODEX_RECIPE, runtime, {
+      const codexAsset = await resolveLatest(CODEX_RECIPE, runtime, {
         baseUrlOverride: "https://mirror.example/npm/",
         platform: "win32",
         arch: "x64",
       });
-      NodeAssert.equal(urls[2], "https://mirror.example/npm/@openai%2Fcodex-win32-x64");
+      NodeAssert.equal(urls[2], "https://mirror.example/npm/@openai%2Fcodex");
+      NodeAssert.equal(
+        codexAsset.url,
+        "https://mirror.example/npm/@openai/codex/-/codex-2.1.333-win32-x64.tgz",
+      );
+      NodeAssert.equal(
+        CODEX_RECIPE.selectAsset("win32", "arm64", {
+          "dist-tags": { latest: "2.1.333" },
+          versions: { "2.1.333": { dist: { tarball: "wrapper", integrity: sri } } },
+        }),
+        undefined,
+      );
+    },
+  );
+
+  NodeTest.it(
+    "selects a verified Pi archive for the environment independently of npm mirrors",
+    () => {
+      const digest = "b".repeat(64);
+      const archives = [
+        "pi-windows-x64.zip",
+        "pi-windows-arm64.zip",
+        "pi-linux-x64.tar.gz",
+        "pi-darwin-arm64.tar.gz",
+      ];
+      const assets = archives.map((name) => ({
+        name,
+        size: 1024,
+        digest: `sha256:${digest}`,
+        browser_download_url: `https://github.com/earendil-works/pi/releases/download/v1.7.0/${name}`,
+      }));
+      const manifest = { tag_name: "v1.7.0", assets };
+      NodeAssert.equal(recipeForDriver("pi"), PI_RECIPE);
+      NodeAssert.equal(
+        PI_RECIPE.releaseUrl(PI_RECIPE.releaseBase!),
+        "https://api.github.com/repos/earendil-works/pi/releases/latest",
+      );
+      for (const [platform, arch, name] of [
+        ["win32", "x64", archives[0]],
+        ["win32", "arm64", archives[1]],
+        ["linux", "x64", archives[2]],
+        ["darwin", "arm64", archives[3]],
+      ] as const) {
+        const asset = PI_RECIPE.selectAsset(platform, arch, manifest);
+        NodeAssert.equal(asset?.version, "1.7.0");
+        NodeAssert.equal(asset?.digest.value, digest);
+        NodeAssert.equal(asset?.url.split("/").at(-1), name);
+      }
+      NodeAssert.equal(PI_RECIPE.selectAsset("win32", "ia32", manifest), undefined);
+      NodeAssert.equal(
+        PI_RECIPE.selectAsset("win32", "x64", {
+          ...manifest,
+          assets: [{ ...assets[0], digest: null }],
+        }),
+        undefined,
+      );
+      NodeAssert.equal(
+        resolveRegistryMirrorOverride("pi", { NPM_CONFIG_REGISTRY: "https://npm.example/" }),
+        undefined,
+      );
+      NodeAssert.equal(
+        resolveRegistryMirrorOverride("pi", {
+          CHECODE_PI_RELEASE_BASE: "https://mirror.example/pi",
+        }),
+        "https://mirror.example/pi/",
+      );
     },
   );
 });
@@ -787,7 +872,7 @@ NodeTest.describe(
         //    -> sweepStaleProviderStaging MUST roll forward and write the missing shim!
         const shim = NodePath.join(
           shimsDir(dirs),
-          process.platform === "win32" ? "opencode.cmd" : "opencode",
+          NodePath.sep === "\\" ? "opencode.cmd" : "opencode",
         );
         NodeFS.unlinkSync(shim);
         NodeFS.writeFileSync(

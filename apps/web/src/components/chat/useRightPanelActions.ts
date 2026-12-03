@@ -148,7 +148,10 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   };
   const addDiffSurfaceStable = useStableCallback(addDiffSurface);
   const openChangesFromThreadPanel = () => {
-    addDiffSurface();
+    if (!activeThreadRef || !isServerThread) return;
+    useDiffPanelStore.getState().selectThreadChanges(activeThreadRef);
+    useRightPanelStore.getState().open(activeThreadRef, "diff");
+    onDiffPanelOpen?.();
   };
   const openChangesFromThreadPanelStable = useStableCallback(openChangesFromThreadPanel);
   const addFilesSurface = () => {

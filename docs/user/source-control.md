@@ -29,6 +29,10 @@ Install Git and authenticate on the machine running your CheCode server (for rem
 
 ## Review turn changes
 
+In the desktop and web thread details, **Changes → This thread** shows the files recorded across the conversation. Select a file under its turn to open the corresponding patch. Completed file edits appear during a turn, including edits outside the project. A turn checkpoint supplies the final line counts for files it captured, including changes made by commands. The totals accumulate across turns and survive Git commits. A file edited in several turns counts once toward the file total.
+
+When an old edit has a path but no complete line counts, the file still appears. Commands that write outside the captured folders and report no file edit leave no attributable file record.
+
 A turn's diff shows only that turn's own edits, commits, and conflict fixes—excluding unrelated files brought in by a pull, merge, or rebase. Use the branch comparison to view everything changed against your base branch.
 
 - **Commits view** (web/desktop): Switch the Diff pane source picker to **Commits** to inspect the latest 100 local commits one by one.

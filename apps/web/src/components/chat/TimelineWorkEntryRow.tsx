@@ -9,7 +9,9 @@ import {
 import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type EnvironmentId,
+  type RunId,
   type ThreadId,
+  type ToolActivityIcon,
 } from "@cheche/contracts";
 import { scopeThreadRef } from "@cheche/client-runtime/environment";
 import { useSyncLayout } from "@legendapp/list/react";
@@ -40,13 +42,7 @@ import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { workGroupImageGallery } from "./markdownImageGallery";
 import { McpSignInAction } from "./McpSignInAction";
 import * as DateTime from "effect/DateTime";
-import {
-  ChevronRightIcon,
-  CircleAlertIcon,
-  ExternalLinkIcon,
-  XIcon,
-  RotateCcwIcon,
-} from "lucide-react";
+import { ChevronRightIcon, ExternalLinkIcon, RotateCcwIcon } from "lucide-react";
 import { Button, InlineButton } from "../ui/button";
 import { useAssetUrls } from "../../assets/assetUrls";
 import { observeResize } from "../../lib/observeResize";
@@ -71,6 +67,7 @@ import {
   type TimelineWorkEntry,
 } from "./timelineRowContext";
 import { MESSAGE_HEADING_LEVEL, TimelineRowTimestamp } from "./TimelineRowParts";
+import { WorkActivityIcon, type WorkEntryIconName } from "./ActivityIcons";
 import {
   failedToolIconClassName,
   toolIconAcceptsTint,
@@ -345,6 +342,29 @@ export function ViewedImagesTimelineRow({
   );
 }
 
+/**
+ * Mounted only for `inProgress` rows so completed historical rows never subscribe to
+ * `TimelineRowActivityCtx` during streaming.
+ */
+function LiveWorkEntryActivityIcon(props: {
+  readonly runId: RunId | null | undefined;
+  readonly icon: ToolActivityIcon | undefined;
+  readonly fallbackName: WorkEntryIconName;
+  readonly className: string;
+}) {
+  const { isWorking, latestRunId } = use(TimelineRowActivityCtx);
+  const animated = isWorking && props.runId === latestRunId;
+  return (
+    <ToolActivityIconView
+      icon={props.icon}
+      fallbackName={props.fallbackName}
+      className={props.className}
+      muted={!animated}
+      animated={animated}
+    />
+  );
+}
+
 function WorkEntryLogRow(props: WorkEntryRowProps) {
   const { workEntry, workspaceRoot, displayLabel } = props;
   const ctx = use(TimelineRowCtx);
@@ -434,11 +454,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         data-v2-item-type="error"
         data-v2-item-visibility={workEntry.projectedItem?.visibility}
         wrapLabel
-        icon={
-          <CircleAlertIcon
-            className={cn("size-4", warning ? "text-warning" : "text-destructive")}
-          />
-        }
+        icon={<WorkActivityIcon name="circle-alert" className="size-4 text-primary" />}
         label={
           <span
             className={cn("text-sm font-medium", warning ? "text-warning" : "text-destructive")}
@@ -580,15 +596,13 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
           : Boolean(viewedImage || workEntry.questionAnswer || inspectorHasDetail(item));
   const iconWrapperClass = cn(
     "flex size-4 items-center justify-center",
-    showWarningIndicator
-      ? "text-warning"
-      : showDestructiveRowStyle
-        ? "text-destructive"
-        : showFailedIndicator
-          ? failedToolIconClassName
-          : workEntry.tone === "tool"
-            ? "text-icon-muted"
-            : iconConfig.className,
+    showWarningIndicator || showDestructiveRowStyle
+      ? "text-primary"
+      : showFailedIndicator
+        ? failedToolIconClassName
+        : workEntry.tone === "tool"
+          ? "text-primary"
+          : iconConfig.className,
   );
   const headingClass = showWarningIndicator
     ? "font-medium text-warning"
@@ -633,12 +647,23 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
           role={showFailedIndicator ? "img" : undefined}
           aria-label={showFailedIndicator ? gt("Tool call failed") : undefined}
         >
-          <ToolActivityIconView
-            icon={entryToolIcon}
-            fallbackName={entryIconName}
-            className="block size-4 shrink-0 stroke-2"
-            muted
-          />
+          {workEntry.toolLifecycleStatus === "inProgress" &&
+          !showWarningIndicator &&
+          !showFailedIndicator ? (
+            <LiveWorkEntryActivityIcon
+              runId={workEntry.runId}
+              icon={entryToolIcon}
+              fallbackName={entryIconName}
+              className="block size-4 shrink-0"
+            />
+          ) : (
+            <ToolActivityIconView
+              icon={entryToolIcon}
+              fallbackName={entryIconName}
+              className="block size-4 shrink-0"
+              muted
+            />
+          )}
         </span>
       }
       label={
@@ -744,7 +769,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
           {showFailedIndicator &&
           !showDestructiveRowStyle &&
           !toolIconAcceptsTint(entryToolIcon) ? (
-            <XIcon aria-hidden className={cn("size-3 shrink-0", failedToolIconClassName)} />
+            <WorkActivityIcon name="x" className={cn("size-3 shrink-0", failedToolIconClassName)} />
           ) : null}
           {canExpandProjectedItem ? (
             <span

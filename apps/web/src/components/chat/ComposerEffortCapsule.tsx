@@ -35,13 +35,13 @@ const AURORA_PALETTES = {
   dark: {
     track: "#191724",
     edge: "#2D2942",
-    thumb: "#252242",
+    thumb: "#FFFFFF",
     stops: ["#A5B4FC", "#D8B4FE", "#F472B6", "#FDE68A"],
   },
 } as const;
 
 const MAX_INLINE_CAPSULE_CHOICES = 6;
-const THUMB_INSET_PX = 8;
+const THUMB_INSET_PX = 13;
 
 export function effortStepColor(
   stops: readonly [string, string, string, string],
@@ -205,68 +205,70 @@ export const ComposerEffortCapsule = memo(function ComposerEffortCapsule(props: 
       onLostPointerCapture={cancelDrag}
       onKeyDown={handleKeyDown}
       className={cn(
-        "relative ms-1 inline-flex h-7 shrink-0 touch-none items-center rounded-full select-none outline-none [--effort-pitch:16px] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset pointer-coarse:h-9 pointer-coarse:[--effort-pitch:22px]",
+        "relative ms-1 inline-flex h-7 shrink-0 touch-none items-center rounded-full select-none outline-none [--effort-pitch:22px] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset pointer-coarse:h-9 pointer-coarse:[--effort-pitch:28px]",
         isLocked ? "cursor-not-allowed opacity-60" : "cursor-grab active:cursor-grabbing",
       )}
-      style={{ width: `calc(${Math.max(4, choices.length)} * var(--effort-pitch) + 8px)` }}
+      style={{ width: `calc(${Math.max(4, choices.length)} * var(--effort-pitch) + 20px)` }}
     >
       <span
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 h-[18px] rounded-full border forced-colors:border-current!"
+        className="pointer-events-none absolute inset-x-0 h-[26px] rounded-full border forced-colors:border-current!"
         style={{ backgroundColor: palette.track, borderColor: palette.edge }}
       />
+      {props.display === "bars" ? null : (
+        <span
+          aria-hidden="true"
+          data-effort-gradient=""
+          className="pointer-events-none absolute inset-x-[2.5px] top-1/2 h-[21px] -translate-y-1/2 rounded-full forced-colors:inset-x-[13px] forced-colors:h-[5px] forced-colors:forced-color-adjust-none forced-colors:bg-current! forced-colors:bg-none!"
+          style={{
+            backgroundImage: `linear-gradient(90deg in srgb, ${palette.stops.join(", ")})`,
+          }}
+        />
+      )}
       <span
         aria-hidden="true"
-        className="pointer-events-none relative h-3 flex-1"
+        className="pointer-events-none relative h-4 flex-1"
         style={{ marginInline: THUMB_INSET_PX }}
       >
-        {props.display === "bars" ? (
-          choices.map((choice, index) => {
-            const position = index / (choices.length - 1);
-            const glyph = resolveEffortGlyph(descriptor, choice.id);
-            const bar = glyph && !glyph.special ? glyph : null;
-            return (
-              <span
-                key={choice.id}
-                data-effort-step={choice.id}
-                data-effort-mark={bar ? "bar" : "swatch"}
-                className={cn(
-                  "absolute -translate-x-1/2 rounded-full motion-safe:transition-opacity forced-colors:forced-color-adjust-none forced-colors:bg-current!",
-                  bar ? "bottom-0 w-1" : "top-1/2 size-1 -translate-y-1/2",
-                )}
-                style={{
-                  left: `${position * 100}%`,
-                  backgroundColor: effortStepColor(palette.stops, position),
-                  opacity: index <= visualIndex ? 1 : 0.65,
-                  ...(bar ? { height: 3 + Math.round((bar.filled / bar.count) * 9) } : {}),
-                }}
-              />
-            );
-          })
-        ) : (
-          <span
-            data-effort-gradient=""
-            className="absolute inset-x-0 top-1/2 h-[5px] -translate-y-1/2 rounded-full forced-colors:forced-color-adjust-none forced-colors:bg-current! forced-colors:bg-none!"
-            style={{
-              backgroundImage: `linear-gradient(90deg in srgb, ${palette.stops.join(", ")})`,
-            }}
-          />
-        )}
+        {props.display === "bars"
+          ? choices.map((choice, index) => {
+              const position = index / (choices.length - 1);
+              const glyph = resolveEffortGlyph(descriptor, choice.id);
+              const bar = glyph && !glyph.special ? glyph : null;
+              return (
+                <span
+                  key={choice.id}
+                  data-effort-step={choice.id}
+                  data-effort-mark={bar ? "bar" : "swatch"}
+                  className={cn(
+                    "absolute -translate-x-1/2 rounded-full motion-safe:transition-opacity forced-colors:forced-color-adjust-none forced-colors:bg-current!",
+                    bar ? "bottom-0 w-1.5" : "top-1/2 size-1.5 -translate-y-1/2",
+                  )}
+                  style={{
+                    left: `${position * 100}%`,
+                    backgroundColor: effortStepColor(palette.stops, position),
+                    opacity: index <= visualIndex ? 1 : 0.65,
+                    ...(bar ? { height: 5 + Math.round((bar.filled / bar.count) * 11) } : {}),
+                  }}
+                />
+              );
+            })
+          : null}
         <span
           data-effort-thumb=""
           className={cn(
-            "absolute top-1/2 grid size-3 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full border forced-colors:border-current! forced-colors:bg-background!",
+            "absolute top-1/2 grid size-[19px] -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full border shadow-xs forced-colors:border-current! forced-colors:bg-background! forced-colors:shadow-none",
             !dragging &&
               "motion-safe:transition-[left] motion-safe:duration-150 motion-safe:ease-out",
           )}
           style={{
             left: `${ratio * 100}%`,
             backgroundColor: palette.thumb,
-            borderColor: `color-mix(in srgb, ${thumbColor} 65%, ${palette.edge})`,
+            borderColor: `color-mix(in srgb, ${thumbColor} 72%, ${palette.edge})`,
           }}
         >
           <span
-            className="size-1.5 rounded-full forced-colors:forced-color-adjust-none forced-colors:bg-current!"
+            className="size-[11px] rounded-full forced-colors:forced-color-adjust-none forced-colors:bg-current!"
             style={{ backgroundColor: thumbColor }}
           />
         </span>

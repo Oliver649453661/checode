@@ -15,7 +15,7 @@ import {
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { cn } from "../../lib/utils";
 import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
-import { CheCodeAppIcon } from "../CheCodeAppIcon";
+import { CheBrandMark } from "../CheCodeAppIcon";
 import {
   resolveEnvironmentIdentificationPillLabel,
   resolveSidebarStageBackdropVariant,
@@ -175,7 +175,7 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
     <Link
       aria-label={gt("CheCode home")}
       className={cn(
-        "relative z-10 ml-[var(--workspace-titlebar-content-left)] hidden h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
+        "relative z-10 ml-[var(--workspace-titlebar-content-left)] hidden h-7 w-fit min-w-0 shrink-0 items-center rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
         onBackdrop ? "text-white" : "text-foreground",
       )}
       to="/"
@@ -187,12 +187,12 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
 
 function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
   return (
-    <span className="inline-flex min-w-0 items-center gap-2 text-sm font-semibold tracking-tight">
-      <CheCodeAppIcon className="size-5 shrink-0 shadow-2xs" />
+    <span className="inline-flex min-w-0 items-center gap-2 text-base font-semibold tracking-tight">
+      <CheBrandMark className="h-5.25 w-auto shrink-0" />
       <span className="truncate [text-box:trim-both_cap_alphabetic] supports-[text-box:trim-both_cap_alphabetic]:py-1">
         {/* oxlint-disable-next-line checode/no-untranslated-copy -- product wordmark */}
         {"Che"}
-        <span className={cn("font-medium", onBackdrop ? "text-white/75" : "text-muted-foreground")}>
+        <span className={cn("font-normal", onBackdrop ? "text-white/75" : "text-muted-foreground")}>
           {/* oxlint-disable-next-line checode/no-untranslated-copy -- product wordmark */}
           {"Code"}
         </span>

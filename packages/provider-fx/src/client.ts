@@ -11,6 +11,7 @@ import { FxSettings } from "./settings.ts";
 
 export const fxClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("fx"),
+  installationGuideUrl: "https://fx.sh/docs/getting-started/installation",
   label: "fx",
   featured: false,
   settingsSchema: FxSettings,

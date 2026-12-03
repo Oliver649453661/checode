@@ -1,1 +1,1 @@
-export { CheCodeAppIcon } from "./CheAppIcon";
+export { CheBrandMark } from "./CheAppIcon";

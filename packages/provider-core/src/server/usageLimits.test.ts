@@ -107,6 +107,20 @@ describe("applyUsageLimitsUpdate", () => {
 });
 
 describe("resolveUsageLimitsAfterProbe", () => {
+  it("clears old windows when usage access changes even if the probes have different clocks", () => {
+    const denied = {
+      checkedAt: "2020-01-01T00:00:00.000Z",
+      windows: [],
+      needsUsageAccess: true as const,
+    };
+    expect(resolveUsageLimitsAfterProbe({ published, probed: denied })).toBe(denied);
+    expect(
+      resolveUsageLimitsAfterProbe({
+        published: { ...denied, checkedAt: "2030-01-01T00:00:00.000Z" },
+        probed: published,
+      }),
+    ).toBe(published);
+  });
   it("uses read order for windows while taking metadata from the successful probe", () => {
     const live = {
       checkedAt: "2026-09-03T12:00:05.000Z",

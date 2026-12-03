@@ -320,7 +320,7 @@ function Panel({
         showOpenInPicker={false}
         openInShortcutEnabled={false}
         gitCwd={state.folder}
-        workspaceMutationId={null}
+        onOpenChanges={noop}
         isGitRepo={isGitRepo}
         offersWorkspaceModes={offersWorkspaceModes}
         forceNewWorktree={forceNewWorktree}

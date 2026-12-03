@@ -17,9 +17,11 @@ export interface ToolCallDiffTarget {
   readonly threadId: ThreadId;
   readonly itemId: TurnItemId;
   readonly revision: string;
+  readonly filePath?: string;
 }
 
 export type DiffPanelSelection =
+  | { kind: "thread" }
   | ({ kind: "tool-call" } & ToolCallDiffTarget)
   | { kind: "branch"; baseRef: string | null }
   | { kind: "unstaged" }
@@ -27,6 +29,7 @@ export type DiffPanelSelection =
   | {
       kind: "turn";
       turnId: RunId;
+      checkpointTurnCount?: number;
       /** From the thread's folder, so a tracked repository's file carries that repository's folder. */
       filePath: string | null;
       revealRequestId: number;
@@ -40,9 +43,15 @@ interface DiffPanelStoreState {
   byThreadKey: Record<string, DiffPanelSelection>;
   branchBaseRefByThreadKey: Record<string, string | null>;
   selectGitScope: (ref: ScopedThreadRef, scope: "branch" | "unstaged") => void;
+  selectThreadChanges: (ref: ScopedThreadRef) => void;
   selectBranchBaseRef: (ref: ScopedThreadRef, baseRef: string | null) => void;
   selectToolCall: (ref: ScopedThreadRef, target: ToolCallDiffTarget) => void;
-  selectTurn: (ref: ScopedThreadRef, turnId: RunId, filePath?: string) => void;
+  selectTurn: (
+    ref: ScopedThreadRef,
+    turnId: RunId,
+    filePath?: string,
+    checkpointTurnCount?: number,
+  ) => void;
   selectTurnRepository: (ref: ScopedThreadRef, turnId: RunId, repository: string | null) => void;
   selectCommit: (ref: ScopedThreadRef, sha: string) => void;
   reconcileTurnSelection: (ref: ScopedThreadRef, availableTurnIds: ReadonlyArray<RunId>) => void;
@@ -69,6 +78,10 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
     (set) => ({
       byThreadKey: {},
       branchBaseRefByThreadKey: {},
+      selectThreadChanges: (ref) =>
+        set((state) => ({
+          byThreadKey: { ...state.byThreadKey, [scopedThreadKey(ref)]: { kind: "thread" } },
+        })),
       selectGitScope: (ref, scope) =>
         set((state) => {
           const threadKey = scopedThreadKey(ref);
@@ -110,7 +123,7 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
             [scopedThreadKey(ref)]: { kind: "tool-call", ...target },
           },
         })),
-      selectTurn: (ref, turnId, filePath) =>
+      selectTurn: (ref, turnId, filePath, checkpointTurnCount) =>
         set((state) => {
           const threadKey = scopedThreadKey(ref);
           const previous = state.byThreadKey[threadKey];
@@ -123,6 +136,7 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
                 kind: "turn",
                 turnId,
                 filePath: requestedPath,
+                ...(checkpointTurnCount === undefined ? {} : { checkpointTurnCount }),
                 revealRequestId: previous?.kind === "turn" ? previous.revealRequestId + 1 : 1,
                 // A requested file may sit outside the repository the view was narrowed to.
                 ...(requestedPath === null &&
@@ -146,6 +160,11 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
                 turnId,
                 filePath: null,
                 revealRequestId: previous?.kind === "turn" ? previous.revealRequestId : 0,
+                ...(previous?.kind === "turn" &&
+                previous.turnId === turnId &&
+                previous.checkpointTurnCount !== undefined
+                  ? { checkpointTurnCount: previous.checkpointTurnCount }
+                  : {}),
                 ...(repository === null ? {} : { repository }),
               },
             },
@@ -170,6 +189,7 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
           const latestTurnId = availableTurnIds[0];
           if (
             previous?.kind !== "turn" ||
+            previous.checkpointTurnCount !== undefined ||
             latestTurnId === undefined ||
             availableTurnIds.includes(previous.turnId)
           ) {

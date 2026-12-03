@@ -44,9 +44,14 @@ describe("ComposerEffortCapsule logic & B. Soft Pastel Aurora mapping", () => {
 
   it("tracks arbitrary positions along the rail and resolves supported levels on release", () => {
     const rectLeft = 100;
-    for (const width of [72, 96, 104, 140]) {
+    const thumbInsetPx = 13;
+    for (const width of [108, 130, 152, 188]) {
       const at = (ratio: number) =>
-        computeCapsuleDragRatio(rectLeft + 8 + ratio * (width - 16), rectLeft, width);
+        computeCapsuleDragRatio(
+          rectLeft + thumbInsetPx + ratio * (width - 2 * thumbInsetPx),
+          rectLeft,
+          width,
+        );
       expect(at(0.37)).toBeCloseTo(0.37);
       expect(at(0.38)).toBeCloseTo(0.38);
       for (const count of [2, 3, 4, 5, 6]) {

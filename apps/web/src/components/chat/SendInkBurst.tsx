@@ -5,18 +5,20 @@ export interface SendInkBurstHandle {
 }
 
 const INK_DROPLET_COLORS = ["#00C7FC", "#FF2D55", "#FF9F0A", "#6E56CF", "#30D158"] as const;
-const DROPLET_COUNT = 18;
-const BURST_DURATION_MS = 520;
-const LOGICAL_SIZE = 120;
+const DROPLET_COUNT = 20;
+const BURST_DURATION_MS = 960;
+const LOGICAL_SIZE = 128;
 const ORIGIN_X = LOGICAL_SIZE / 2;
 const ORIGIN_Y = LOGICAL_SIZE / 2;
 
 interface InkParticle {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
+  cos: number;
+  sin: number;
+  startRadius: number;
+  travelDistance: number;
+  gravity: number;
   r: number;
+  delay: number;
   color: string;
 }
 
@@ -42,6 +44,18 @@ function getSafe2dContext(canvas: HTMLCanvasElement | null): CanvasRenderingCont
   }
 }
 
+function alignCanvasToPrimaryAction(canvas: HTMLCanvasElement): boolean {
+  const host = canvas.parentElement;
+  const target = host?.querySelector<HTMLElement>('[data-composer-primary-action="true"]');
+  if (!host || !target) return false;
+  const hostRect = host.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  if (hostRect.width <= 0 || targetRect.width <= 0) return false;
+  canvas.style.left = `${targetRect.left - hostRect.left + targetRect.width / 2}px`;
+  canvas.style.top = `${targetRect.top - hostRect.top + targetRect.height / 2}px`;
+  return true;
+}
+
 function startCanvasInkBurst(
   canvas: HTMLCanvasElement | null,
   animIdRef: { current: number | null },
@@ -51,6 +65,10 @@ function startCanvasInkBurst(
   }
   const ctx = getSafe2dContext(canvas);
   if (!canvas || !ctx) {
+    return;
+  }
+
+  if (!alignCanvasToPrimaryAction(canvas)) {
     return;
   }
 
@@ -67,21 +85,22 @@ function startCanvasInkBurst(
   }
 
   const particles: InkParticle[] = Array.from({ length: DROPLET_COUNT }, (_, index) => {
-    const angle = (Math.PI * 2 * index) / DROPLET_COUNT + (Math.random() - 0.5) * 0.35;
-    const speed = 2.0 + Math.random() * 3.1;
+    const angle = (Math.PI * 2 * index) / DROPLET_COUNT + (Math.random() - 0.5) * 0.34;
     return {
-      x: ORIGIN_X,
-      y: ORIGIN_Y,
-      vx: Math.cos(angle) * speed,
-      vy: Math.sin(angle) * speed - 0.6,
-      r: 1.8 + Math.random() * 2.2,
+      cos: Math.cos(angle),
+      sin: Math.sin(angle),
+      startRadius: 15 + Math.random() * 3,
+      travelDistance: 16 + Math.random() * 20,
+      gravity: 7 + Math.random() * 5,
+      r: 2.0 + Math.random() * 2.2,
+      delay: (index % 3) * 0.04,
       color: INK_DROPLET_COLORS[index % INK_DROPLET_COLORS.length]!,
     };
   });
 
   const start = performance.now();
   const tick = (now: number) => {
-    const t = (now - start) / BURST_DURATION_MS;
+    const t = Math.max(0, (now - start) / BURST_DURATION_MS);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, LOGICAL_SIZE, LOGICAL_SIZE);
     if (t >= 1) {
@@ -90,14 +109,18 @@ function startCanvasInkBurst(
       return;
     }
     for (const particle of particles) {
-      particle.x += particle.vx;
-      particle.y += particle.vy;
-      particle.vy += 0.1;
-      particle.vx *= 0.96;
-      ctx.globalAlpha = Math.max(0, 1 - t * t);
+      if (t <= particle.delay) continue;
+      const p = Math.min(1, (t - particle.delay) / (1 - particle.delay));
+      const ease = 1 - (1 - p) ** 3;
+      const dist = particle.startRadius + particle.travelDistance * ease;
+      const x = ORIGIN_X + particle.cos * dist;
+      const y = ORIGIN_Y + particle.sin * dist - 3.5 * ease + particle.gravity * p * p;
+      const alpha =
+        p < 0.28 ? Math.min(1, p / 0.08) : Math.max(0, ((1 - (p - 0.28) / 0.72) as number) ** 1.5);
+      ctx.globalAlpha = alpha;
       ctx.fillStyle = particle.color;
       ctx.beginPath();
-      ctx.arc(particle.x, particle.y, Math.max(0.2, particle.r * (1 - t * 0.35)), 0, Math.PI * 2);
+      ctx.arc(x, y, Math.max(0.35, particle.r * (1 - p * 0.42)), 0, Math.PI * 2);
       ctx.fill();
     }
     animIdRef.current = window.requestAnimationFrame(tick);
@@ -107,7 +130,7 @@ function startCanvasInkBurst(
 }
 
 /**
- * Centered 520ms HiDPI ink micro-burst anchored directly around the primary send button (`0%` idle CPU).
+ * Centered 960ms time-parametric HiDPI ink burst anchored around the primary send button (`0%` idle CPU).
  */
 export const SendInkBurst = memo(function SendInkBurst({ ref }: { ref?: Ref<SendInkBurstHandle> }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -134,7 +157,7 @@ export const SendInkBurst = memo(function SendInkBurst({ ref }: { ref?: Ref<Send
       height={LOGICAL_SIZE}
       aria-hidden="true"
       data-send-ink-burst="true"
-      className="pointer-events-none absolute top-1/2 left-1/2 z-30 size-30 -translate-x-1/2 -translate-y-1/2"
+      className="pointer-events-none absolute top-1/2 left-1/2 z-30 size-32 -translate-x-1/2 -translate-y-1/2"
     />
   );
 });

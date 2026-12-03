@@ -39,6 +39,21 @@ describe("diffPanelStore", () => {
     });
   });
 
+  it("keeps an older checkpoint selected outside the loaded timeline, including its repository", () => {
+    const ref = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") };
+    const run = RunId.make("first");
+    const store = useDiffPanelStore.getState();
+    store.selectTurn(ref, run, "src/old.ts", 1);
+    store.reconcileTurnSelection(ref, [RunId.make("latest")]);
+    store.selectTurnRepository(ref, run, "/lib");
+    expect(useDiffPanelStore.getState().byThreadKey[scopedThreadKey(ref)]).toMatchObject({
+      kind: "turn",
+      turnId: run,
+      checkpointTurnCount: 1,
+      repository: "/lib",
+    });
+  });
+
   it("keeps Unicode whitespace at the edges of a picked base branch", () => {
     const ref = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") };
     const store = useDiffPanelStore.getState();

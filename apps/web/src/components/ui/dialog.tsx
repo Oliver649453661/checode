@@ -136,6 +136,7 @@ function DialogPopup({
           bottomStickOnMobile && DIALOG_MOBILE_SHEET_CLASS,
           className,
         )}
+        data-has-close={showCloseButton ? "" : undefined}
         data-slot="dialog-popup"
         initialFocus={initialFocus}
         render={renderRetainedPopup}
@@ -193,7 +194,7 @@ function DialogHeader({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       className={cn(
-        "flex flex-col gap-2 p-6 in-[[data-slot=dialog-popup]:has([data-slot=dialog-panel])]:pb-3 max-sm:pb-4",
+        "flex flex-col gap-2 p-6 in-[[data-slot=dialog-popup][data-has-close]]:pe-12 in-[[data-slot=dialog-popup]:has([data-slot=dialog-panel])]:pb-3 max-sm:pb-4",
         className,
       )}
       data-slot="dialog-header"

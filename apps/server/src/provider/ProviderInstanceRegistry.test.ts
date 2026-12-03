@@ -24,6 +24,7 @@ import {
 import * as ProviderLatestVersions from "@cheche/provider-core/server/ProviderLatestVersions";
 import { OpenCodeSettings } from "@cheche/provider-opencode/settings";
 import { PiDriver } from "@cheche/provider-pi/server";
+import { PI_RECIPE, supportsManagedRecipe } from "@cheche/provider-setup";
 import * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSessions";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
@@ -407,12 +408,17 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       const initial = yield* registry.getInstance(instanceId);
       const before = yield* initial!.snapshot.getSnapshot;
       expect(before.displayName).toBe("My Pi account");
+      expect(before.setup).toMatchObject({
+        canInstall: supportsManagedRecipe(PI_RECIPE),
+        canAuthenticate: false,
+      });
 
       yield* mutator.reconcile({ [instanceId]: entry });
 
       const updated = yield* registry.getInstance(instanceId);
       const after = yield* updated!.snapshot.getSnapshot;
       expect(after.displayName).toBe("Pi");
+      expect(after.setup).toEqual(before.setup);
     }).pipe(Effect.provide(layerTest)),
   );
 

@@ -33,6 +33,10 @@ All fx instances on a machine share that machine's fx login.
 - On fx 0.0.14+, setting a mode in CheCode also updates fx's saved default permission mode.
 - Steering into a running turn stops that turn and answers the new message in the same session.
 
+## Account quota
+
+**Usage → Limits** reads the active connection with `fx usage --period today --json`. Depending on the connection, fx can report ChatGPT plan windows, a Grok plan allowance, or an AI Gateway spending budget. Enable usage access for the fx instance to query it.
+
 ## Sub-agents and limitations
 
 - **Sub-agents**: Shown as child threads with their task and summarized reply (individual steps are hidden). fx does not forward sub-agent permission prompts—use **Auto** or **Full access** so sub-agents don't stall waiting for approval.

@@ -1,4 +1,9 @@
-import type { EnvironmentId, ProviderInstanceId, ServerProvider } from "@cheche/contracts";
+import type {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ServerProvider,
+} from "@cheche/contracts";
 import { settlePromise } from "@cheche/client-runtime/state/runtime";
 import { T, useGT, useMessages } from "gt-react";
 import { useRef, useState } from "react";
@@ -12,6 +17,7 @@ import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
 
 interface ManagedCliSetupSectionProps {
   readonly cliLabel: string;
+  readonly driver: ProviderDriverKind;
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
   readonly instanceId: ProviderInstanceId;
@@ -48,6 +54,7 @@ export function ManagedCliSetupSection(props: ManagedCliSetupSectionProps) {
 
 function ManagedCliInstallActions({
   cliLabel,
+  driver,
   environmentId,
   environmentLabel,
   instanceId,
@@ -77,6 +84,14 @@ function ManagedCliInstallActions({
   const usingExistingCli =
     !state?.installedVersion &&
     Boolean(state?.source === "local" || (provider?.installed && provider.version !== null));
+  const mirrorHint =
+    driver === "kiro" || driver === "pi"
+      ? gt("Set {variable} on the environment to use a release mirror.", {
+          variable: driver === "kiro" ? "CHECODE_KIRO_RELEASE_BASE" : "CHECODE_PI_RELEASE_BASE",
+        })
+      : gt(
+          "Supports custom mirrors via CHECODE_NPM_REGISTRY or NPM_CONFIG_REGISTRY for restricted networks.",
+        );
 
   const status =
     query.error ??
@@ -127,19 +142,11 @@ function ManagedCliInstallActions({
           <div className="space-y-1">
             <code className="select-text break-all">{state.installDirectory}</code>
             {state.phase === "failed" || (!state.installedVersion && !usingExistingCli) ? (
-              <p className="text-muted-foreground">
-                <T>
-                  Supports custom mirrors via CHECODE_NPM_REGISTRY or NPM_CONFIG_REGISTRY for
-                  restricted networks.
-                </T>
-              </p>
+              <p className="text-muted-foreground">{mirrorHint}</p>
             ) : null}
           </div>
         ) : (
-          <T>
-            Supports custom mirrors via CHECODE_NPM_REGISTRY or NPM_CONFIG_REGISTRY for restricted
-            networks.
-          </T>
+          mirrorHint
         )
       }
       status={
@@ -187,7 +194,7 @@ function ManagedCliInstallActions({
             <Button
               size="sm"
               variant="outline"
-              disabled={busy || !!query.error}
+              disabled={busy || !state || !!query.error}
               onClick={() => void run(() => start(target))}
             >
               {usingExistingCli ? <T>Download managed CLI</T> : <T>Download & install CLI</T>}

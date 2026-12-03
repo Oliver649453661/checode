@@ -5,6 +5,7 @@ import { MuseSettings } from "./settings.ts";
 
 export const museClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("muse"),
+  installationGuideUrl: "https://dev.meta.ai/docs/muse-code",
   label: "Muse Code",
   modelFamilies: ["Muse "],
   settingsSchema: MuseSettings,

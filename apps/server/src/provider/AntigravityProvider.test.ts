@@ -140,6 +140,8 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly enabled?: boolean;
     readonly safe?: boolean;
     readonly rememberedRuntimeModes?: ReadonlyArray<RuntimeMode>;
+    readonly usageAccess?: Effect.Effect<boolean>;
+    readonly probeUsage?: () => Effect.Effect<NonNullable<ServerProvider["usageLimits"]>>;
   } = {},
 ) {
   const savedRuntimeModes = yield* Ref.make<ReadonlyArray<ReadonlyArray<RuntimeMode>>>([]);
@@ -154,6 +156,8 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     decodeSettings({ enabled: options.enabled ?? true, customModels: ["do-not-seed-me"] }),
     {
       stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
+      ...(options.probeUsage ? { probeUsage: options.probeUsage } : {}),
+      ...(options.usageAccess ? { usageAccess: options.usageAccess } : {}),
       ...(options.auth ? { auth: options.auth } : {}),
       ...(options.rememberedRuntimeModes
         ? { rememberedRuntimeModes: options.rememberedRuntimeModes }
@@ -198,6 +202,75 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
 });
 
 describe("Antigravity model catalog", () => {
+  it.effect(
+    "publishes account limits after sign-in, preserves good data on failure, and clears it on access revocation",
+    () =>
+      Effect.gen(function* () {
+        const allowed = yield* Ref.make(true);
+        const calls = yield* Ref.make(0);
+        const good = {
+          checkedAt: "2026-12-03T00:00:00.000Z",
+          windows: [
+            { id: "gemini-5h", kind: "session" as const, label: "Gemini · 5h", usedPercent: 25 },
+          ],
+        };
+        const report = yield* Ref.make<NonNullable<ServerProvider["usageLimits"]>>(good);
+        const h = yield* makeHarness({
+          usageAccess: Ref.get(allowed),
+          probeUsage: () => Ref.update(calls, (n) => n + 1).pipe(Effect.andThen(Ref.get(report))),
+        });
+        yield* h.initialize;
+        const published = yield* h.nextPublish((s) => s.usageLimits?.windows.length === 1);
+        yield* h.provider.onSessionStarted(started);
+        expect((yield* published)?.usageLimits).toEqual(good);
+        expect((yield* h.provider.snapshotForCwd("/project")).usageLimits).toEqual(good);
+        yield* Ref.set(report, {
+          checkedAt: good.checkedAt,
+          windows: [],
+          unavailable: { reason: "probeFailed" },
+        });
+        yield* h.provider.snapshot.refreshUsage;
+        expect((yield* h.provider.snapshot.getSnapshot).usageLimits).toEqual(good);
+        const reads = yield* Ref.get(calls);
+        yield* Ref.set(allowed, false);
+        yield* h.provider.snapshot.refreshUsage;
+        expect((yield* h.provider.snapshot.getSnapshot).usageLimits).toMatchObject({
+          windows: [],
+          needsUsageAccess: true,
+        });
+        expect(yield* Ref.get(calls)).toBe(reads);
+        yield* h.provider.onSignedOut;
+        expect((yield* h.provider.snapshot.getSnapshot).usageLimits).toBeUndefined();
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["sign-out", "revocation"] as const)(
+    "discards an in-flight quota response after %s",
+    (change) =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const finished = yield* Deferred.make<void>();
+        const allowed = yield* Ref.make(true);
+        const h = yield* makeHarness({
+          usageAccess: Ref.get(allowed),
+          probeUsage: () =>
+            Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(finished)),
+              Effect.as({ checkedAt: "2026-12-03T00:00:00.000Z", windows: [] }),
+            ),
+        });
+        yield* h.initialize;
+        const pending = yield* h.provider.snapshot.refreshUsage.pipe(Effect.forkChild);
+        yield* Deferred.await(entered);
+        if (change === "sign-out") yield* h.provider.onSignedOut;
+        else yield* Ref.set(allowed, false);
+        yield* Deferred.succeed(finished, undefined);
+        yield* Fiber.join(pending);
+        const limits = (yield* h.provider.snapshot.getSnapshot).usageLimits;
+        if (change === "sign-out") expect(limits).toBeUndefined();
+        else expect(limits).toMatchObject({ needsUsageAccess: true, windows: [] });
+      }).pipe(Effect.provide(layerTest)),
+  );
   it("uses legacy session models only when model config is absent", () => {
     const fromLegacy = buildAntigravityModelsFromSession({
       models: sessionSetupResult.models,

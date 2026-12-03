@@ -37,6 +37,7 @@ import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPa
 import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { ShellCommandBlock } from "./ShellCommandBlock";
+import { TaskStatusIcon } from "./ActivityIcons";
 import type { TurnItemSource } from "./timelineRowContext";
 import { fileChangeInspectorPaths, fileSearchInspectorShowsPattern } from "./V2ItemInspector.logic";
 
@@ -488,14 +489,40 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
       {item.type === "system_notice" ? <StructuredValue value={item.message} /> : null}
       {item.type === "error" ? <StructuredValue value={item.failure.message} /> : null}
       {item.type === "todo_list" ? (
-        <StructuredValue
-          value={item.steps
-            .map(
-              (step) =>
-                `${step.status === "completed" ? "✓" : step.status === "running" ? "◉" : "○"} ${step.text}`,
-            )
-            .join("\n")}
-        />
+        <ul
+          data-v2-todo-list
+          className="flex max-h-80 flex-col gap-1 overflow-auto py-0.5 text-xs select-text"
+        >
+          {item.steps.map((step) => (
+            <li key={step.id} className="flex min-w-0 items-start gap-2">
+              <span
+                aria-hidden
+                className={cn(
+                  "flex h-4 shrink-0 items-center [&>svg]:size-3.5",
+                  step.status === "completed"
+                    ? "text-primary/75"
+                    : step.status === "running"
+                      ? "text-primary"
+                      : "text-primary/42",
+                )}
+              >
+                <TaskStatusIcon status={step.status} />
+              </span>
+              <span
+                className={cn(
+                  "min-w-0 flex-1 leading-relaxed wrap-anywhere",
+                  step.status === "completed"
+                    ? "text-muted-foreground/70"
+                    : step.status === "running"
+                      ? "text-foreground/90"
+                      : "text-muted-foreground",
+                )}
+              >
+                {step.text}
+              </span>
+            </li>
+          ))}
+        </ul>
       ) : null}
     </div>
   );

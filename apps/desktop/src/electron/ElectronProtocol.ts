@@ -207,7 +207,7 @@ const proxyRequest = Effect.fn("desktop.protocol.proxyRequest")(function* (
 
 const serveDesktopAsset = Effect.fnUntraced(function* (
   request: Request,
-  assetDirectory: string,
+  root: string,
   contentSecurityPolicy: string,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -222,21 +222,35 @@ const serveDesktopAsset = Effect.fnUntraced(function* (
   if (pathname === null || pathname.includes("\0")) {
     return new Response(null, { status: 400, headers: cspHeaders });
   }
-  const root = path.resolve(assetDirectory);
   const assetPath = path.resolve(root, `.${pathname}`);
   if (assetPath !== root && !assetPath.startsWith(root + path.sep)) {
     return new Response(null, { status: 404, headers: cspHeaders });
   }
-  const stat = yield* fileSystem.stat(assetPath).pipe(Effect.orElseSucceed(() => null));
+  const hasExtension = path.extname(assetPath) !== "";
   let filePath = assetPath;
-  if (stat?.type !== "File") {
-    const wantsHtml = request.headers.get("accept")?.includes("text/html") ?? false;
-    if (path.extname(assetPath) !== "" && !wantsHtml) {
-      return new Response(null, { status: 404, headers: cspHeaders });
+  let contents: Uint8Array | null = null;
+  if (request.method === "GET" && pathname !== "/" && hasExtension) {
+    // Fast path for static assets: read directly without a redundant stat round-trip.
+    contents = yield* fileSystem.readFile(assetPath).pipe(Effect.orElseSucceed(() => null));
+    if (contents === null) {
+      const wantsHtml = request.headers.get("accept")?.includes("text/html") ?? false;
+      if (!wantsHtml) {
+        return new Response(null, { status: 404, headers: cspHeaders });
+      }
+      filePath = path.join(root, "index.html");
+      contents = yield* fileSystem.readFile(filePath).pipe(Effect.orElseSucceed(() => null));
     }
-    filePath = path.join(root, "index.html");
+  } else {
+    const stat = yield* fileSystem.stat(assetPath).pipe(Effect.orElseSucceed(() => null));
+    if (stat?.type !== "File") {
+      const wantsHtml = request.headers.get("accept")?.includes("text/html") ?? false;
+      if (hasExtension && !wantsHtml) {
+        return new Response(null, { status: 404, headers: cspHeaders });
+      }
+      filePath = path.join(root, "index.html");
+    }
+    contents = yield* fileSystem.readFile(filePath).pipe(Effect.orElseSucceed(() => null));
   }
-  const contents = yield* fileSystem.readFile(filePath).pipe(Effect.orElseSucceed(() => null));
   if (contents === null) return new Response(null, { status: 404, headers: cspHeaders });
   const body =
     request.method === "HEAD"
@@ -253,6 +267,7 @@ const serveDesktopAsset = Effect.fnUntraced(function* (
 /** @public */
 export const make = Effect.gen(function* () {
   const registered = yield* Ref.make(false);
+  const path = yield* Path.Path;
   const context = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   const runPromise = Effect.runPromiseWith(context);
 
@@ -261,24 +276,26 @@ export const make = Effect.gen(function* () {
       if (yield* Ref.get(registered)) return;
 
       const contentSecurityPolicy = makeDesktopContentSecurityPolicy(input);
-
-      yield* Effect.acquireRelease(
-        Effect.try({
-          try: () => {
-            Electron.protocol.handle(input.scheme, async (request) => {
-              if ("assetDirectory" in input) {
-                return runPromise(
-                  serveDesktopAsset(request, input.assetDirectory, contentSecurityPolicy),
-                );
-              }
-              return runPromise(
+      const handler: (request: Request) => Promise<Response> =
+        "assetDirectory" in input
+          ? (() => {
+              const assetRoot = path.resolve(input.assetDirectory);
+              return (request) =>
+                runPromise(serveDesktopAsset(request, assetRoot, contentSecurityPolicy));
+            })()
+          : (request) =>
+              runPromise(
                 proxyRequest(request, input.targetOrigin, contentSecurityPolicy).pipe(
                   Effect.catchTags({
                     ElectronProtocolFetchError: (error) => Effect.die(error.cause),
                   }),
                 ),
               );
-            });
+
+      yield* Effect.acquireRelease(
+        Effect.try({
+          try: () => {
+            Electron.protocol.handle(input.scheme, handler);
           },
           catch: (cause) => new ElectronProtocolRegistrationError({ scheme: input.scheme, cause }),
         }).pipe(Effect.andThen(Ref.set(registered, true))),

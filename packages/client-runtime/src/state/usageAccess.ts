@@ -81,7 +81,10 @@ export function usageAccessReadsLabel(driver: string, resolve: MFunctionType = m
     case "opencode":
       return resolve(msg("Usage database and Go key"));
     case "antigravity":
-      return resolve(msg("Conversation history"));
+      return resolve(msg("Conversation history and account quota"));
+    case "fx":
+    case "kiro":
+      return resolve(msg("Account quota reported by the CLI"));
     case "cursor":
       return resolve(msg("Account usage from Cursor"));
     default:

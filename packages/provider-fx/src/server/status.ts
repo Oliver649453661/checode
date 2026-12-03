@@ -4,6 +4,8 @@ import {
   type ServerProviderSubProvider,
 } from "@cheche/contracts";
 import type { FxSettings } from "../settings.ts";
+import { fxUsageLimits } from "./usageLimits.ts";
+import { makeUnavailableUsageLimits } from "@cheche/provider-core/server/usageLimits";
 import { createModelCapabilities } from "@cheche/shared/model";
 import { resolveSpawnCommand } from "@cheche/shared/shell";
 import * as DateTime from "effect/DateTime";
@@ -215,6 +217,27 @@ function fxAuth(auth: string | undefined): ServerProviderAuth {
     ? { status: "unauthenticated" }
     : { status: "authenticated", label: method };
 }
+
+export const readFxAccountUsage = Effect.fn("FxProvider.readAccountUsage")(function* (
+  settings: FxSettings,
+  environment: NodeJS.ProcessEnv,
+) {
+  const checkedAt = DateTime.formatIso(yield* DateTime.now);
+  return yield* runFxCli(
+    settings,
+    ["usage", "--period", "today", "--json"],
+    providerProbeEnvironment(environment),
+  ).pipe(
+    Effect.map((result) => {
+      const limits = fxUsageLimits(result.stdout, checkedAt);
+      return result.code === 0 || limits.unavailable
+        ? limits
+        : makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
+    }),
+    Effect.timeout("20 seconds"),
+    Effect.orElseSucceed(() => makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" })),
+  );
+});
 
 const fxStatusBackend = (modelSource: string | undefined) => {
   const source = nonEmptyTrimmed(modelSource);

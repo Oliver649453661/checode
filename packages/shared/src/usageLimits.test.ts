@@ -1913,6 +1913,52 @@ describe("external usage settings", () => {
     expect(collectLimitNotices(presentations)).toEqual([]);
   });
 
+  it("names connected CLIs that have not supplied a quota without making up a balance", () => {
+    const kiro = provider({ driver: ProviderDriverKind.make("kiro"), displayName: "Kiro Work" });
+    const pi = provider({ driver: ProviderDriverKind.make("pi"), displayName: "Pi" });
+    const presentations = new Map([
+      [
+        EnvironmentId.make("a"),
+        {
+          entry: { target: { label: "Desktop" } },
+          serverConfig: {
+            providers: [
+              kiro,
+              pi,
+              { ...pi, displayName: "Uninstalled", installed: false },
+              { ...pi, displayName: "Signed out", auth: { status: "unauthenticated" as const } },
+            ],
+          },
+        },
+      ],
+    ]);
+    expect(collectLimitAccounts(presentations)).toEqual([]);
+    expect(collectLimitNotices(presentations)).toEqual([
+      "Kiro Work: Open /usage in Kiro CLI to view this account's credits.",
+      "Pi: No account quota has been reported by this CLI.",
+    ]);
+  });
+
+  it("does not apply an fx backend's exhausted allowance to a different backend", () => {
+    const fx = provider({
+      driver: ProviderDriverKind.make("fx"),
+      usageLimits: {
+        checkedAt: "2026-12-03T00:00:00Z",
+        windows: [
+          {
+            id: "codex:primary",
+            kind: "session",
+            label: "Codex",
+            usedPercent: 100,
+            providerIds: ["codex"],
+          },
+        ],
+      },
+    });
+    expect(exhaustedUsageWindow(fx, 0, "codex:gpt-test")?.usedPercent).toBe(100);
+    expect(exhaustedUsageWindow(fx, 0, "grok:grok-test")).toBeUndefined();
+  });
+
   it("shows a notice once when environments with one label report the same failure", () => {
     const failing = provider({
       usageLimits: {

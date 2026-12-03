@@ -11,6 +11,7 @@ import {
   TurnItemId,
   type ClientSettings,
   type OrchestrationGetTurnDiffResult,
+  type OrchestrationGetThreadChangesResult,
   type ReviewBranchCommitsResult,
   type ReviewDiffPreviewResult,
   type ReviewDiffPreviewSource,
@@ -40,6 +41,8 @@ const state = vi.hoisted(() => ({
     repositoryIdentity: null as { rootPath: string } | null,
   },
   toolCallItem: null as unknown,
+  threadChanges: null as unknown as ResultAtom<OrchestrationGetThreadChangesResult>,
+  changeProjection: null as unknown,
   config: null as unknown as Atom.Atom<null>,
   status: null as unknown as ResultAtom<VcsStatusResult>,
   localRefs: null as unknown as ResultAtom<VcsListRefsResult>,
@@ -51,6 +54,9 @@ const state = vi.hoisted(() => ({
 
 vi.mock("~/state/server", () => ({
   serverEnvironment: { configValueAtom: () => state.config },
+}));
+vi.mock("~/state/orchestration", () => ({
+  orchestrationEnvironment: { threadChanges: () => state.threadChanges },
 }));
 vi.mock("~/state/review", () => ({
   reviewEnvironment: {
@@ -69,11 +75,12 @@ vi.mock("~/state/vcs", () => ({
   },
 }));
 vi.mock("~/state/entities", () => ({
+  useServerConfigs: () => new Map(),
   useQuietThreadShell: () => state.thread,
   useProject: () => state.project,
   useThreadCheckpointSummaries: () => state.checkpoints,
   useQuietThreadVisibleTurnItems: () => [],
-  useQuietThreadProjection: () => null,
+  useQuietThreadProjection: () => state.changeProjection,
 }));
 vi.mock("~/state/filesystem", () => ({
   useFilesystemReadAccess: () => ({ canReadFiles: true, isPending: false, error: null }),
@@ -116,6 +123,7 @@ vi.mock("./diffs/DiffFileTree", () => ({ DiffFileTree: () => null }));
 vi.mock("./DiffFilePathCopyButton", () => ({ DiffFilePathCopyButton: () => null }));
 
 import DiffPanel from "./DiffPanel";
+import { ThreadChangesRow } from "./chat/ThreadChanges";
 import { useDiffPanelSessionStore, useDiffPanelStore } from "~/diffPanelStore";
 import { selectThreadRightPanelState, useRightPanelStore } from "~/rightPanelStore";
 
@@ -153,6 +161,7 @@ function setup(failedBaseRef: string | null) {
     useRightPanelStore.setState({ byThreadKey: {}, threadPanelVisibilityByThreadKey: {} });
   };
   reset();
+  state.changeProjection = null;
   state.diffFilesCollapsed = false;
   state.project = { workspaceRoot: "/project", repositoryIdentity: null };
   state.toolCallItem = null;
@@ -532,6 +541,96 @@ it.each([
   await expect
     .element(screen.getByRole("button", { name: `Collapse ${name}`, exact: true }))
     .toHaveAttribute("aria-expanded", "true");
+});
+
+it("refreshes the sidebar totals when an external edit settles before the turn checkpoint", async () => {
+  using context = setup("main");
+  let additions = 0;
+  state.threadChanges = Atom.make(() =>
+    AsyncResult.success({
+      additions,
+      deletions: 0,
+      fileCount: additions ? 1 : 0,
+      entryCount: additions ? 1 : 0,
+      incomplete: false,
+      breakdown: null,
+      entries: [],
+    }),
+  );
+  const view = () => (
+    <RegistryContext.Provider value={context.registry}>
+      <ThreadChangesRow threadRef={context.threadRef} onOpen={() => {}} />
+    </RegistryContext.Provider>
+  );
+  await using screen = await render(view());
+  await expect.element(screen.getByLabelText("0 additions, 0 deletions")).toBeVisible();
+  additions = 7;
+  state.changeProjection = {
+    projection: {
+      turnItems: [
+        {
+          type: "file_change",
+          status: "completed",
+          id: "external",
+          updatedAt: DateTime.makeUnsafe("2026-12-03T10:00:00Z"),
+        },
+      ],
+      checkpoints: [],
+      runs: [],
+    },
+  };
+  await screen.rerender(view());
+  await expect.element(screen.getByLabelText("7 additions, 0 deletions")).toBeVisible();
+});
+
+it("opens recorded changes across drives from a plain folder and drills into the edit", async () => {
+  using context = setup("main");
+  const status = AsyncResult.getOrThrow(context.registry.get(state.status));
+  state.status = Atom.make(AsyncResult.success({ ...status, isRepo: false }));
+  const path = "F:\\che\\a.ts";
+  const itemId = TurnItemId.make("outside-edit");
+  const result: OrchestrationGetThreadChangesResult = {
+    additions: 2,
+    deletions: 1,
+    fileCount: 1,
+    entryCount: 1,
+    incomplete: false,
+    breakdown: null,
+    entries: [
+      {
+        path,
+        additions: 2,
+        deletions: 1,
+        runId: RunId.make("earlier"),
+        turn: 1,
+        source: { kind: "tool", itemId, revision: "1" },
+      },
+    ],
+  };
+  state.threadChanges = Atom.make(AsyncResult.success(result));
+  state.toolCallItem = {
+    type: "file_change",
+    fileName: path,
+    diffStr: "@@ -1 +1,2 @@\n-old\n+new\n+line\n",
+  };
+  await using screen = await render(
+    <RegistryContext.Provider value={context.registry}>
+      <ThreadChangesRow
+        threadRef={context.threadRef}
+        onOpen={() => useDiffPanelStore.getState().selectThreadChanges(context.threadRef)}
+      />
+      <DiffPanel composerDraftTarget={context.threadRef} workspaceMutationId={null} visible />
+    </RegistryContext.Provider>,
+  );
+  await userEvent.click(screen.getByRole("button", { name: /Changes This thread/ }));
+  await expect
+    .element(screen.getByRole("button", { name: "Diff scope: This thread" }))
+    .toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: /F:\\che\\a\.ts/ }));
+  await expect.element(screen.getByRole("button", { name: "Diff scope: Tool call" })).toBeVisible();
+  expect(
+    useDiffPanelStore.getState().byThreadKey[scopedThreadKey(context.threadRef)],
+  ).toMatchObject({ kind: "tool-call", itemId });
 });
 
 it("opens a tool call diff expanded and uses the path its agent recorded", async () => {

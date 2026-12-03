@@ -1,15 +1,15 @@
 # Pi
 
-Run your existing [Pi](https://pi.dev) (**0.84.3+**, Node.js **22.19+**) installation in CheCode while keeping Pi's models, auth, extensions, skills, and native session history.
+CheCode runs [Pi](https://pi.dev) **0.84.3+** with its native models, credentials, extensions, skills, and session history.
 
 ## Set up Pi
 
-1. Install Pi on the server machine (via Pi's installer or `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`).
-2. Run `pi` and `/login` in a terminal on the server (over SSH for remote hosts, or set your model provider's API key in the Pi instance's environment variables).
-3. Open **Settings → Providers**, enable **Pi**, and refresh. Set **Binary path** if `pi` isn't on `PATH`.
+1. Open **Settings → Providers → Pi** on the selected environment. Enable Pi and choose **Download & install CLI**. CheCode verifies the SHA-256 digest of the official standalone release and installs it under `<data root>/providers/bin/pi/versions/`. The releases cover Windows, macOS, and Linux on x64 and ARM64.
+2. Set the model provider's API key in the Pi instance's environment, or run the installed executable in a terminal on that machine and use `/login`. Refresh the provider after signing in. Native Windows uses Git Bash for Pi's Bash tool. [Pi on Windows](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/windows.md)
+3. To use an existing Pi, enter its executable under **Binary path**. An explicit path takes precedence over the managed release. CheCode also searches for a local installation when a managed release is absent.
 
 - In **Launch arguments**, `--provider` must be paired with `--model`. Flags that alter Pi's execution mode or session selection are rejected because CheCode manages them.
-- Update installer-managed Pi with `pi update`, or via your package manager (e.g. `nix profile upgrade pi`).
+- Choose **Check & update CLI** for a CheCode-managed release. Use the original installer or package manager for external installations. An environment that mirrors the GitHub release API can set `CHECODE_PI_RELEASE_BASE` to the releases collection URL serving the `latest` JSON document.
 
 ## Features and extensions
 
