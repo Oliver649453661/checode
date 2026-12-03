@@ -21,6 +21,24 @@ import { migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
+const betaTail = [
+  [112, "CleanupAndIndexes"],
+  [113, "TaskFolderAndReceiptIndexes"],
+  [114, "GuestShareImages"],
+] as const;
+
+const seedDesktopBeta = Effect.fnUntraced(function* (head: number) {
+  yield* runMigrations({ toMigrationInclusive: 111 });
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`DROP TABLE orchestration_v2_events`;
+  yield* sql`INSERT INTO orchestration_v2_command_receipts
+    (command_id,thread_id,command_type,accepted_at,result_sequence,status)
+    VALUES ('kept','thread','test','2026-01-01',1,'accepted')`;
+  for (const [id, name] of betaTail) {
+    if (id <= head)
+      yield* sql`INSERT INTO effect_sql_migrations (migration_id,name) VALUES (${id},${name})`;
+  }
+});
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -39,6 +57,86 @@ const v2TableCount = Effect.gen(function* () {
 });
 
 describe("runMigrations", () => {
+  it.effect.each([112, 113, 114])("replays the released desktop Beta tail through %i", (head) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* seedDesktopBeta(head);
+      assert.deepStrictEqual(
+        yield* runMigrations(),
+        migrationManifest.filter(([id]) => id >= 112),
+      );
+      assert.deepStrictEqual(yield* history, migrationManifest);
+      assert.deepStrictEqual(
+        yield* sql`SELECT driver, provider_instance_id FROM orchestration_v2_events`,
+        [],
+      );
+      assert.deepStrictEqual(yield* sql`SELECT command_id FROM orchestration_v2_command_receipts`, [
+        { command_id: "kept" },
+      ]);
+      assert.deepStrictEqual(yield* sql`SELECT project_id FROM layout_command_approvals`, []);
+      assert.deepStrictEqual(
+        yield* sql`SELECT name FROM sqlite_master WHERE name IN ('workflow_runs_skipped','workflow_runs_listed') ORDER BY name`,
+        [{ name: "workflow_runs_listed" }, { name: "workflow_runs_skipped" }],
+      );
+      yield* sql`PRAGMA query_only = ON`;
+      assert.deepStrictEqual(yield* runMigrations(), []);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "rolls back the Beta reconciliation with its ledger and resumes at a requested boundary",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedDesktopBeta(114);
+        const before = yield* history;
+        yield* sql`CREATE INDEX layout_command_approvals ON workflow_runs(started_at)`;
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(runMigrations())));
+        assert.deepStrictEqual(yield* history, before);
+        assert.deepStrictEqual(
+          yield* sql`SELECT name FROM sqlite_master WHERE name = 'orchestration_v2_events'`,
+          [],
+        );
+        yield* sql`DROP INDEX layout_command_approvals`;
+        assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 111 }), []);
+        assert.deepStrictEqual(yield* history, before);
+        assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 112 }), [
+          [112, "LayoutCommandApprovals"],
+        ]);
+        assert.deepStrictEqual(
+          yield* history,
+          migrationManifest.filter(([id]) => id <= 112),
+        );
+        assert.deepStrictEqual(
+          yield* runMigrations(),
+          migrationManifest.filter(([id]) => id > 112),
+        );
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect.each(["gap", "mixed", "later", "earlier"] as const)(
+    "rejects a %s in a desktop Beta history before writing",
+    (fault) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* seedDesktopBeta(114);
+        if (fault === "gap") yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id = 113`;
+        if (fault === "mixed")
+          yield* sql`UPDATE effect_sql_migrations SET name = 'WorkflowSkippedRuns' WHERE migration_id = 113`;
+        if (fault === "later")
+          yield* sql`INSERT INTO effect_sql_migrations (migration_id,name) VALUES (115,'OtherBetaMigration')`;
+        if (fault === "earlier")
+          yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id = 109`;
+        const before = yield* history;
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(runMigrations())));
+        assert.deepStrictEqual(yield* history, before);
+        assert.deepStrictEqual(
+          yield* sql`SELECT name FROM sqlite_master WHERE name = 'orchestration_v2_events'`,
+          [],
+        );
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("refuses to start when another migration took a V2 id", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

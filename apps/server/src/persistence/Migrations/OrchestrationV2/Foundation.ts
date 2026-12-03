@@ -1,22 +1,12 @@
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
+import { addLegacyEventProviderColumns } from "./LegacyEventTables.ts";
 
 // Legacy NOT NULL provider columns remain write-through shadows; V2 reads explicit driver/instance columns.
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
-  yield* sql`ALTER TABLE orchestration_v2_events ADD COLUMN driver TEXT`;
-  yield* sql`ALTER TABLE orchestration_v2_events ADD COLUMN provider_instance_id TEXT`;
-  yield* sql`
-    UPDATE orchestration_v2_events
-    SET
-      driver = COALESCE(json_extract(payload_json, '$.driver'), provider),
-      provider_instance_id = COALESCE(
-        json_extract(payload_json, '$.providerInstanceId'),
-        provider
-      )
-  `;
-  yield* sql`CREATE INDEX orchestration_v2_events_instance_sequence_idx ON orchestration_v2_events(provider_instance_id, sequence)`;
+  yield* addLegacyEventProviderColumns(sql);
 
   yield* sql`ALTER TABLE orchestration_v2_projection_threads ADD COLUMN provider_instance_id TEXT`;
   yield* sql`

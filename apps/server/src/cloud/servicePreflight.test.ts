@@ -98,6 +98,32 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
           .status,
       ).toBe("ready");
 
+      const betaPath = path.join(path.dirname(databasePath), "desktop-beta.sqlite");
+      const beta = new NodeSqlite.DatabaseSync(betaPath);
+      try {
+        beta.exec(
+          "CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT)",
+        );
+        const record = beta.prepare("INSERT INTO effect_sql_migrations VALUES (?, ?)");
+        for (const [id, name] of migrationManifest) if (id <= 111) record.run(id, name);
+        record.run(112, "CleanupAndIndexes");
+        record.run(113, "TaskFolderAndReceiptIndexes");
+        record.run(114, "GuestShareImages");
+        const status = () =>
+          runServicePreflight({
+            databasePath: betaPath,
+            launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+          }).status;
+        expect(status()).toBe("ready");
+        expect(
+          beta.prepare("SELECT name FROM effect_sql_migrations WHERE migration_id=114").get()?.name,
+        ).toBe("GuestShareImages");
+        record.run(115, "UnknownBetaMigration");
+        expect(status()).toBe("blocked");
+      } finally {
+        beta.close();
+      }
+
       const newerId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
       insert.run(newerId, "FromNightly");
       db.close();

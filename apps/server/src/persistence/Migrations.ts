@@ -10,6 +10,11 @@ import {
   DATABASE_MIGRATIONS_STARTED_MESSAGE,
 } from "@cheche/shared/databaseMigrationLog";
 import { reconcileV2PreviewMigration } from "./reconcileV2PreviewMigration.ts";
+import {
+  desktopBetaBaseHistory,
+  FIRST_DESKTOP_BETA_MIGRATION,
+  restoreDesktopBetaSchema,
+} from "./reconcileDesktopBetaMigrations.ts";
 
 import Migration0001 from "./Migrations/001_OrchestrationEvents.ts";
 import Migration0002 from "./Migrations/002_OrchestrationCommandReceipts.ts";
@@ -295,29 +300,50 @@ export function skippedV2Migrations(
   });
 }
 
-// Migrators skip ids up to the highest recorded; reject collisions that would skip V2 schema.
-const assertV2MigrationsCanRun = Effect.fn("assertV2MigrationsCanRun")(function* (
+type MigrationRow = { readonly id: number; readonly name: string };
+
+const checkV2History = (history: ReadonlyArray<MigrationRow>, throughId?: number) => {
+  const skipped = skippedV2Migrations(history, throughId);
+  if (!skipped.length) return Effect.void;
+  const latestRecordedId = Math.max(...history.map((row) => row.id));
+  return Effect.fail(
+    new Migrator.MigrationError({
+      kind: "BadState",
+      message: `This database's migration history would skip required schema migrations: ${skipped.join(", ")}. The migrator skips every id up to the highest recorded id (${latestRecordedId}), regardless of name. It was probably written by a different build. Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
+    }),
+  );
+};
+
+const prepareV2MigrationHistory = Effect.fn("prepareV2MigrationHistory")(function* (
   throughId?: number,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const tables = yield* sql`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
   `;
-  if (tables.length === 0) return;
-  const recorded = yield* sql<{
-    readonly migration_id: number;
-    readonly name: string;
-  }>`SELECT migration_id, name FROM effect_sql_migrations`;
-  const skipped = skippedV2Migrations(
-    recorded.map((row) => ({ id: row.migration_id, name: row.name })),
-    throughId,
+  if (tables.length === 0) return [];
+  const readHistory = sql<MigrationRow>`SELECT migration_id AS id, name FROM effect_sql_migrations`;
+  const recorded = yield* readHistory;
+  if (
+    (throughId !== undefined && throughId < FIRST_DESKTOP_BETA_MIGRATION) ||
+    !desktopBetaBaseHistory(recorded)
+  ) {
+    yield* checkV2History(recorded, throughId);
+    return [];
+  }
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      // Recheck under the SQLite writer lock. A second starter may already have reconciled the ledger.
+      const locked = yield* readHistory;
+      const base = desktopBetaBaseHistory(locked);
+      yield* checkV2History(base ?? locked, throughId);
+      if (!base) return [];
+      yield* restoreDesktopBetaSchema();
+      const betaHead = Math.max(...locked.map((row) => row.id));
+      yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id BETWEEN ${FIRST_DESKTOP_BETA_MIGRATION} AND ${betaHead}`;
+      return yield* run({ loader: makeMigrationLoader(Math.min(throughId ?? betaHead, betaHead)) });
+    }),
   );
-  const latestRecordedId = Math.max(0, ...recorded.map((row) => row.migration_id));
-  if (skipped.length === 0) return;
-  return yield* new Migrator.MigrationError({
-    kind: "BadState",
-    message: `This database's migration history would skip required schema migrations: ${skipped.join(", ")}. The migrator skips every id up to the highest recorded id (${latestRecordedId}), regardless of name. It was probably written by a different build. Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
-  });
 });
 
 const latestMigrationId = Math.max(...migrationEntries.map(([id]) => id));
@@ -356,9 +382,7 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
     toMigrationInclusive === undefined || toMigrationInclusive >= FIRST_V2_MIGRATION_ID;
   // The reconcile takes the write lock; CLI startup must not contend with the server for a no-op.
   const previewMigrations = includesV2 && hasPending ? yield* reconcileV2PreviewMigration() : [];
-  if (includesV2) {
-    yield* assertV2MigrationsCanRun(toMigrationInclusive);
-  }
+  const betaMigrations = includesV2 ? yield* prepareV2MigrationHistory(toMigrationInclusive) : [];
   const sql = yield* SqlClient.SqlClient;
   const ledger = yield* sql`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
@@ -376,7 +400,10 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   );
   // One transaction per migration: an index build on a large database can take minutes, and a
   // restart then resumes after the last finished migration instead of rolling all of them back.
-  const executedMigrations: Array<readonly [id: number, name: string]> = [...previewMigrations];
+  const executedMigrations: Array<readonly [id: number, name: string]> = [
+    ...previewMigrations,
+    ...betaMigrations,
+  ];
   yield* Effect.gen(function* () {
     for (const [index, [id, name]] of pending.entries()) {
       if (Option.isSome(progress)) {

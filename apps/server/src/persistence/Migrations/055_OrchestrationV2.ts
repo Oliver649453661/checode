@@ -5,6 +5,10 @@ import ApplicationEventSequenceIndexes from "./OrchestrationV2/ApplicationEventS
 import ApplicationEventSource from "./OrchestrationV2/ApplicationEventSource.ts";
 import OrchestrationV2EffectCancellation from "./OrchestrationV2/EffectCancellation.ts";
 import OrchestrationV2Foundation from "./OrchestrationV2/Foundation.ts";
+import {
+  createLegacyEvents,
+  createLegacyCommandReceipts,
+} from "./OrchestrationV2/LegacyEventTables.ts";
 import LegacyV1ImportState from "./OrchestrationV2/LegacyV1ImportState.ts";
 import OrchestrationV2ProviderSessionBindings from "./OrchestrationV2/ProviderSessionBindings.ts";
 import OrchestrationV2RecoveryIndexes from "./OrchestrationV2/RecoveryIndexes.ts";
@@ -16,40 +20,8 @@ import OrchestrationV2ThreadLaunchWorkflows from "./OrchestrationV2/ThreadLaunch
 const OrchestrationV2Base = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
-  yield* sql`
-    CREATE TABLE orchestration_v2_events (
-      sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-      event_id TEXT NOT NULL UNIQUE,
-      command_id TEXT,
-      thread_id TEXT NOT NULL,
-      run_id TEXT,
-      node_id TEXT,
-      provider TEXT,
-      raw_event_id TEXT,
-      event_type TEXT NOT NULL,
-      occurred_at TEXT NOT NULL,
-      payload_json TEXT NOT NULL
-    )
-  `;
-  yield* sql`CREATE INDEX orchestration_v2_events_command_idx ON orchestration_v2_events(command_id, sequence)`;
-  yield* sql`CREATE INDEX orchestration_v2_events_thread_sequence_idx ON orchestration_v2_events(thread_id, sequence)`;
-  yield* sql`CREATE INDEX orchestration_v2_events_thread_type_sequence_idx ON orchestration_v2_events(thread_id, event_type, sequence)`;
-  yield* sql`CREATE INDEX orchestration_v2_events_run_sequence_idx ON orchestration_v2_events(run_id, sequence)`;
-  yield* sql`CREATE INDEX orchestration_v2_events_node_sequence_idx ON orchestration_v2_events(node_id, sequence)`;
-  yield* sql`CREATE INDEX orchestration_v2_events_raw_event_idx ON orchestration_v2_events(raw_event_id)`;
-
-  yield* sql`
-    CREATE TABLE orchestration_v2_command_receipts (
-      command_id TEXT PRIMARY KEY,
-      thread_id TEXT NOT NULL,
-      command_type TEXT NOT NULL,
-      accepted_at TEXT NOT NULL,
-      result_sequence INTEGER NOT NULL,
-      status TEXT NOT NULL,
-      error TEXT
-    )
-  `;
-  yield* sql`CREATE INDEX orchestration_v2_command_receipts_thread_sequence_idx ON orchestration_v2_command_receipts(thread_id, result_sequence)`;
+  yield* createLegacyEvents(sql);
+  yield* createLegacyCommandReceipts(sql);
 
   yield* sql`
     CREATE TABLE orchestration_v2_projection_threads (
