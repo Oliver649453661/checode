@@ -118,8 +118,8 @@
 
 !macro customInit
   # Runs in .onInit AFTER initMultiUser, so initMultiUser cannot overwrite our fresh-install `<Drive>:\Checode\app` target.
-  # Sticky `location.json` drives are selected deterministically (createdAt ascending, then drive letter D..Z),
-  # using FreeSpace descending ONLY on initial setup when no sticky DataHome exists yet.
+  # Prefer an existing flat DataHome, then a portable layout provisioned for this account.
+  # Free space only decides between fresh locations.
   StrCpy $cheDefaultDataInstDir ""
   Push $0
   Push $1
@@ -133,7 +133,24 @@
     ${IfNot} ${FileExists} "$2"
       StrCpy $2 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
     ${EndIf}
-    nsExec::ExecToStack /TIMEOUT=${POWERSHELL_TIMEOUT_MS} `"$2" -NoProfile -NonInteractive -C "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $$ErrorActionPreference = 'Stop'; $$fixed = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Where-Object { $$_.DeviceID -match '^[D-Z]:$$' }); $$sticky = @($$fixed | Where-Object { Test-Path ($$_.DeviceID + '\Checode\location.json') } | ForEach-Object { $$ts = [DateTimeOffset]::MaxValue; try { $$m = Get-Content -Raw ($$_.DeviceID + '\Checode\location.json') | ConvertFrom-Json; if ($$m.createdAt) { $$ts = [DateTimeOffset]::Parse([string]$$m.createdAt) } } catch {}; [PSCustomObject]@{ Drive = $$_; CreatedAt = $$ts; Letter = $$_.DeviceID } } | Sort-Object CreatedAt, Letter | Select-Object -First 1); $$pick = if ($$sticky.Count -gt 0) { $$sticky[0].Drive } else { $$fixed | Sort-Object FreeSpace -Descending | Select-Object -First 1 }; if ($$pick) { [Console]::Write($$pick.DeviceID + '\Checode\app') }"`
+    nsExec::ExecToStack /TIMEOUT=${POWERSHELL_TIMEOUT_MS} `"$2" -NoProfile -NonInteractive -C "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $$ErrorActionPreference = 'Stop'; \
+      $$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; \
+      $$choices = foreach ($$d in [IO.DriveInfo]::GetDrives()) { \
+      if ($$d.DriveType -ne 'Fixed' -or $$d.Name -notmatch '^[D-Z]:' -or !$$d.IsReady) { continue }; \
+      $$root = Join-Path $$d.Name 'Checode'; $$flat = Join-Path $$root 'location.json'; $$receipt = Join-Path $$root '.checode-layout'; \
+      $$rank = 2; $$date = [DateTimeOffset]::MaxValue; $$free = 0; \
+      try { if (Test-Path -LiteralPath $$flat -PathType Leaf) { \
+      $$rank = 0; try { $$date = [DateTimeOffset]::Parse((Get-Content -Raw -LiteralPath $$flat | ConvertFrom-Json).createdAt) } catch {} \
+      } elseif (Test-Path -LiteralPath $$receipt) { \
+      $$scope = (Get-Content -Raw -LiteralPath $$receipt).Trim(); $$data = Join-Path $$root 'data'; \
+      $$appScope = Join-Path $$root 'app\checode-install-scope'; if ((Test-Path -LiteralPath $$appScope) -and (Get-Content -Raw -LiteralPath $$appScope).Trim() -cne $$scope) { continue }; \
+      if (!([IO.Directory]::Exists($$data)) -or ([IO.File]::GetAttributes($$data) -band [IO.FileAttributes]::ReparsePoint)) { continue }; \
+      if ($$scope -ceq 'all') { $$profile = Join-Path $$data $$sid; if (!([IO.Directory]::Exists($$profile)) -or ([IO.File]::GetAttributes($$profile) -band [IO.FileAttributes]::ReparsePoint)) { continue } } elseif (!$$scope.StartsWith('user:', [StringComparison]::Ordinal) -or $$scope.Substring(5) -ine $$sid) { continue }; \
+      $$rank = 1 \
+      } else { $$free = $$d.AvailableFreeSpace }; \
+      [PSCustomObject]@{ Rank = $$rank; Created = $$date; Free = $$free; Root = $$root } } catch {} }; \
+      $$pick = $$choices | Sort-Object Rank, Created, @{Expression='Free'; Descending=$$true}, Root | Select-Object -First 1; \
+      if ($$pick) { [Console]::Write((Join-Path $$pick.Root 'app')) }"`
     Pop $0
     Pop $1
     ${If} $0 == 0

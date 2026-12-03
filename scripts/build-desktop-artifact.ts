@@ -3337,6 +3337,11 @@ export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
       executablePath,
       [
         "--no-global-search-paths",
+        "--require",
+        path.join(
+          input.packagedAppDir,
+          "resources/app.asar/apps/desktop/dist-electron/compileCache.cjs",
+        ),
         "--input-type=module",
         "--eval",
         WINDOWS_PRIMARY_FFF_PROBE_SOURCE,
@@ -3350,12 +3355,13 @@ export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
         env: {
           ...probeEnv,
           ELECTRON_RUN_AS_NODE: "1",
+          CHECODE_DATA_HOME: probeRoot,
           NODE_PATH: "",
         },
       },
     ),
     {
-      label: "Windows primary fff native-load probe",
+      label: "Windows desktop bootstrap and primary fff native-load probe",
       verbose: input.verbose,
     },
   ).pipe(

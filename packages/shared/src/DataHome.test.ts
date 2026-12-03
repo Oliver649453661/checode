@@ -1,7 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as HostProcess from "./HostProcess.ts";
 import { afterAll, describe, expect, it } from "@effect/vitest";
 import {
   DataHomeError,
@@ -18,6 +20,8 @@ import {
   resolveWindowsServiceDir,
 } from "./DataHome.ts";
 import { parseCmdShimJsEntry, resolveCliLaunch } from "./SpawnCli.ts";
+import { windowsSystem32Path } from "./windowsSystem.ts";
+import { readWindowsPortableLayout } from "./WindowsPortableLayout.ts";
 
 const sandboxRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "checode-datahome-test-"));
 
@@ -84,6 +88,125 @@ describe("DataHome & Zero-C-Drive routing", () => {
     expect(deriveExeDataRoot("G:\\CloudStream\\Checode\\app", fixed)).toBeUndefined();
   });
 
+  it.skipIf(NodePath.sep !== "\\" || !isNonSystemWindowsDrivePath(sandboxRoot))(
+    "reopens user and machine portable data through both default startup paths",
+    () => {
+      const account = NodeChildProcess.execFileSync(
+        windowsSystem32Path(process.env, "whoami.exe"),
+        ["/user", "/fo", "csv", "/nh"],
+        { encoding: "utf8", windowsHide: true },
+      );
+      const sid = /"(S-1-[\d-]+)"\s*$/i.exec(account)?.[1];
+      expect(sid).toBeDefined();
+      for (const scope of [`user:${sid}`, "all"]) {
+        const installRoot = NodePath.join(sandboxRoot, scope === "all" ? "machine" : "personal");
+        const data =
+          scope === "all"
+            ? NodePath.join(installRoot, "data", sid!)
+            : NodePath.join(installRoot, "data");
+        const exeDir = NodePath.join(installRoot, "app");
+        NodeFS.mkdirSync(exeDir, { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(data, "userdata"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(installRoot, ".checode-layout"), scope);
+        const options = {
+          platform: "win32" as const,
+          env: {},
+          exeDir,
+          homeDirectory: NodePath.join(sandboxRoot, "profile"),
+          locatorFile: NodePath.join(installRoot, "profile", "locator.json"),
+          probeDrives: () => [{ letter: extractWindowsDriveLetter(installRoot)!, freeBytes: 1 }],
+          readLocationMarker: () => undefined,
+        };
+        expect(resolveDefaultCheBaseDir({ ...options, persistMarker: false })).toBe(data);
+        expect(NodeFS.existsSync(options.locatorFile)).toBe(false);
+        expect(resolveDataHome(options).root).toBe(data);
+        expect(JSON.parse(NodeFS.readFileSync(options.locatorFile, "utf8")).root).toBe(data);
+        expect(NodeFS.existsSync(NodePath.join(installRoot, "userdata"))).toBe(false);
+        NodeFS.writeFileSync(NodePath.join(installRoot, ".checode-layout"), "user:S-1-5-1");
+        expect(() => resolveDefaultCheBaseDir(options)).toThrow(/another Windows account/);
+        expect(() => resolveDataHome(options)).toThrow(/another Windows account/);
+        const otherHome = NodePath.join(installRoot, "restored-copy");
+        NodeFS.mkdirSync(otherHome);
+        NodeFS.writeFileSync(
+          options.locatorFile,
+          JSON.stringify({ schemaVersion: 1, root: otherHome }),
+        );
+        expect(resolveDefaultCheBaseDir({ ...options, persistMarker: false })).toBe(otherHome);
+      }
+    },
+  );
+
+  it("respects portable scope receipts and requires provisioned directories", () => {
+    const root = NodePath.join(sandboxRoot, "portable-scope");
+    const app = NodePath.join(root, "app");
+    const data = NodePath.join(root, "data");
+    const receipt = NodePath.join(root, ".checode-layout");
+    const sid = "S-1-5-21-1-2-3-1001";
+    const inspect = () => readWindowsPortableLayout(root, () => sid);
+    NodeFS.mkdirSync(app, { recursive: true });
+    expect(inspect()).toBeUndefined();
+    NodeFS.writeFileSync(receipt, "broken");
+    expect(inspect()).toMatchObject({ error: expect.stringMatching(/invalid/i) });
+    NodeFS.writeFileSync(receipt, "user:S-1-5-21-1-2-3-1002");
+    expect(inspect()).toMatchObject({ error: expect.stringMatching(/another Windows account/) });
+    NodeFS.writeFileSync(receipt, "all");
+    expect(inspect()).toMatchObject({ error: expect.stringMatching(/missing or linked/) });
+    NodeFS.mkdirSync(data);
+    expect(inspect()).toMatchObject({ error: expect.stringMatching(/missing or linked/) });
+    const external = NodePath.join(root, "external");
+    const account = NodePath.join(data, sid);
+    NodeFS.mkdirSync(external);
+    NodeFS.symlinkSync(external, account, "junction");
+    expect(inspect()).toMatchObject({ error: expect.stringMatching(/missing or linked/) });
+    NodeFS.unlinkSync(account);
+    NodeFS.mkdirSync(account);
+    expect(inspect()).toEqual({ dataRoot: account });
+    NodeFS.writeFileSync(NodePath.join(app, "checode-install-scope"), `user:${sid}`);
+    expect(inspect()).toMatchObject({ error: expect.stringMatching(/disagree/) });
+  });
+
+  it("prefers an existing flat binding and skips other accounts during standalone drive discovery", () => {
+    const opts = {
+      platform: "win32" as const,
+      env: {},
+      homeDirectory: "C:\\Users\\Fixture",
+      exeDir: "C:\\tools",
+      probeDrives: () => [
+        { letter: "D", freeBytes: 1000 },
+        { letter: "E", freeBytes: 20 },
+      ],
+      readLocationMarker: () => undefined,
+      isDriveMounted: () => true,
+      persistMarker: false,
+      readPortableLayout: (root: string) =>
+        root.startsWith("D:") ? { error: "Other account" } : { dataRoot: "E:\\Checode\\data" },
+    };
+    expect(resolveDefaultCheBaseDir(opts)).toBe("E:\\Checode\\data");
+    expect(
+      resolveDefaultCheBaseDir({
+        ...opts,
+        readLocationMarker: (letter) => (letter === "D" ? {} : undefined),
+      }),
+    ).toBe("D:\\Checode");
+    expect(() => resolveDefaultCheBaseDir({ ...opts, exeDir: "D:\\Checode\\app" })).toThrow(
+      "Other account",
+    );
+    expect(
+      resolveDefaultCheBaseDir({
+        ...opts,
+        readPortableLayout: (root) =>
+          root.startsWith("D:") ? { error: "Other account" } : undefined,
+      }),
+    ).toBe("E:\\Checode");
+    expect(
+      resolveDefaultCheBaseDir({
+        ...opts,
+        env: { CHECODE_DATA_HOME: "F:\\explicit" },
+        isDriveMounted: () => true,
+      }),
+    ).toBe("F:\\explicit");
+  });
+
   it("auto-selects largest non-C fixed data drive on Windows when home is on C: and routes ~/.che to it", () => {
     const baseDir = resolveDefaultCheBaseDir({
       homeDirectory: "C:\\Users\\Alice",
@@ -95,6 +218,7 @@ describe("DataHome & Zero-C-Drive routing", () => {
         { letter: "E", freeBytes: 240 * 1024 * 1024 * 1024 },
       ],
       readLocationMarker: () => undefined,
+      readPortableLayout: () => undefined,
       isDriveMounted: () => true,
       persistMarker: false,
     });
@@ -198,32 +322,31 @@ describe("DataHome & Zero-C-Drive routing", () => {
   });
 
   // A real Windows data-home fixture must live on a non-system drive.
-  it.runIf(NodeOS.platform() === "win32" && isNonSystemWindowsDrivePath(sandboxRoot))(
-    "honors the saved root during read-only startup",
-    () => {
-      const homeDirectory = NodePath.join(sandboxRoot, "startup-profile");
-      const locatorFile = NodePath.join(homeDirectory, ".che", "locator.json");
-      const savedRoot = NodePath.join(sandboxRoot, "saved-root");
-      NodeFS.mkdirSync(savedRoot);
-      NodeFS.mkdirSync(NodePath.dirname(locatorFile), { recursive: true });
-      const record = JSON.stringify({ schemaVersion: 1, root: savedRoot });
-      NodeFS.writeFileSync(locatorFile, record);
-      const options = { homeDirectory, platform: "win32", env: {}, persistMarker: false } as const;
+  it.runIf(
+    HostProcess.Platform.defaultValue() === "win32" && isNonSystemWindowsDrivePath(sandboxRoot),
+  )("honors the saved root during read-only startup", () => {
+    const homeDirectory = NodePath.join(sandboxRoot, "startup-profile");
+    const locatorFile = NodePath.join(homeDirectory, ".che", "locator.json");
+    const savedRoot = NodePath.join(sandboxRoot, "saved-root");
+    NodeFS.mkdirSync(savedRoot);
+    NodeFS.mkdirSync(NodePath.dirname(locatorFile), { recursive: true });
+    const record = JSON.stringify({ schemaVersion: 1, root: savedRoot });
+    NodeFS.writeFileSync(locatorFile, record);
+    const options = { homeDirectory, platform: "win32", env: {}, persistMarker: false } as const;
 
-      expect(resolveDefaultCheBaseDir({ ...options, isDriveMounted: () => true })).toBe(savedRoot);
-      expect(() => resolveDefaultCheBaseDir({ ...options, isDriveMounted: () => false })).toThrow(
-        /offline or disconnected/i,
+    expect(resolveDefaultCheBaseDir({ ...options, isDriveMounted: () => true })).toBe(savedRoot);
+    expect(() => resolveDefaultCheBaseDir({ ...options, isDriveMounted: () => false })).toThrow(
+      /offline or disconnected/i,
+    );
+    expect(NodeFS.readFileSync(locatorFile, "utf8")).toBe(record);
+    NodeFS.renameSync(savedRoot, savedRoot + "-moved");
+    for (const persistMarker of [true, false]) {
+      expect(() => resolveDefaultCheBaseDir({ ...options, persistMarker })).toThrow(
+        /saved.*missing/i,
       );
-      expect(NodeFS.readFileSync(locatorFile, "utf8")).toBe(record);
-      NodeFS.renameSync(savedRoot, savedRoot + "-moved");
-      for (const persistMarker of [true, false]) {
-        expect(() => resolveDefaultCheBaseDir({ ...options, persistMarker })).toThrow(
-          /saved.*missing/i,
-        );
-      }
-      expect(NodeFS.existsSync(savedRoot)).toBe(false);
-    },
-  );
+    }
+    expect(NodeFS.existsSync(savedRoot)).toBe(false);
+  });
 
   it("requires a recorded data directory to exist but allows a new explicit root", () => {
     const parent = NodePath.join(sandboxRoot, "relocation");

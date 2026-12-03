@@ -684,7 +684,7 @@ type MessagesTimelineRowContent =
     };
 
 export interface StableMessagesTimelineRowsState {
-  byId: Map<string, MessagesTimelineRow>;
+  byId: ReadonlyMap<string, number>;
   result: MessagesTimelineRow[];
 }
 
@@ -2751,20 +2751,29 @@ export function computeStableMessagesTimelineRows(
   rows: MessagesTimelineRow[],
   previous: StableMessagesTimelineRowsState,
 ): StableMessagesTimelineRowsState {
-  const next = new Map<string, MessagesTimelineRow>();
-  let anyChanged = rows.length !== previous.byId.size;
-
-  const result = rows.map((row, index) => {
-    const prevRow = previous.byId.get(row.id);
-    const nextRow = prevRow && isRowUnchanged(prevRow, row) ? prevRow : row;
-    next.set(row.id, nextRow);
-    if (!anyChanged && previous.result[index] !== nextRow) {
-      anyChanged = true;
+  let sameOrder = rows.length === previous.result.length;
+  let unchanged = sameOrder;
+  let shared: MessagesTimelineRow[] | undefined;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    const at = previous.result[i];
+    if (row === at) continue;
+    let prior = at;
+    if (at?.id !== row.id) {
+      sameOrder = false;
+      const index = previous.byId.get(row.id);
+      prior = index === undefined ? undefined : previous.result[index];
     }
-    return nextRow;
-  });
-
-  return anyChanged ? { byId: next, result } : previous;
+    const stable = prior && (prior === row || isRowUnchanged(prior, row)) ? prior : row;
+    if (stable !== row) (shared ??= rows.slice())[i] = stable;
+    if (stable !== at) unchanged = false;
+  }
+  if (unchanged) return previous;
+  // Streamed text changes rows in place in the ordering. Only structural edits need a new index.
+  return {
+    byId: sameOrder ? previous.byId : new Map(rows.map((row, i) => [row.id, i])),
+    result: shared ?? rows,
+  };
 }
 
 function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean {

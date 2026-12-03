@@ -30,7 +30,7 @@ It works with Claude Code, Codex, Cursor, OpenCode, Grok Build, Antigravity, Kir
 
 - **Bring your own subscriptions.** CheCode never resells tokens—it drives the agent CLIs and SDKs you are already signed into.
 - **Every agent in one workspace.** Switch models mid-thread or hand off structured context between Claude, Codex, and ACP agents.
-- **Isolated local data home.** Desktop, CLI, background service, and managed providers share one deterministic `DataHome` (`--base-dir` > `CHECODE_DATA_HOME` > `CHECODE_HOME` > `CHE_HOME` > persisted `location.json`) so upgrades and uninstalls never touch your threads or worktrees.
+- **Isolated local data home.** Desktop, CLI, background service, and managed providers share one `DataHome`. An explicit `--base-dir` or home environment setting takes priority over the saved location. On Windows, a legacy portable installation reopens `data` for its owner or `data/<SID>` for the current account in a machine-wide installation.
 - **Direct & self-hosted remote access.** Pair directly over LAN or Tailscale HTTPS with zero cloud account required, or deploy your own optional [Cheche Connect relay](./infra/relay/README.md).
 - **Git worktrees built in.** Run parallel agent threads in isolated branches, inspect inline diffs, and open pull requests.
 - **Opt-in privacy.** Product telemetry and cloud integrations are off by default in clean environments.

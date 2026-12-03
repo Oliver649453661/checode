@@ -3741,6 +3741,33 @@ it.each([
 });
 
 describe("streaming v2 row projection", () => {
+  it("keeps row identity through streaming, insertion and reordering without mutating an earlier projection", () => {
+    const row = (id: string, label: string): MessagesTimelineRow => ({
+      kind: "turn-fold",
+      id,
+      runId: RunId.make(id),
+      createdAt: "2026-01-01T00:00:00Z",
+      label,
+      expanded: false,
+    });
+    const first = row("a", "A");
+    const second = row("b", "B");
+    const start = computeStableMessagesTimelineRows([first, second], {
+      byId: new Map(),
+      result: [],
+    });
+    const updated = row("b", "B updated");
+    const streamed = computeStableMessagesTimelineRows([first, updated], start);
+    expect(streamed.byId).toBe(start.byId);
+    expect(start.result[1]).toBe(second);
+    const reordered = computeStableMessagesTimelineRows(
+      [row("b", "B updated"), row("c", "C"), row("a", "A")],
+      streamed,
+    );
+    expect(reordered.result[0]).toBe(updated);
+    expect(reordered.result[2]).toBe(first);
+    expect(computeStableMessagesTimelineRows([row("a", "A")], reordered).result[0]).toBe(first);
+  });
   function fixture(text = "") {
     const source = makeStreamingTimelineFixture(text);
     const timelineInput = { visibleTurnItems: source.visibleTurnItems, optimisticMessages: [] };

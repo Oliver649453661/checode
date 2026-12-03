@@ -72,9 +72,13 @@ export function useStableRows(
 ): MessagesTimelineRow[] {
   const [state, setState] = useState<{
     readonly identity: string;
-    readonly source: MessagesTimelineRow[] | null;
+    readonly source: MessagesTimelineRow[];
     readonly stable: StableMessagesTimelineRowsState;
-  }>({ identity, source: null, stable: { byId: new Map(), result: [] } });
+  }>(() => ({
+    identity,
+    source: rows,
+    stable: computeStableMessagesTimelineRows(rows, { byId: new Map(), result: [] }),
+  }));
   if (state.identity === identity && state.source === rows) return state.stable.result;
   const stable = computeStableMessagesTimelineRows(
     rows,

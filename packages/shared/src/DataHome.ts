@@ -6,8 +6,20 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { pathForRoot as pathModuleFor } from "./NodePath.ts";
+import {
+  PORTABLE_LAYOUT_RECEIPT,
+  readWindowsPortableLayout,
+  savedPortableLayoutRoot,
+} from "./WindowsPortableLayout.ts";
+import { windowsPowerShellPath } from "./windowsSystem.ts";
 
-export type DataHomeResolvedBy = "env" | "locator" | "sticky" | "exe-drive" | "auto-drive";
+export type DataHomeResolvedBy =
+  | "env"
+  | "locator"
+  | "sticky"
+  | "portable"
+  | "exe-drive"
+  | "auto-drive";
 
 export interface DataHomeLayout {
   readonly root: string;
@@ -174,12 +186,12 @@ function queryFixedDriveLetters(platform: NodeJS.Platform): readonly string[] {
   if (platform !== "win32") return [];
   try {
     const output = NodeChildProcess.execFileSync(
-      "powershell.exe",
+      windowsPowerShellPath(process.env),
       [
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object -ExpandProperty DeviceID",
+        "[IO.DriveInfo]::GetDrives() | Where-Object DriveType -eq Fixed | ForEach-Object { $_.Name[0] }",
       ],
       {
         encoding: "utf8",
@@ -197,8 +209,7 @@ function queryFixedDriveLetters(platform: NodeJS.Platform): readonly string[] {
   }
 }
 
-function listDataDrives(platform: NodeJS.Platform = defaultPlatform()): DriveCandidate[] {
-  const letters = queryFixedDriveLetters(platform);
+function listDataDrives(letters: readonly string[]): DriveCandidate[] {
   const candidates: DriveCandidate[] = [];
   for (const letter of letters) {
     const driveRoot = `${letter}:\\`;
@@ -239,6 +250,14 @@ function checkSavedDataRoot(root: string): void {
       `The saved CheCode data directory ${root} is missing. Restore it or set CHECODE_DATA_HOME to its new location.`,
     );
   }
+  if (pathModuleFor(root) !== NodePath.win32) return;
+  const installRoot = savedPortableLayoutRoot(root);
+  const portable = installRoot === undefined ? undefined : readWindowsPortableLayout(installRoot);
+  if (portable && "error" in portable) throw new DataHomeError(portable.error);
+  if (portable && NodePath.win32.relative(root, portable.dataRoot) !== "")
+    throw new DataHomeError(
+      `The saved CheCode data directory ${root} does not match this installation's Windows account.`,
+    );
 }
 
 function writeDataHomeLocatorBestEffort(locatorFile: string, root: string): void {
@@ -277,7 +296,8 @@ function writeLocationMarkerBestEffort(
   const markerPath = joiner(root, LOCATION_MARKER);
   try {
     if (NodeFS.existsSync(markerPath)) return;
-    if (resolvedBy !== "locator") NodeFS.mkdirSync(root, { recursive: true });
+    if (resolvedBy !== "locator" && resolvedBy !== "portable")
+      NodeFS.mkdirSync(root, { recursive: true });
     const tempMarker = `${markerPath}.${process.pid}.tmp`;
     NodeFS.writeFileSync(
       tempMarker,
@@ -348,7 +368,15 @@ function materialize(
   return layout;
 }
 
-/** `<Drive>:\Checode\app` resolves to `<Drive>:\Checode` so app upgrades never touch `userdata\`. */
+function windowsInstallRoot(exeDir: string | undefined): string | undefined {
+  if (!exeDir) return undefined;
+  const dir = NodePath.win32.resolve(exeDir);
+  return NodePath.win32.basename(dir).toLowerCase() === "app"
+    ? NodePath.win32.dirname(dir)
+    : undefined;
+}
+
+/** The install root is the parent of app/. Older scope receipts identify the profile within that root. */
 export function deriveExeDataRoot(
   exeDir: string,
   fixedLetters?: ReadonlySet<string>,
@@ -358,12 +386,7 @@ export function deriveExeDataRoot(
   if (fixedLetters !== undefined && !fixedLetters.has(letter)) {
     return undefined;
   }
-  const resolvedExe = NodePath.win32.resolve(exeDir);
-  const parent = NodePath.win32.dirname(resolvedExe);
-  if (NodePath.win32.basename(resolvedExe).toLowerCase() === "app") {
-    return parent;
-  }
-  return `${letter}:\\${APP_DIR_NAME}`;
+  return windowsInstallRoot(exeDir) ?? `${letter}:\\${APP_DIR_NAME}`;
 }
 
 function readWindowsLocationMarker(letter: string): LocationMarkerMetadata | undefined {
@@ -389,20 +412,14 @@ function parseCreatedAtEpochMs(marker: LocationMarkerMetadata): number {
  * or `exeDir` so Desktop and standalone CLI never split onto different sticky databases.
  */
 function selectStickyDataDrive(
-  drives: readonly DriveCandidate[],
+  letters: readonly string[],
   readMarker: (letter: string) => LocationMarkerMetadata | undefined = readWindowsLocationMarker,
-): DriveCandidate | undefined {
-  const stickyEntries: Array<{
-    readonly drive: DriveCandidate;
-    readonly createdAtMs: number;
-    readonly letter: string;
-  }> = [];
-  for (const drive of drives) {
-    const letter = drive.letter.toUpperCase();
+): string | undefined {
+  const stickyEntries: Array<{ readonly letter: string; readonly createdAtMs: number }> = [];
+  for (const letter of letters) {
     const marker = readMarker(letter);
     if (marker !== undefined) {
       stickyEntries.push({
-        drive: { ...drive, letter },
         createdAtMs: parseCreatedAtEpochMs(marker),
         letter,
       });
@@ -414,7 +431,7 @@ function selectStickyDataDrive(
       ? a.createdAtMs - b.createdAtMs
       : a.letter.localeCompare(b.letter, "en"),
   );
-  return stickyEntries[0]!.drive;
+  return stickyEntries[0]!.letter;
 }
 
 interface DriveDiscoveryOptions {
@@ -424,7 +441,11 @@ interface DriveDiscoveryOptions {
   readonly readLocationMarker?:
     | ((letter: string) => LocationMarkerMetadata | undefined)
     | undefined;
+  readonly readPortableLayout?: typeof readWindowsPortableLayout | undefined;
 }
+
+const usesHostDrives = (options?: DriveDiscoveryOptions) =>
+  !options?.probeDrives && !options?.readLocationMarker && !options?.readPortableLayout;
 
 function dataHomeLocator(
   options: DriveDiscoveryOptions | undefined,
@@ -433,12 +454,7 @@ function dataHomeLocator(
   join: (first: string, ...parts: string[]) => string = NodePath.win32.join,
 ): string | undefined {
   if (options?.locatorFile !== undefined) return options.locatorFile;
-  if (
-    platform !== "win32" ||
-    defaultPlatform() !== "win32" ||
-    options?.probeDrives ||
-    options?.readLocationMarker
-  )
+  if (platform !== "win32" || defaultPlatform() !== "win32" || !usesHostDrives(options))
     return undefined;
   return join(homeDirectory, ".che", LOCATOR_FILENAME);
 }
@@ -449,18 +465,43 @@ function discoverDataHome(
   platform: NodeJS.Platform,
   options: DriveDiscoveryOptions,
 ): DiscoveredDataHome {
-  const drives = (options.probeDrives?.() ?? listDataDrives(platform)).filter(
-    (drive) => !FORBIDDEN_LETTERS.has(drive.letter.toUpperCase()),
-  );
-  const sticky = selectStickyDataDrive(drives, options.readLocationMarker);
-  if (sticky) return { root: `${sticky.letter}:\\${APP_DIR_NAME}`, resolvedBy: "sticky" };
-  if (options.exeDir !== undefined) {
-    const fixedLetters = new Set(drives.map((drive) => drive.letter.toUpperCase()));
-    const root = deriveExeDataRoot(options.exeDir, fixedLetters);
-    if (root !== undefined) return { root, resolvedBy: "exe-drive" };
+  const probed = options.probeDrives?.();
+  const letters = (
+    probed?.map((drive) => drive.letter.toUpperCase()) ?? queryFixedDriveLetters(platform)
+  ).filter((letter) => /^[D-Z]$/.test(letter));
+  const standardRoot = (letter: string) => `${letter}:\\${APP_DIR_NAME}`;
+  const sticky = selectStickyDataDrive(letters, options.readLocationMarker);
+  if (sticky) return { root: standardRoot(sticky), resolvedBy: "sticky" };
+
+  const exeDir =
+    options.exeDir ?? (platform === "win32" ? NodePath.win32.dirname(process.execPath) : undefined);
+  const exeRoot = exeDir === undefined ? undefined : deriveExeDataRoot(exeDir, new Set(letters));
+  const installed = exeRoot === undefined ? undefined : windowsInstallRoot(exeDir);
+  const readLayout = options.readPortableLayout ?? readWindowsPortableLayout;
+  const reserved = new Map<string, string>();
+  const roots = [...letters]
+    .sort()
+    .map(standardRoot)
+    .filter((root) => root.toLowerCase() !== installed?.toLowerCase());
+  if (installed !== undefined) roots.unshift(installed);
+  for (const root of roots) {
+    const layout = readLayout(root);
+    if (!layout) continue;
+    if ("dataRoot" in layout) return { root: layout.dataRoot, resolvedBy: "portable" };
+    if (root === installed) throw new DataHomeError(layout.error);
+    reserved.set(root.toLowerCase(), layout.error);
   }
-  const best = drives.sort((a, b) => b.freeBytes - a.freeBytes)[0];
+  if (exeRoot !== undefined && !reserved.has(exeRoot.toLowerCase()))
+    return { root: exeRoot, resolvedBy: "exe-drive" };
+  // Only first-time placement needs free-space statistics.
+  const eligible = letters.filter((letter) => !reserved.has(standardRoot(letter).toLowerCase()));
+  const best = (
+    probed?.filter((drive) => eligible.includes(drive.letter.toUpperCase())) ??
+    listDataDrives(eligible)
+  ).sort((a, b) => b.freeBytes - a.freeBytes)[0];
   if (best) return { root: `${best.letter}:\\${APP_DIR_NAME}`, resolvedBy: "auto-drive" };
+  const unavailable = reserved.values().next().value;
+  if (unavailable) throw new DataHomeError(unavailable);
   throw new DataHomeError(
     "No fixed non-system data drive is available. Reconnect the data drive or set CHECODE_DATA_HOME.",
   );
@@ -532,8 +573,7 @@ export function resolveDefaultCheBaseDir(
     return joiner(options.homeDirectory, ".che");
   }
 
-  const useHostDrives =
-    options.probeDrives === undefined && options.readLocationMarker === undefined;
+  const useHostDrives = usesHostDrives(options);
   // Early startup may read the saved location even when it must not create or update markers.
   const effectiveLocatorFile = dataHomeLocator(options, platform, options.homeDirectory, joiner);
 
@@ -552,13 +592,17 @@ export function resolveDefaultCheBaseDir(
     }
   }
 
-  const homeLetter = extractWindowsDriveLetter(options.homeDirectory);
-  if (useHostDrives && homeLetter !== "C") {
-    return joiner(options.homeDirectory, ".che");
-  }
-
   const exeDir =
     options.exeDir ?? (process.execPath ? NodePath.win32.dirname(process.execPath) : undefined);
+  if (useHostDrives && extractWindowsDriveLetter(options.homeDirectory) !== "C") {
+    const installRoot = windowsInstallRoot(exeDir);
+    if (
+      !installRoot ||
+      !NodeFS.existsSync(NodePath.win32.join(installRoot, PORTABLE_LAYOUT_RECEIPT))
+    ) {
+      return joiner(options.homeDirectory, ".che");
+    }
+  }
   const cacheKey = `${options.homeDirectory}|${exeDir ?? ""}`;
   const cacheable = useHostDrives && options.locatorFile === undefined;
   const cached =
@@ -576,7 +620,8 @@ export function resolveDefaultCheBaseDir(
     if (effectiveLocatorFile !== undefined)
       writeDataHomeLocatorBestEffort(effectiveLocatorFile, root);
   }
-  if (cacheable) cachedWindowsAutoBaseDir = { key: cacheKey, selection: chosen };
+  if (cacheable && chosen.resolvedBy !== "portable")
+    cachedWindowsAutoBaseDir = { key: cacheKey, selection: chosen };
   return root;
 }
 

@@ -165,6 +165,7 @@ export async function measureMixedInteraction(
   },
   samples: number,
   inputStallMs = 0,
+  switchThreadId = seed.threadId("hub"),
 ) {
   const context = await browser.newContext({
     locale: "en-US",
@@ -205,10 +206,10 @@ export async function measureMixedInteraction(
     const coldInputMs = performance.now() - started;
     const switched = performance.now();
     await front
-      .locator(`[data-sidebar-row="${seed.environmentId}:${seed.threadId("hub")}"]`)
+      .locator(`[data-sidebar-row="${seed.environmentId}:${switchThreadId}"]`)
       .first()
       .click();
-    await front.waitForURL(url(seed.threadId("hub")));
+    await front.waitForURL(url(switchThreadId));
     await composer.click();
     const switchInputMs = performance.now() - switched;
     const initialFrames = await front.evaluate((ms) => {

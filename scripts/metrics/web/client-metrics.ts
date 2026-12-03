@@ -179,12 +179,17 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
   longTurns: number,
   mixedStreams = 0,
   feedbackDelayMs = 0,
+  windowsApp?: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const http = yield* HttpClient.HttpClient;
   const node = yield* HostProcess.ExecutablePath;
+  const executable = windowsApp ? path.resolve(windowsApp) : node;
+  const serverEntry = windowsApp
+    ? path.join(path.dirname(executable), "resources/server.asar/apps/server/dist/bin.mjs")
+    : "src/bin.ts";
   const hostEnvironment = yield* HostProcess.Environment;
   const serverDir = path.join(checkout, "apps/server");
   const home = yield* fs.makeTempDirectoryScoped({ directory: root, prefix: "run-" });
@@ -211,6 +216,7 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
             source: "local",
             commandPath: node,
             commandArgs: [yield* path.fromFileUrl(REPLAY_AGENT)],
+            customModels: ["multi-turn", "bench-heavy", "bench-stream", "approval"],
           },
         },
       },
@@ -269,6 +275,8 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
       windows ? ";" : ":",
     ),
     OTEL_SDK_DISABLED: "true",
+    CHECODE_DATA_HOME: baseDir,
+    ...(windowsApp ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
     ...(mixedStreams ? { CHECODE_METRICS_REPLAY_DELAY_MS: String(feedbackDelayMs) } : {}),
     CHECODE_DEV_SEED: "0",
     CHECODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
@@ -282,8 +290,8 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
   const serverStart = yield* nowMs;
   const child = yield* spawner.spawn(
     ChildProcess.make(
-      node,
-      ["src/bin.ts", "serve", "--base-dir", baseDir, "--port", `${port}`, "--host", "127.0.0.1"],
+      executable,
+      [serverEntry, "serve", "--base-dir", baseDir, "--port", `${port}`, "--host", "127.0.0.1"],
       {
         cwd: serverDir,
         env,
@@ -354,7 +362,7 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
 
   const serverReadyMs = (yield* nowMs) - serverStart;
   const cli = (args: ReadonlyArray<string>, allowExit: ReadonlyArray<number> = [0]) =>
-    run(node, ["src/bin.ts", ...args, "--base-dir", baseDir], {
+    run(executable, [serverEntry, ...args, "--base-dir", baseDir], {
       cwd: serverDir,
       env,
       allowExit,
@@ -414,7 +422,11 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
     ["device", "bench-heavy", 3],
   ];
   const ids = yield* Effect.forEach(
-    mixedStreams ? plan.filter(([name]) => name === "hub" || name === "short") : plan,
+    mixedStreams
+      ? plan.filter(
+          ([name]) => name === "hub" || name === "short" || (name === "long" && longTurns > 1),
+        )
+      : plan,
     ([name, model, turns]) =>
       Effect.map(thread(`Bench ${name}`, model, turns), (id) => [name, id] as const),
     { concurrency: 4 },
@@ -1948,6 +1960,19 @@ const noiseCommand = Command.make(
 const mixedCommand = Command.make(
   "mixed",
   {
+    windowsApp: Flag.String("windows-app").pipe(
+      Flag.withDescription(
+        "Use the server and web assets shipped next to this Windows desktop executable.",
+      ),
+      Flag.optional,
+    ),
+    longTurns: Flag.Int("long-turns").pipe(
+      Flag.withDescription(
+        "Switch to a replayed heavy conversation of this many turns when greater than one.",
+      ),
+      Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 200 }))),
+      Flag.withDefault(1),
+    ),
     replayDelayMs: Flag.Int("replay-delay-ms").pipe(
       Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 5000 }))),
       Flag.withDefault(0),
@@ -1980,8 +2005,15 @@ const mixedCommand = Command.make(
     );
     const root = path.join(checkout, "node_modules", ".cache", "client-metrics");
     yield* fs.makeDirectory(root, { recursive: true });
-    if (!input.skipBuild) yield* buildWeb(checkout, true);
-    const seeded = yield* startSeededApp(checkout, root, 1, input.streams, input.replayDelayMs);
+    if (!input.skipBuild && Option.isNone(input.windowsApp)) yield* buildWeb(checkout, true);
+    const seeded = yield* startSeededApp(
+      checkout,
+      root,
+      input.longTurns,
+      input.streams,
+      input.replayDelayMs,
+      Option.getOrUndefined(input.windowsApp),
+    );
     const browser = yield* Effect.acquireRelease(
       browserPromise("launch Chromium", () =>
         chromium.launch({
@@ -1993,10 +2025,18 @@ const mixedCommand = Command.make(
       (b) => Effect.promise(() => b.close()).pipe(Effect.ignore),
     );
     const result = yield* browserPromise("mixed load", () =>
-      measureMixedInteraction(browser, seeded, input.samples, input.inputStallMs),
+      measureMixedInteraction(
+        browser,
+        seeded,
+        input.samples,
+        input.inputStallMs,
+        input.longTurns > 1 ? seeded.threadId("long") : seeded.threadId("hub"),
+      ),
     );
     const output = encodeJson({
       ...result,
+      runtime: Option.isSome(input.windowsApp) ? "windows-package" : "source",
+      switchThreadTurns: input.longTurns,
       replayDelayMs: input.replayDelayMs,
       inputStallMs: input.inputStallMs,
       serverReadyMs: seeded.serverReadyMs,

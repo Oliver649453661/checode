@@ -136,6 +136,8 @@ export default defineConfig({
       entry: ["src/boot.ts", "src/compileCache.ts", "src/serverCompileCache.ts"],
       clean: false,
       deps: {
+        // The installed app contains no workspace node_modules beside its bootstrap.
+        alwaysBundle: (id) => id.startsWith("@cheche/"),
         neverBundle: (id) => id === "./main.cjs" || id === "./compileCache.cjs",
       },
     },

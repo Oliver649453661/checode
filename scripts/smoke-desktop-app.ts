@@ -9,6 +9,8 @@ import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 import { chromium, type Browser } from "playwright-core";
+import * as HostProcess from "@cheche/shared/HostProcess";
+import { windowsSystem32Path } from "@cheche/shared/windowsSystem";
 
 // A snapshot from an older build on purpose: the packaged server must migrate it forward, as it
 // does for every upgrading user. It holds one project and two threads, nothing else.
@@ -23,6 +25,7 @@ const { values } = NodeUtil.parseArgs({
     // An unpackaged app directory for a plain Electron executable, as PR CI runs it.
     app: { type: "string" },
     "artifacts-dir": { type: "string" },
+    timings: { type: "string" },
   },
 });
 const executable = values.executable;
@@ -36,6 +39,11 @@ const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-desktop-laun
 const cheHome = NodePath.join(home, "che");
 NodeFS.mkdirSync(NodePath.join(cheHome, "userdata"), { recursive: true });
 NodeFS.copyFileSync(FIXTURE_DB, NodePath.join(cheHome, "userdata/statev2.sqlite"));
+// Opening a fixture must not install a CLI command in the test user's shell.
+NodeFS.writeFileSync(NodePath.join(cheHome, "userdata/cli-command-first-launch"), "");
+const platform = HostProcess.Platform.defaultValue();
+const windows = platform === "win32";
+const windowsProfile = NodePath.join(home, "profile");
 
 // Packaged builds turn off Electron's Node inspector fuse, so Playwright's `_electron.launch`
 // (which attaches through `--inspect`) never connects. Chromium's DevTools port still works.
@@ -68,23 +76,35 @@ let step = "launching the app";
 let child: NodeChildProcess.ChildProcess | undefined;
 let browser: Browser | undefined;
 try {
+  const launchedAt = performance.now();
   child = NodeChildProcess.spawn(
     executable,
     [
       ...(values.app ? [NodePath.resolve(values.app)] : []),
       // Linux CI runners do not allow the Chromium sandbox's user namespaces.
-      "--no-sandbox",
+      ...(platform === "linux" ? ["--no-sandbox"] : []),
+      ...(windows ? [`--user-data-dir=${NodePath.join(cheHome, "appdata", "checode-v2")}`] : []),
       "--remote-debugging-port=0",
     ],
     {
       stdio: ["ignore", "inherit", "pipe"],
+      windowsHide: true,
       // HOME stays real: on macOS a fake HOME has no login keychain, and safeStorage blocks the
       // main process on a keychain dialog. macOS keeps its Electron profile in the runner's HOME.
       env: {
         ...process.env,
+        ELECTRON_RUN_AS_NODE: undefined,
         XDG_CONFIG_HOME: NodePath.join(home, ".config"),
         XDG_DATA_HOME: NodePath.join(home, ".local/share"),
+        ...(windows
+          ? {
+              USERPROFILE: windowsProfile,
+              APPDATA: NodePath.join(windowsProfile, "AppData/Roaming"),
+              LOCALAPPDATA: NodePath.join(windowsProfile, "AppData/Local"),
+            }
+          : {}),
         CHECODE_HOME: cheHome,
+        CHECODE_DATA_HOME: cheHome,
         CHECODE_TELEMETRY_ENABLED: "false",
         CHECODE_DISABLE_AUTO_UPDATE: "true",
       },
@@ -104,8 +124,24 @@ try {
     const thread = page.locator("li[data-thread-item]", { hasText: THREAD_TITLE });
     await thread.waitFor({ timeout: STEP_TIMEOUT_MS });
     step = "opening the thread";
+    const sidebarReadyAt = performance.now();
     await thread.click();
     await page.getByText(THREAD_MESSAGE).waitFor({ timeout: STEP_TIMEOUT_MS });
+    if (values.timings) {
+      await page
+        .locator('.ProseMirror[contenteditable="true"]')
+        .first()
+        .click({ timeout: STEP_TIMEOUT_MS });
+      const editableAt = performance.now();
+      NodeFS.writeFileSync(
+        values.timings,
+        JSON.stringify({
+          launchToSidebarMs: sidebarReadyAt - launchedAt,
+          threadToEditableMs: editableAt - sidebarReadyAt,
+          launchToEditableMs: editableAt - launchedAt,
+        }) + "\n",
+      );
+    }
   } catch (error) {
     NodeFS.mkdirSync(artifactsDir, { recursive: true });
     await page
@@ -133,9 +169,15 @@ try {
   if (child && child.exitCode === null && child.signalCode === null) {
     // Let the app quit cleanly, but a hung app never does; kill it so the job does not wait.
     const exited = new Promise((resolve) => child?.once("exit", resolve));
-    child.kill("SIGTERM");
+    if (windows && child.pid !== undefined) {
+      NodeChildProcess.spawnSync(
+        windowsSystem32Path(process.env, "taskkill.exe"),
+        ["/PID", String(child.pid), "/T", "/F"],
+        { windowsHide: true, stdio: "ignore" },
+      );
+    } else child.kill("SIGTERM");
     await Promise.race([exited, NodeTimersPromises.setTimeout(10_000, undefined, { ref: false })]);
-    child.kill("SIGKILL");
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   }
   NodeFS.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
 }
