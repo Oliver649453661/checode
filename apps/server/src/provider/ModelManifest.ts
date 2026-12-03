@@ -116,8 +116,13 @@ export const providerCompatibility = (
   driver: ProviderDriverKind,
   version: string | null,
 ) =>
-  resolveProviderCompatibility(manifest.compatibility, driver, version) ??
-  resolveProviderCompatibility(BUNDLED_MODEL_MANIFEST.compatibility, driver, version);
+  resolveProviderCompatibility(
+    manifest.compatibility,
+    driver,
+    version,
+    undefined,
+    BUNDLED_MODEL_MANIFEST.compatibility,
+  );
 
 function manifestUpdatedAtMs(manifest: ModelManifestData): number {
   if (manifest.updatedAt === undefined) return 0;
@@ -278,13 +283,27 @@ export const make = Effect.gen(function* () {
   });
 
   const guardedRefresh = refreshSemaphore.withPermits(1)(refresh());
+  let backgroundRefreshInFlight = false;
+  const refreshInBackground = Effect.suspend(() => {
+    if (backgroundRefreshInFlight) return Effect.void;
+    backgroundRefreshInFlight = true;
+    return guardedRefresh.pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          backgroundRefreshInFlight = false;
+        }),
+      ),
+      Effect.forkIn(serviceScope),
+      Effect.asVoid,
+    );
+  });
 
   return ModelManifest.of({
     current: ensureDiskCacheLoaded.pipe(Effect.map(() => manifest)),
     refresh: guardedRefresh,
     forceRefresh: refreshSemaphore.withPermits(1)(refresh(true)),
     refreshOnDemand: refreshSemaphore.withPermits(1)(refresh(false, MANIFEST_ON_DEMAND_TTL_MS)),
-    refreshInBackground: Effect.forkIn(guardedRefresh, serviceScope).pipe(Effect.asVoid),
+    refreshInBackground,
   });
 });
 

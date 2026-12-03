@@ -5,6 +5,7 @@
     {
       "driver": "codex",
       "cheCodeRange": ">=0.0.44",
+      "versionPattern": "^(\\d+\\.\\d+\\.\\d+)(?:-[0-9A-Za-z.-]+)?$",
       "recommendedRange": ">=0.159.0",
       "ranges": [
         { "range": ">=0.156.0", "status": "supported" },
@@ -15,6 +16,7 @@
     {
       "driver": "codex",
       "cheCodeRange": ">=0.0.42 <0.0.44",
+      "versionPattern": "^(\\d+\\.\\d+\\.\\d+)(?:-[0-9A-Za-z.-]+)?$",
       "recommendedRange": ">=0.156.0",
       "ranges": [
         { "range": ">=0.156.0", "status": "supported" },

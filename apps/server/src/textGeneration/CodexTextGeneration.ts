@@ -24,7 +24,7 @@ import {
   codexMcpListLaunchArgs,
   resolveCodexLaunchArgs,
 } from "../provider/codexLaunchArgs.ts";
-import { codexAppServerEnvironment } from "../provider/CodexProvider.ts";
+import { codexAppServerEnvironment, withCodexCompanionPath } from "../provider/CodexProvider.ts";
 import * as TextGenerationOperations from "@cheche/provider-core/server/textGenerationOperations";
 import {
   normalizeCliError,
@@ -314,10 +314,14 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           ? undefined
           : getModelSelectionStringOptionValue(modelSelection, "reasoningEffort")) ??
         DEFAULT_TEXT_GENERATION_REASONING_EFFORT;
+      const isSubscriptionSharing =
+        resolved !== undefined && (resolved.subscriptionSharing ?? true);
       const serviceTier =
-        resolved || fellBack ? undefined : getCodexServiceTierOptionValue(modelSelection);
+        isSubscriptionSharing || fellBack
+          ? undefined
+          : getCodexServiceTierOptionValue(modelSelection);
       const binary = effectiveConfig.binaryPath || "codex";
-      const env = {
+      const env = yield* withCodexCompanionPath(binary, {
         ...codexAppServerEnvironment(effectiveEnvironment),
         ...(effectiveConfig.homePath
           ? {
@@ -327,7 +331,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
               ),
             }
           : {}),
-      };
+      });
       const enabledMcpServers = yield* listEnabledMcpServers({
         binary,
         cwd,

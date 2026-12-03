@@ -646,7 +646,7 @@ function readProcessEnvPath(env: NodeJS.ProcessEnv): string | undefined {
  * `codex-command-runner.exe`, `codex-code-mode-host.exe`, sandbox helpers) beside `codex.exe`
  * without adding that directory to the user's system `PATH`.
  */
-const withCodexCompanionPath = Effect.fn("withCodexCompanionPath")(function* (
+export const withCodexCompanionPath = Effect.fn("withCodexCompanionPath")(function* (
   binaryPath: string | undefined,
   environment: NodeJS.ProcessEnv,
 ) {

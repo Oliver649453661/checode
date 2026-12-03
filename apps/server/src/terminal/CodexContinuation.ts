@@ -1,21 +1,34 @@
 import {
   CodexSettings,
   ForkTerminalError,
+  ProviderDriverKind,
   RunId,
   ThreadId,
   linkOriginIsFenced,
 } from "@cheche/contracts";
 import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
+import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Digest from "effect/crypto/Digest";
 import * as Hex from "effect/encoding/Hex";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import { ChildProcessSpawner } from "effect/process";
 import { ProviderSessionManagerV2 } from "../orchestration-v2/ProviderSessionManager.ts";
 import * as RuntimePolicy from "../orchestration-v2/RuntimePolicy.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  isDefaultCodexBinaryPath,
+  resolveLocalCodexExecutable,
+  type LocalCodexProbeCacheEntry,
+  type WindowsAppxLocationsCacheEntry,
+} from "../provider/CodexExecutable.ts";
+import * as CodexInstallation from "../provider/CodexInstallation.ts";
+import * as ModelManifest from "../provider/ModelManifest.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import {
   codexHomeLaunchArgs,
@@ -42,6 +55,52 @@ export const makeCodexContinuation = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
+  const platform = yield* HostProcess.Platform;
+  const hostEnvironment = yield* HostProcess.Environment;
+  const optionalFs = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const optionalSpawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
+  const optionalInstallation = yield* Effect.serviceOption(CodexInstallation.CodexInstallation);
+  const localDiscoveryCache = new Map<string, LocalCodexProbeCacheEntry>();
+  const localAppxCache = new Map<string, WindowsAppxLocationsCacheEntry>();
+  const resolveTerminalShell = Effect.fn("CodexContinuation.resolveTerminalShell")(function* (
+    config: CodexSettings,
+    instanceEnvironment: Parameters<typeof mergeProviderInstanceEnvironment>[0],
+  ) {
+    const configuredBinaryPath = expandHomePath(config.binaryPath, home);
+    if (
+      platform !== "win32" ||
+      !isDefaultCodexBinaryPath(configuredBinaryPath) ||
+      Option.isNone(optionalFs) ||
+      Option.isNone(optionalSpawner)
+    ) {
+      return configuredBinaryPath;
+    }
+    const mergedEnv = yield* mergeProviderInstanceEnvironment(instanceEnvironment, hostEnvironment);
+    const installation = Option.getOrUndefined(optionalInstallation);
+    const discovered = yield* resolveLocalCodexExecutable({
+      platform,
+      environment: mergedEnv,
+      homePath: config.homePath,
+      ...(installation ? { managedDirectory: installation.managedDirectory } : {}),
+      cache: localDiscoveryCache,
+      appxCache: localAppxCache,
+      compatibility: (version) =>
+        installation && typeof installation.compatibility === "function"
+          ? installation.compatibility(version)
+          : Effect.succeed(
+              ModelManifest.providerCompatibility(
+                ModelManifest.BUNDLED_MODEL_MANIFEST,
+                ProviderDriverKind.make("codex"),
+                version,
+              ),
+            ),
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, optionalFs.value),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, optionalSpawner.value),
+    );
+    return discovered?.executablePath ?? configuredBinaryPath;
+  });
   const prepare = Effect.fn("CodexContinuation.prepare")(
     function* (input: { threadId: string; runId: string }) {
       const threadId = ThreadId.make(input.threadId);
@@ -148,6 +207,7 @@ export const makeCodexContinuation = Effect.gen(function* () {
         providerSession,
         original,
         config,
+        instanceEnvironment: instance.environment,
         policy,
         cwd,
         layout,
@@ -188,6 +248,7 @@ export const makeCodexContinuation = Effect.gen(function* () {
         providerSession,
         original,
         config,
+        instanceEnvironment,
         policy,
         cwd,
         layout,
@@ -239,6 +300,7 @@ export const makeCodexContinuation = Effect.gen(function* () {
       const args = codexExecLaunchArgs(
         codexHomeLaunchArgs(path, layout, resolveCodexLaunchArgs(config.launchArgs)),
       );
+      const shell = yield* resolveTerminalShell(config, instanceEnvironment ?? []);
       const opened = yield* terminals.openProgram(
         {
           threadId,
@@ -248,7 +310,7 @@ export const makeCodexContinuation = Effect.gen(function* () {
           providerInstanceId: source.providerInstanceId,
         },
         {
-          shell: expandHomePath(config.binaryPath, home),
+          shell,
           args: [
             ...args,
             "--sandbox",

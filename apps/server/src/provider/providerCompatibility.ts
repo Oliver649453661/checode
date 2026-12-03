@@ -75,10 +75,17 @@ export function resolveProviderCompatibility(
   driver: ProviderDriverKind,
   version: string | null,
   cheCodeVersion = packageJson.version,
+  fallbackPolicies?: ReadonlyArray<ProviderCompatibilityPolicy>,
 ): ServerProviderCompatibilityAdvisory | undefined {
-  const policy = policies?.find(
-    (entry) => entry.driver === driver && satisfiesSemverRange(cheCodeVersion, entry.cheCodeRange),
-  );
+  const matchesPolicy = (entry: ProviderCompatibilityPolicy) =>
+    entry.driver === driver && satisfiesSemverRange(cheCodeVersion, entry.cheCodeRange);
+  const primary = policies?.find(matchesPolicy);
+  const fallback = fallbackPolicies?.find(matchesPolicy);
+  const policy = primary
+    ? primary.versionPattern === undefined && fallback?.versionPattern !== undefined
+      ? { ...primary, versionPattern: fallback.versionPattern }
+      : primary
+    : fallback;
   if (!policy) return undefined;
   const unprefixed = version?.replace(/^v/, "");
   // Without a pattern, build hashes, revisions and prereleases stay unknown.
@@ -130,8 +137,7 @@ export function applyProviderCompatibility(
   const { compatibilityAdvisory: _previous, ...base } = snapshot;
   if (!snapshot.enabled || !snapshot.installed) return base;
   const resolve = (version: string | null) =>
-    resolveProviderCompatibility(policies, snapshot.driver, version) ??
-    resolveProviderCompatibility(fallback, snapshot.driver, version);
+    resolveProviderCompatibility(policies, snapshot.driver, version, undefined, fallback);
   const advisory = resolve(snapshot.version);
   const latestVersion = snapshot.versionAdvisory?.latestVersion;
   const latestAdvisory = latestVersion ? resolve(latestVersion) : undefined;
