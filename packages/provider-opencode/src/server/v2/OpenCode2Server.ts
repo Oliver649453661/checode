@@ -119,7 +119,7 @@ export const verifyServer = (client: OpenCodeClient, environment?: NodeJS.Proces
   );
 
 export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
-  readonly binaryPath: string;
+  readonly binaryPath: string | (() => string);
   readonly serverUrl: string;
   readonly serverPassword: string;
   readonly directory: string;

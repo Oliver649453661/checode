@@ -26,7 +26,6 @@ export type ProviderUpdateCandidate = ServerProvider & {
 export type ProviderSettingsUpdateCandidate = ServerProvider & {
   readonly versionAdvisory: NonNullable<ServerProvider["versionAdvisory"]> & {
     readonly canUpdate: true;
-    readonly updateCommand: string;
   };
 };
 
@@ -163,19 +162,17 @@ export function isProviderSettingsUpdateCandidate(
     provider.compatibilityAdvisory?.latestVersionStatus !== "broken" &&
     provider.compatibilityAdvisory?.latestVersionStatus !== "unsupported" &&
     provider.versionAdvisory?.status === "behind_latest" &&
-    provider.versionAdvisory.canUpdate === true &&
-    provider.versionAdvisory.updateCommand !== null
+    provider.versionAdvisory.canUpdate === true
   );
 }
+
+const MANAGED_UPDATE_COMMAND_KEY = "__checode_managed__";
 
 export function hasOneClickUpdateProviderCandidate(
   candidate: ProviderUpdateCandidate,
   providers: ReadonlyArray<ServerProvider>,
 ): boolean {
-  if (
-    candidate.versionAdvisory.canUpdate !== true ||
-    candidate.versionAdvisory.updateCommand === null
-  ) {
+  if (candidate.versionAdvisory.canUpdate !== true) {
     return false;
   }
 
@@ -190,10 +187,10 @@ export function hasOneClickUpdateProviderCandidate(
       continue;
     }
     const advisory = provider.versionAdvisory;
-    if (!advisory || advisory.canUpdate !== true || advisory.updateCommand === null) {
+    if (!advisory || advisory.canUpdate !== true) {
       return false;
     }
-    updateCommands.add(advisory.updateCommand);
+    updateCommands.add(advisory.updateCommand ?? MANAGED_UPDATE_COMMAND_KEY);
   }
 
   return updateCommands.size === 1;
@@ -483,7 +480,9 @@ export function getProviderUpdateSidebarPillView(
   }
 
   const succeededProviders = recentTerminalProviders.filter(
-    (provider) => provider.updateState?.status === "succeeded",
+    (provider) =>
+      provider.updateState?.status === "succeeded" &&
+      provider.updateState.message?.trim() !== "Already up to date.",
   );
   if (succeededProviders.length > 0) {
     const succeededProvider = succeededProviders[0]!;

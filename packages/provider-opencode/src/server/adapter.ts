@@ -10,6 +10,10 @@ import type {
   ToolPart,
 } from "@opencode-ai/sdk/v2";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import {
+  resolveEffectiveProviderBinary,
+  withInAppProviderEnvironment,
+} from "@cheche/shared/DataHome";
 import { getModelSelectionStringOptionValue } from "@cheche/shared/model";
 import { causeErrorTag } from "@cheche/shared/observability";
 import {
@@ -4621,12 +4625,33 @@ export const OpenCodeAdapterV2Driver: ProviderAdapterDriver<
   defaultConfig: (): OpenCodeSettings => DEFAULT_OPENCODE_SETTINGS,
   create: Effect.fn("OpenCodeAdapterV2Driver.create")(
     function* (input: ProviderAdapterDriverCreateInput<OpenCodeSettings>) {
+      const host = yield* ProviderHost.ProviderHost;
       const hostEnvironment = yield* HostProcess.Environment;
+      const homeDirectory = yield* HostProcess.HomeDirectory;
+      const platform = yield* HostProcess.Platform;
       const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
+      const mergedEnv = yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment);
+      const environment = withInAppProviderEnvironment(host.paths.baseDir, mergedEnv);
+      const configuredBinaryPath = input.config.binaryPath;
+      const settings: OpenCodeSettings = {
+        ...input.config,
+        enabled: input.enabled,
+        get binaryPath() {
+          return resolveEffectiveProviderBinary({
+            configuredPath: configuredBinaryPath,
+            defaultCommand: "opencode",
+            cliId: "opencode",
+            baseDir: host.paths.baseDir,
+            env: environment,
+            homeDirectory,
+            platform,
+          });
+        },
+      };
       return yield* makeOpenCodeAdapterV2({
         instanceId: input.instanceId,
-        settings: { ...input.config, enabled: input.enabled },
-        environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
+        settings,
+        environment,
         ...(providerEventLoggers.native === undefined
           ? {}
           : { nativeEventLogger: providerEventLoggers.native }),

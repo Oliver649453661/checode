@@ -13326,5 +13326,21 @@
   "e1a02bb88a3bbb1d": "The copy is saved. Retry to reopen its terminal.",
   "e43650a5ae2dc72d": "Share draft code review comments and deliver them to another thread in this worktree.",
   "e73e1115fbe0de91": "Working directory",
-  "fa99334bd3b599de": "The previous fork has no confirmed result."
+  "fa99334bd3b599de": "The previous fork has no confirmed result.",
+  "3eb79ada0dac28a4": "Codex CLI (in-app limits)",
+  "7d8b9f29ec6b13b3": "Managed by CheCode via ChatGPT sharing. Usage is tracked on chatgpt.com.",
+  "9f14d884fea4f215": "ChatGPT sharing",
+  "b19d43c3597ea7a2": "Preparing Codex CLI sign-in.",
+  "db5121b560773bec": "Connection mode",
+  "f0bbef0b43875dab": "Uses Codex CLI with an isolated shadow home. Supports in-app usage limits and Fast speed.",
+  "dbad0c2ec5dedd68": "Managed CLI v{version} ready · v{latest} available",
+  "0de6f13d3a4e5767": "Update to v{version}",
+  "634bd7e2126b35ff": "Grok Build CLI",
+  "47142b8c5374060c": "Muse Code CLI",
+  "4c0863de527000a6": "Pi CLI",
+  "dd87343352ef4cc9": "fx CLI",
+  "a33a6a8c6adfa161": "Auto-update provider CLIs",
+  "5916bdcbbdc816ca": "Automatically update installed provider CLIs in the background when idle. Requires provider update checks to be enabled.",
+  "5351078089771d70": "Reset auto-update provider CLIs to default",
+  "1446012f3ee4f706": "automatic background update provider cli managed runtime idle codex claude antigravity grok muse kiro opencode pi fx"
 }

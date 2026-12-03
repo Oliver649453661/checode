@@ -80,6 +80,7 @@ import * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSe
 import * as OpenCodeRuntime from "@cheche/provider-opencode/server/OpenCodeRuntime";
 import * as OpenCodeServerLedger from "@cheche/provider-opencode/server/OpenCodeServerLedger";
 import * as ProviderHostLive from "./provider/ProviderHostLive.ts";
+import * as ProviderAutoUpdater from "./provider/ProviderAutoUpdater.ts";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as AcpRegistrySupport from "@cheche/provider-acp-registry/server/AcpRegistrySupport";
@@ -793,7 +794,10 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ).pipe(Layer.provide(OrchestrationMilestones.layer), Layer.provide(ProjectionStoreV2.layer)),
   ProviderUsageLimitsIngestion.layer,
   layerProviderInstallationRefresh,
-  ProviderInstallation.layer,
+  ProviderAutoUpdater.layer.pipe(
+    Layer.provideMerge(ProviderMaintenanceRunner.layer),
+    Layer.provideMerge(ProviderInstallation.layer),
+  ),
   ReplayMarkers.layer,
   Layer.effectDiscard(ProjectSettingsOverrideSweep.sweep),
 ).pipe(
@@ -1000,7 +1004,6 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(layerServerSettings),
   Layer.provide(PreviewAutomationBroker.layer),
   Layer.provide(ServerSelfUpdate.layer.pipe(Layer.provide(layerDesktopAppUpdate))),
-  Layer.provide(ProviderMaintenanceRunner.layer),
   Layer.provide(layerCommandReadiness),
   Layer.provide(ServerHttp.layerBrowserApiCors),
   Layer.provide(ServerHttp.layerHttpCompression),

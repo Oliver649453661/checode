@@ -15,6 +15,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -24,8 +25,11 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NodeUtil from "node:util";
 
 import * as ModelManifest from "./ModelManifest.ts";
+import { ProviderSessionManagerV2 } from "../orchestration-v2/ProviderSessionManager.ts";
+import * as ProviderInstallation from "./providerInstallation.ts";
 import * as ProviderInstallationGate from "./ProviderInstallationGate.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
+import { isNewerManagedVersion } from "./managedProviderUpdate.ts";
 import { makeProviderMaintenanceCommandCoordinator } from "./providerMaintenanceCommandCoordinator.ts";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
@@ -63,6 +67,8 @@ export interface ProviderMaintenanceRunnerShape {
           readonly provider: ProviderDriverKind;
           readonly instanceId?: ProviderInstanceId | undefined;
           readonly targetVersion?: string | undefined;
+          readonly background?: boolean | undefined;
+          readonly onlyIfIdle?: boolean | undefined;
         },
   ) => Effect.Effect<ServerProviderUpdatedPayload, ServerProviderUpdateError>;
 }
@@ -301,6 +307,10 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
   const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
   const serviceScope = yield* Effect.scope;
   const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
+  const providerInstallationOpt = yield* Effect.serviceOption(
+    ProviderInstallation.ProviderInstallation,
+  );
+  const sessionManagerOpt = yield* Effect.serviceOption(ProviderSessionManagerV2);
   const runMaintenanceCommand = (
     update: ProviderMaintenanceCommandAction,
     onProgress: (line: string) => Effect.Effect<void>,
@@ -406,13 +416,26 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
         ? defaultInstanceIdForDriver(provider)
         : (target.instanceId ?? defaultInstanceIdForDriver(provider));
     const targetVersion = typeof target === "string" ? undefined : target.targetVersion;
+    const isBackground = typeof target !== "string" && target.background === true;
+    const onlyIfIdle = typeof target !== "string" && target.onlyIfIdle === true;
     const targetKey = `instance:${instanceId}`;
-    const capabilities = yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
-      instanceId,
-      provider,
-    );
-    const update = capabilities.update;
-    if (!update) {
+    const managedInstaller = Option.isSome(providerInstallationOpt)
+      ? providerInstallationOpt.value
+      : undefined;
+    const managedState =
+      targetVersion === undefined && managedInstaller?.getManagedState
+        ? yield* managedInstaller.getManagedState(instanceId)
+        : undefined;
+    const isManagedUpdate =
+      targetVersion === undefined &&
+      managedState?.source === "managed" &&
+      managedInstaller?.updateManagedInstance !== undefined;
+
+    const capabilities = isManagedUpdate
+      ? undefined
+      : yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(instanceId, provider);
+    const update = capabilities?.update ?? null;
+    if (!isManagedUpdate && !update) {
       return yield* new ServerProviderUpdateError({
         provider,
         reason: "This provider does not support one-click updates.",
@@ -437,15 +460,168 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
       }),
     ).pipe(Effect.asVoid);
 
+    const finishUpdateState = (state: ServerProviderUpdateState) =>
+      Ref.set(settled, true).pipe(
+        Effect.andThen(
+          isBackground && (state.status === "failed" || state.status === "unchanged")
+            ? setUpdateState(null).pipe(
+                Effect.map((providers) => ({
+                  providers: providers.map((entry) =>
+                    entry.instanceId === instanceId ? { ...entry, updateState: state } : entry,
+                  ),
+                })),
+              )
+            : setUpdateState(state).pipe(Effect.map((providers) => ({ providers }))),
+        ),
+        Effect.uninterruptible,
+      );
+
+    if (isManagedUpdate && managedInstaller?.updateManagedInstance) {
+      const runManagedUpdate = Effect.fn("ProviderMaintenanceRunner.runManagedUpdate")(
+        function* () {
+          const finish = finishUpdateState;
+          const execute = Effect.gen(function* () {
+            const startedAt = yield* nowIso;
+            yield* Ref.set(startedAtRef, startedAt);
+            const setRunningMessage = (message: string) =>
+              setUpdateState(
+                makeUpdateState({
+                  status: "running",
+                  startedAt,
+                  finishedAt: null,
+                  message,
+                }),
+              ).pipe(Effect.asVoid);
+            yield* setRunningMessage("Checking for the latest managed CLI version");
+            const checked = managedInstaller.checkManagedUpdate
+              ? yield* managedInstaller.checkManagedUpdate(instanceId)
+              : managedState;
+            if (!checked || checked.source !== "managed") {
+              return yield* finish(
+                makeUpdateState({
+                  status: "failed",
+                  startedAt,
+                  finishedAt: yield* nowIso,
+                  message: "Managed CLI installation changed. Refresh and try again.",
+                }),
+              );
+            }
+            if (
+              checked.installedVersion &&
+              checked.version &&
+              !isNewerManagedVersion(provider, checked.installedVersion, checked.version)
+            ) {
+              return yield* finish(
+                makeUpdateState({
+                  status: "succeeded",
+                  startedAt,
+                  finishedAt: yield* nowIso,
+                  message: "Already up to date.",
+                }),
+              );
+            }
+            const manifest = yield* manifestService.current;
+            const advisory = ModelManifest.providerCompatibility(
+              manifest,
+              provider,
+              checked.version,
+            );
+            if (advisory?.status === "broken" || advisory?.status === "unsupported") {
+              return yield* finish(
+                makeUpdateState({
+                  status: "failed",
+                  startedAt,
+                  finishedAt: yield* nowIso,
+                  message:
+                    "The latest provider version is incompatible with this CheCode release. Review provider settings.",
+                }),
+              );
+            }
+            yield* setRunningMessage("Updating managed CLI runtime");
+            const result = yield* managedInstaller.updateManagedInstance!(instanceId);
+            const finishedAt = yield* nowIso;
+            if (result.phase !== "succeeded") {
+              return yield* finish(
+                makeUpdateState({
+                  status: "failed",
+                  startedAt,
+                  finishedAt,
+                  message: result.message ?? "Managed CLI update failed.",
+                }),
+              );
+            }
+            yield* setRunningMessage("Verifying the installed version");
+            yield* providerRegistry
+              .refreshAfterUpdate(provider, instanceId)
+              .pipe(Effect.ignoreCause({ log: true }));
+            return yield* finish(
+              makeUpdateState({
+                status: "succeeded",
+                startedAt,
+                finishedAt: yield* nowIso,
+                message: "Provider updated.",
+              }),
+            );
+          });
+          return yield* execute.pipe(
+            Effect.catchCause((cause) =>
+              Effect.gen(function* () {
+                const failure = Cause.squash(cause);
+                return yield* finish(
+                  makeUpdateState({
+                    status: "failed",
+                    startedAt: yield* Ref.get(startedAtRef),
+                    finishedAt: yield* nowIso,
+                    message:
+                      failure instanceof Error ? failure.message : "Managed CLI update failed.",
+                  }),
+                );
+              }),
+            ),
+          );
+        },
+      );
+
+      const updateFiber = yield* commandCoordinator
+        .withCommandLock({
+          targetKey,
+          lockKey: `managed:${provider}`,
+          onQueued: setQueuedState,
+          run: runManagedUpdate(),
+        })
+        .pipe(
+          Effect.onInterrupt(() =>
+            Effect.gen(function* () {
+              if (yield* Ref.get(settled)) return;
+              yield* setUpdateState(
+                makeUpdateState({
+                  status: "failed",
+                  startedAt: yield* Ref.get(startedAtRef),
+                  finishedAt: yield* nowIso,
+                  message: "Update stopped before it finished.",
+                }),
+              );
+            }).pipe(Effect.ignore),
+          ),
+          Effect.forkIn(serviceScope),
+        );
+      return yield* Fiber.join(updateFiber).pipe(
+        Effect.mapError((error) =>
+          isServerProviderUpdateError(error)
+            ? new ServerProviderUpdateError({
+                provider,
+                reason: error.reason,
+              })
+            : error,
+        ),
+      );
+    }
+    const activeUpdate = update!;
+
     const runProviderUpdate = Effect.fn("ProviderMaintenanceRunner.runProviderUpdate")(
       function* () {
         // Uninterruptible, so a dropped request cannot leave settled set without the state.
-        const finish = (state: ServerProviderUpdateState) =>
-          Ref.set(settled, true).pipe(
-            Effect.andThen(setUpdateState(state)),
-            Effect.map((providers) => ({ providers })),
-            Effect.uninterruptible,
-          );
+        const finish = finishUpdateState;
 
         const runCommandAndVerify = Effect.fn("ProviderMaintenanceRunner.runCommandAndVerify")(
           function* () {
@@ -468,7 +644,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               provider,
               { fresh: true },
             );
-            if (!fresh.update || fresh.update.lockKey !== update.lockKey) {
+            if (!fresh.update || fresh.update.lockKey !== activeUpdate.lockKey) {
               return yield* finish(
                 makeUpdateState({
                   status: "failed",
@@ -559,15 +735,35 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
             const sharingInstances = yield* instancesSharingInstallation(
               instanceId,
               provider,
-              update.lockKey,
+              activeUpdate.lockKey,
             );
-            yield* setRunningMessage("Waiting for running provider work to finish.");
-            const result = yield* installationGate.update(
-              sharingInstances,
-              setRunningMessage(`Running ${describeCommand(command)}`).pipe(
-                Effect.andThen(runMaintenanceCommand(command, setRunningMessage)),
-              ),
+            const runGatedCommand = setRunningMessage(`Running ${describeCommand(command)}`).pipe(
+              Effect.andThen(runMaintenanceCommand(command, setRunningMessage)),
             );
+            let result: ProviderMaintenanceCommandResult;
+            if (onlyIfIdle) {
+              const hasActiveSessions =
+                Option.isSome(sessionManagerOpt) && sessionManagerOpt.value.hasActiveSessions
+                  ? yield* sessionManagerOpt.value.hasActiveSessions(sharingInstances)
+                  : false;
+              if (hasActiveSessions) {
+                yield* Ref.set(settled, true);
+                const providers = yield* setUpdateState(null);
+                return { providers };
+              }
+              const attempted = installationGate.tryUpdate
+                ? yield* installationGate.tryUpdate(sharingInstances, runGatedCommand)
+                : Option.some(yield* installationGate.update(sharingInstances, runGatedCommand));
+              if (Option.isNone(attempted)) {
+                yield* Ref.set(settled, true);
+                const providers = yield* setUpdateState(null);
+                return { providers };
+              }
+              result = attempted.value;
+            } else {
+              yield* setRunningMessage("Waiting for running provider work to finish.");
+              result = yield* installationGate.update(sharingInstances, runGatedCommand);
+            }
             const finishedAt = yield* nowIso;
             if (result.exitCode !== 0) {
               yield* Effect.logWarning("Provider update command failed", {
@@ -671,7 +867,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
     const updateFiber = yield* commandCoordinator
       .withCommandLock({
         targetKey,
-        lockKey: update.lockKey,
+        lockKey: activeUpdate.lockKey,
         onQueued: setQueuedState,
         run: runProviderUpdate(),
       })

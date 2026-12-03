@@ -11,18 +11,19 @@ import { T, useGT } from "gt-react";
 import { useState, type ReactNode } from "react";
 import { usesChatGptSharing } from "@cheche/shared/usageLimits";
 
-import { useEnvironmentSettings } from "../../hooks/useSettings";
+import { usePersistEnvironmentProviderInstanceMutation } from "../../hooks/useSettings";
 import { randomUUID } from "../../lib/utils";
 import { serverEnvironment } from "../../state/server";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Dialog } from "../ui/dialog";
 import { Input } from "../ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { WizardFooter, WizardHeader, WizardPanel, WizardPopup } from "../ui/wizard";
 import { MultipleAccountsNote } from "./MultipleAccountsNote";
 import { SettingsRow } from "./settingsLayout";
 
 const CODEX_DRIVER_KIND = ProviderDriverKind.make("codex");
+type CodexAccountSetupMode = "existing" | "managed";
 
 export function AddCodexAccountDialog({
   environmentId,
@@ -36,47 +37,58 @@ export function AddCodexAccountDialog({
   readonly onAccountCreated?:
     | ((instanceId: ProviderInstanceId, displayName: string) => void)
     | undefined;
-  readonly renderSetup: (instanceId: ProviderInstanceId, provider: ServerProvider) => ReactNode;
+  readonly renderSetup: (
+    instanceId: ProviderInstanceId,
+    provider: ServerProvider,
+    setupMode: CodexAccountSetupMode,
+  ) => ReactNode;
 }) {
   const gt = useGT();
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
-  const settings = useEnvironmentSettings(environmentId);
   const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
-  const update = useAtomCommand(serverEnvironment.updateSettings, "Add ChatGPT account");
+  const persistProviderInstance = usePersistEnvironmentProviderInstanceMutation(environmentId);
+  const hasInstalledCodexCli =
+    providers?.some((candidate) => candidate.driver === CODEX_DRIVER_KIND && candidate.installed) ??
+    false;
   const [name, setName] = useState(() =>
     gt("Personal", { $context: "default name for a ChatGPT account" }),
   );
+  const [selectedSetupMode, setSelectedSetupMode] = useState<CodexAccountSetupMode | null>(null);
+  const setupMode: CodexAccountSetupMode =
+    selectedSetupMode ?? (hasInstalledCodexCli ? "existing" : "managed");
+  const existingModeLabel = gt("Codex CLI (in-app limits)");
+  const managedModeLabel = gt("ChatGPT sharing");
   const displayName = `ChatGPT - ${name.trim()}`;
   const [instanceId, setInstanceId] = useState<ProviderInstanceId | null>(null);
+  const [createdSetupMode, setCreatedSetupMode] = useState<CodexAccountSetupMode>("managed");
   const [pending, setPending] = useState(false);
   const provider = providers?.find((candidate) => candidate.instanceId === instanceId);
   // Closes itself once the new account connects; the owner unmounts it after
   // the close animation.
-  const connected = usesChatGptSharing(provider);
+  const connected =
+    createdSetupMode === "existing"
+      ? provider?.auth.status === "authenticated"
+      : usesChatGptSharing(provider);
 
   const createAccount = async () => {
     if (pending || !name.trim() || !readEnvironmentScope(environmentId, AuthProvidersManageScope))
       return;
     setPending(true);
     const id = ProviderInstanceId.make(`codex_${randomUUID()}`);
-    const result = await update({
-      environmentId,
-      input: {
-        patch: {
-          providerInstances: {
-            ...settings.providerInstances,
-            [id]: {
-              driver: CODEX_DRIVER_KIND,
-              displayName,
-              enabled: true,
-              config: { enabled: true, setupMode: "managed" },
-            },
-          },
-        },
+    const modeToCreate = setupMode;
+    const result = await persistProviderInstance({
+      operation: "create",
+      instanceId: id,
+      instance: {
+        driver: CODEX_DRIVER_KIND,
+        displayName,
+        enabled: true,
+        config: { enabled: true, setupMode: modeToCreate },
       },
     });
     if (result._tag === "Success") {
       onAccountCreated?.(id, displayName);
+      setCreatedSetupMode(modeToCreate);
       setInstanceId(id);
     }
     setPending(false);
@@ -102,11 +114,15 @@ export function AddCodexAccountDialog({
         <WizardPanel>
           {instanceId ? (
             provider?.setup ? (
-              renderSetup(instanceId, provider)
+              renderSetup(instanceId, provider, createdSetupMode)
             ) : (
               <SettingsRow
                 title={gt("Codex runtime")}
-                description={gt("Preparing managed setup.")}
+                description={
+                  createdSetupMode === "existing"
+                    ? gt("Preparing Codex CLI sign-in.")
+                    : gt("Preparing managed setup.")
+                }
               />
             )
           ) : (
@@ -129,6 +145,39 @@ export function AddCodexAccountDialog({
                     onChange={(event) => setName(event.target.value)}
                     placeholder={gt("e.g. Personal or Work")}
                   />
+                }
+              />
+              <SettingsRow
+                title={gt("Connection mode")}
+                description={
+                  setupMode === "existing"
+                    ? gt(
+                        "Uses Codex CLI with an isolated shadow home. Supports in-app usage limits and Fast speed.",
+                      )
+                    : gt("Managed by CheCode via ChatGPT sharing. Usage is tracked on chatgpt.com.")
+                }
+                control={
+                  <Select
+                    value={setupMode}
+                    disabled={pending}
+                    onValueChange={(value) => {
+                      if (value === "existing" || value === "managed") setSelectedSetupMode(value);
+                    }}
+                  >
+                    <SelectTrigger
+                      size="sm"
+                      aria-label={gt("Connection mode")}
+                      className="w-full sm:w-52"
+                    >
+                      <SelectValue>
+                        {setupMode === "existing" ? existingModeLabel : managedModeLabel}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      <SelectItem value="existing">{existingModeLabel}</SelectItem>
+                      <SelectItem value="managed">{managedModeLabel}</SelectItem>
+                    </SelectPopup>
+                  </Select>
                 }
               />
               <MultipleAccountsNote environmentId={environmentId} driver={CODEX_DRIVER_KIND} />

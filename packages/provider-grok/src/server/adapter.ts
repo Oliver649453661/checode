@@ -6,6 +6,10 @@ import {
 } from "./xaiAcpExtension.ts";
 import { discoverGrokSkills, leadingGrokSkillMention } from "./skills.ts";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import {
+  resolveEffectiveProviderBinary,
+  withInAppProviderEnvironment,
+} from "@cheche/shared/DataHome";
 import { resolveSelfInvocation, type SelfInvocation } from "@cheche/shared/nodeRuntime";
 import {
   defaultInstanceIdForDriver,
@@ -499,16 +503,38 @@ export const GrokAdapterV2Driver: ProviderAdapterDriver<GrokSettings, GrokAdapte
   defaultConfig: (): GrokSettings => DEFAULT_GROK_SETTINGS,
   create: Effect.fn("GrokAdapterV2Driver.create")(
     function* (input: ProviderAdapterDriverCreateInput<GrokSettings>) {
+      const host = yield* ProviderHost.ProviderHost;
       const hostEnvironment = yield* HostProcess.Environment;
       const hostPlatform = yield* HostProcess.Platform;
+      const homeDirectory = yield* HostProcess.HomeDirectory;
       const selfInvocation = yield* resolveSelfInvocation();
       const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
       const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
       const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
+      const mergedEnvironment = yield* mergeProviderInstanceEnvironment(
+        input.environment,
+        hostEnvironment,
+      );
+      const environment = withInAppProviderEnvironment(host.paths.baseDir, mergedEnvironment);
+      const settings: GrokSettings = {
+        ...input.config,
+        enabled: input.enabled,
+        get binaryPath() {
+          return resolveEffectiveProviderBinary({
+            configuredPath: input.config.binaryPath,
+            defaultCommand: "grok",
+            cliId: "grok",
+            baseDir: host.paths.baseDir,
+            env: environment,
+            homeDirectory,
+            platform: hostPlatform,
+          });
+        },
+      };
       return yield* makeGrokAdapterV2({
         instanceId: input.instanceId,
-        settings: { ...input.config, enabled: input.enabled },
-        environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
+        settings,
+        environment,
         hostPlatform,
         selfInvocation,
         continuationRequests,

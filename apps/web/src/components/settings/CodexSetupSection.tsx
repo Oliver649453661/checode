@@ -50,6 +50,7 @@ import { OpenAI } from "../Icons";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { SettingsRow } from "./settingsLayout";
 import { AddCodexAccountDialog } from "./AddCodexAccountDialog";
+import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
 import { getOnboardingProviderState } from "../../onboarding/providerReadiness.logic";
 import { getProviderSummary } from "./providerStatus";
 import {
@@ -230,10 +231,12 @@ export function CodexSetupSection(props: CodexSetupSectionProps) {
 
 export function AddManagedCodexAccountDialog({
   environmentId,
+  environmentLabel,
   onClose,
   onAccountCreated,
 }: {
   readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
   readonly onClose: () => void;
   readonly onAccountCreated?:
     | ((instanceId: ProviderInstanceId, displayName: string) => void)
@@ -245,22 +248,33 @@ export function AddManagedCodexAccountDialog({
       environmentId={environmentId}
       onClose={onClose}
       onAccountCreated={onAccountCreated}
-      renderSetup={(instanceId, provider) => (
-        <ManagedCodexSetup
-          key={instanceId}
-          environmentId={environmentId}
-          instanceId={instanceId}
-          provider={provider}
-          mode="managed"
-          enabled
-          readOnly={!canManageProviders}
-          autoStart
-          onAutoStartConsumed={noop}
-          onModeChange={noop}
-          onSignInCancelled={onClose}
-          allowExistingCli={false}
-        />
-      )}
+      renderSetup={(instanceId, provider, setupMode) =>
+        setupMode === "existing" ? (
+          <ProviderAuthenticationSection
+            key={instanceId}
+            environmentId={environmentId}
+            environmentLabel={environmentLabel}
+            instanceId={instanceId}
+            provider={provider}
+            readOnly={!canManageProviders}
+          />
+        ) : (
+          <ManagedCodexSetup
+            key={instanceId}
+            environmentId={environmentId}
+            instanceId={instanceId}
+            provider={provider}
+            mode="managed"
+            enabled
+            readOnly={!canManageProviders}
+            autoStart
+            onAutoStartConsumed={noop}
+            onModeChange={noop}
+            onSignInCancelled={onClose}
+            allowExistingCli={false}
+          />
+        )
+      }
     />
   );
 }
@@ -1043,6 +1057,16 @@ function ManagedCodexSetup({
                 >
                   <T>Change account</T>
                 </Button>
+                {allowExistingCli ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={readOnly || busy}
+                    onClick={() => onModeChange("existing")}
+                  >
+                    <T>Use existing CLI</T>
+                  </Button>
+                ) : null}
                 <Button
                   size="sm"
                   variant="ghost"

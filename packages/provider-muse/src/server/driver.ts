@@ -1,6 +1,11 @@
 import { ProviderDriverKind, type ServerProvider } from "@cheche/contracts";
 import { MuseSettings } from "../settings.ts";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import {
+  resolveEffectiveProviderBinary,
+  resolveManagedProviderExecutable,
+  withInAppProviderEnvironment,
+} from "@cheche/shared/DataHome";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Ref from "effect/Ref";
@@ -13,7 +18,6 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ProviderLatestVersions from "@cheche/provider-core/server/ProviderLatestVersions";
 import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
 import * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSessions";
-import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
 import { makeMuseTextGeneration } from "./textGeneration.ts";
 import { ProviderDriverError } from "@cheche/provider-core/server/errors";
 import { makeMuseAdapterV2 } from "./adapter.ts";
@@ -36,6 +40,7 @@ import {
 import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import {
   makeCachedProviderMaintenanceResolution,
+  makeManualOnlyProviderMaintenanceCapabilities,
   resolveProviderMaintenanceCapabilitiesEffect,
 } from "@cheche/provider-core/server/maintenanceResolver";
 import {
@@ -87,15 +92,29 @@ export const MuseDriver: ProviderDriver<
     const { cwd } = host.paths;
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const hostEnvironment = yield* HostProcess.Environment;
+    const homeDirectory = yield* HostProcess.HomeDirectory;
+    const platform = yield* HostProcess.Platform;
     // Drop an inherited META_API_KEY so Muse uses its login; an instance value still wins.
-    const processEnvironment = yield* mergeProviderInstanceEnvironment(
+    const mergedEnvironment = yield* mergeProviderInstanceEnvironment(
       environment,
       makeMuseEnvironment(hostEnvironment),
     );
+    const processEnvironment = withInAppProviderEnvironment(host.paths.baseDir, mergedEnvironment);
     const effectiveConfig = {
       ...config,
       enabled,
-      binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
+      // An install or update may complete while this provider instance is already running.
+      get binaryPath() {
+        return resolveEffectiveProviderBinary({
+          configuredPath: config.binaryPath,
+          defaultCommand: "muse",
+          cliId: "muse",
+          baseDir: host.paths.baseDir,
+          env: processEnvironment,
+          homeDirectory,
+          platform,
+        });
+      },
     } satisfies MuseSettings;
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
@@ -130,20 +149,44 @@ export const MuseDriver: ProviderDriver<
       );
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const resolveInstallation = yield* makeCachedProviderMaintenanceResolution(
-      resolveProviderMaintenanceCapabilitiesEffect(museMaintenance, {
-        binaryPath: effectiveConfig.binaryPath,
-        env: processEnvironment,
-        npmCacheDir: path.join(host.paths.providerStatusCacheDir, "npm"),
-      }).pipe(
+      Effect.suspend(() =>
+        resolveProviderMaintenanceCapabilitiesEffect(museMaintenance, {
+          binaryPath: effectiveConfig.binaryPath,
+          env: processEnvironment,
+          npmCacheDir: path.join(host.paths.providerStatusCacheDir, "npm"),
+        }),
+      ).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       ),
     );
+    const managedMaintenance = makeManualOnlyProviderMaintenanceCapabilities({
+      provider: DRIVER_KIND,
+      packageName: null,
+    });
+    let lastExternalBinaryPath: string | undefined;
     const resolveMaintenance = Effect.fn("MuseDriver.resolveMaintenance")(function* (options?: {
       readonly fresh?: boolean;
+      readonly skipLatestVersion?: boolean;
     }) {
-      const capabilities = yield* resolveInstallation(options);
+      const liveBinary = effectiveConfig.binaryPath;
+      const managed = resolveManagedProviderExecutable(host.paths.baseDir, "muse");
+      const isManaged =
+        managed !== undefined &&
+        (platform === "win32"
+          ? liveBinary.toLowerCase() === managed.toLowerCase()
+          : liveBinary === managed);
+      if (isManaged) {
+        return managedMaintenance;
+      }
+      const binaryChanged =
+        lastExternalBinaryPath !== undefined && lastExternalBinaryPath !== liveBinary;
+      lastExternalBinaryPath = liveBinary;
+      const capabilities = yield* resolveInstallation(binaryChanged ? { fresh: true } : options);
+      if (options?.skipLatestVersion) {
+        return capabilities;
+      }
       // The maintenance runner requests fresh capabilities around an explicit update
       // and needs the native target version to verify that the command actually upgraded.
       const latestVersion =
@@ -161,9 +204,10 @@ export const MuseDriver: ProviderDriver<
         host.settings.get.pipe(
           Effect.orDie,
           Effect.flatMap((settings) =>
-            settings.enableProviderUpdateChecks
-              ? resolveMaintenance(options)
-              : resolveInstallation(options),
+            resolveMaintenance({
+              ...options,
+              skipLatestVersion: !settings.enableProviderUpdateChecks,
+            }),
           ),
         ),
       getSettings: snapshotSettings.getSettings,
@@ -171,7 +215,9 @@ export const MuseDriver: ProviderDriver<
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       initialSnapshot: (settings) =>
         makePendingMuseProvider(settings.provider).pipe(Effect.map(stampIdentity)),
-      checkProvider: checkMuseProviderStatus(effectiveConfig, processEnvironment, cwd).pipe(
+      checkProvider: Effect.suspend(() =>
+        checkMuseProviderStatus(effectiveConfig, processEnvironment, cwd),
+      ).pipe(
         Effect.map(stampIdentity),
         Effect.flatMap(withLatestUsage),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

@@ -13,12 +13,6 @@ import { monitorHoldsWakeCompletion } from "@cheche/shared/orchestrationV2Pendin
 import type { ClientSettings } from "@cheche/contracts/settings";
 import * as Option from "effect/Option";
 import type { AtomRegistry } from "effect/reactivity";
-import {
-  CircleAlertIcon,
-  CircleCheckIcon,
-  MessageCircleQuestionIcon,
-  ShieldQuestionIcon,
-} from "lucide-react";
 
 import { getClientSettings, subscribeClientSettings } from "../hooks/useSettings";
 import { isWindowsPlatform } from "../lib/utils";
@@ -26,14 +20,18 @@ import { environmentSummaries } from "../state/presentation";
 import { environmentShell } from "../state/shell";
 import { environmentThreadShells } from "../state/threads";
 import {
+  getNotificationCardIcon,
   hasDesktopNotifications,
   hasNotificationSound,
+  type NotificationBadgeTone,
   playNotificationSound,
+  resolveNotificationBadgeTone,
   setNotificationBadge,
   threadNotificationTag,
   unlockNotificationAudio,
 } from "../threadNotifications";
 import { resolveBackgroundThreadRequest } from "./backgroundThreadAnnouncement";
+import { ThreadNotificationSeal } from "./NotificationSealIcon";
 import { resolveSidebarThreadStatus, type SidebarThreadStatus } from "./Sidebar.logic";
 import {
   createThreadNotificationGate,
@@ -69,18 +67,44 @@ export function startThreadNotifications(
 ): () => void {
   const pending = new Map<
     string,
-    { environmentId: EnvironmentId; threadId: ThreadId; notification: Notification }
+    {
+      environmentId: EnvironmentId;
+      threadId: ThreadId;
+      notification: Notification;
+      tone: NotificationBadgeTone;
+    }
   >();
   const watched = new Map<EnvironmentId, WatchedEnvironment>();
+
+  const pendingTone = (): NotificationBadgeTone | null =>
+    pending.size === 0
+      ? null
+      : resolveNotificationBadgeTone(Array.from(pending.values(), (entry) => entry.tone));
+
+  let lastBadgeCount: number | null = null;
+  let lastBadgeTone: NotificationBadgeTone | null = null;
+
+  const syncPendingBadge = (options?: { readonly force?: boolean }) => {
+    const count = pending.size;
+    const tone = pendingTone();
+    if (!options?.force && lastBadgeCount === count && lastBadgeTone === tone) {
+      return;
+    }
+    lastBadgeCount = count;
+    lastBadgeTone = tone;
+    if (tone === null) setNotificationBadge(0);
+    else setNotificationBadge(count, tone);
+  };
 
   const trackNotification = (
     environmentId: EnvironmentId,
     threadId: ThreadId,
     notification: Notification,
+    tone: NotificationBadgeTone,
   ) => {
     pending.get(notification.tag)?.notification.close();
-    pending.set(notification.tag, { environmentId, threadId, notification });
-    setNotificationBadge(pending.size);
+    pending.set(notification.tag, { environmentId, threadId, notification, tone });
+    syncPendingBadge();
   };
   // Toast ids by thread key, so hiding or opening a thread, or removing its environment, closes them.
   const openToasts = new Map<string, Array<ToastId>>();
@@ -117,17 +141,23 @@ export function startThreadNotifications(
     const shouldClose = (key: string) => hidden.has(key) || (live !== null && !live.has(key));
     closeToasts(shouldClose);
     const count = pending.size;
+    const priorTone = pendingTone();
     for (const [tag, entry] of pending) {
       if (!shouldClose(threadKey(entry))) continue;
       entry.notification.close();
       pending.delete(tag);
     }
-    if (count !== pending.size) setNotificationBadge(pending.size);
+    if (count !== pending.size || priorTone !== pendingTone()) syncPendingBadge();
   };
-  const clearPending = () => {
+  const clearPending = (syncBadge = true) => {
     for (const { notification } of pending.values()) notification.close();
     pending.clear();
-    setNotificationBadge(0);
+    if (syncBadge) {
+      syncPendingBadge();
+    } else {
+      lastBadgeCount = 0;
+      lastBadgeTone = null;
+    }
   };
 
   const present = (
@@ -144,6 +174,8 @@ export function startThreadNotifications(
       return;
     const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
     const active = activeThread();
+    const tone: NotificationBadgeTone =
+      kind === "completion" ? "completion" : status === "failed" ? "failed" : "attention";
     const title =
       kind === "completion"
         ? m(msg("Thread completed"))
@@ -175,18 +207,7 @@ export function startThreadNotifications(
         description: thread.title,
         data: {
           hideCopyButton: true,
-          leadingIcon:
-            kind === "completion" ? (
-              <CircleCheckIcon aria-hidden className="size-4 text-success-foreground" />
-            ) : status === "approval" ? (
-              <ShieldQuestionIcon aria-hidden className="size-4 text-warning-foreground" />
-            ) : status === "limited" ? (
-              <CircleAlertIcon aria-hidden className="size-4 text-warning-foreground" />
-            ) : status === "failed" ? (
-              <CircleAlertIcon aria-hidden className="size-4 text-destructive-foreground" />
-            ) : (
-              <MessageCircleQuestionIcon aria-hidden className="size-4 text-info-foreground" />
-            ),
+          leadingIcon: <ThreadNotificationSeal tone={tone} />,
         },
         actionProps: {
           children: m(msg("Open thread")),
@@ -210,14 +231,16 @@ export function startThreadNotifications(
     )
       return;
     try {
+      const icon = getNotificationCardIcon(tone);
       const notification = new Notification(title, {
         body: thread.title,
         tag: threadNotificationTag(environmentId, thread.id),
         silent: true,
+        ...(icon ? { icon } : {}),
         // Windows drops clicks after a toast moves into Notification Center.
         requireInteraction: kind === "completion" && isWindowsPlatform(navigator.platform),
       });
-      trackNotification(environmentId, thread.id, notification);
+      trackNotification(environmentId, thread.id, notification, tone);
       notification.addEventListener("click", () => {
         notification.close();
         window.focus();
@@ -380,12 +403,13 @@ export function startThreadNotifications(
     const activeIds = new Set(registry.get(environmentSummaries.environmentIdsAtom));
     closeToasts((key) => !activeIds.has(parseThreadKey(key).environmentId));
     const count = pending.size;
+    const priorTone = pendingTone();
     for (const [tag, entry] of pending) {
       if (activeIds.has(entry.environmentId)) continue;
       entry.notification.close();
       pending.delete(tag);
     }
-    if (count !== pending.size) setNotificationBadge(pending.size);
+    if (count !== pending.size || priorTone !== pendingTone()) syncPendingBadge();
   };
 
   // Listeners that only exist for some notification modes, rebuilt when the mode changes.
@@ -394,16 +418,25 @@ export function startThreadNotifications(
   const applyMode = () => {
     const nextMode = getClientSettings().notificationMode;
     if (nextMode === appliedMode) return;
+    const isInitialApply = appliedMode === null;
     appliedMode = nextMode;
     stopModeListeners();
-    clearPending();
+    if (isInitialApply) {
+      // Clear any OS badge left behind by a prior crashed or reloaded renderer once at startup.
+      syncPendingBadge({ force: true });
+    } else {
+      clearPending();
+    }
     const stops: Array<() => void> = [];
     if (hasDesktopNotifications(nextMode)) {
-      const unsubscribeBadgeClear = window.desktopBridge?.onNotificationBadgeClear(clearPending);
-      window.addEventListener("focus", clearPending);
+      const onNativeBadgeClear = () => clearPending(false);
+      const onWindowFocus = () => clearPending();
+      const unsubscribeBadgeClear =
+        window.desktopBridge?.onNotificationBadgeClear(onNativeBadgeClear);
+      window.addEventListener("focus", onWindowFocus);
       stops.push(() => {
         unsubscribeBadgeClear?.();
-        window.removeEventListener("focus", clearPending);
+        window.removeEventListener("focus", onWindowFocus);
         clearPending();
       });
     }

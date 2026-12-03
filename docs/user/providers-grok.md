@@ -4,14 +4,14 @@ Run xAI's [Grok Build CLI](https://x.ai/cli) in CheCode using your xAI subscript
 
 ## Set up Grok Build
 
-1. Install the Grok Build CLI (`@xai-official/grok`) on the machine running your CheCode server.
+1. Download the managed **Grok Build CLI** directly in **Settings → Providers → Grok**, or install `@xai-official/grok` manually on the machine running your CheCode server.
 2. Authenticate on that machine:
    - Run `grok login` (or `grok login --device-auth` on a headless/remote host), **or**
    - Set `XAI_API_KEY` in the Grok instance's **Environment** settings.
 3. Open **Settings → Providers**, enable **Grok Build**, and refresh. Set **Binary path** if `grok` isn't on the server's `PATH`.
 
 - **Multiple accounts**: Use a separate `GROK_HOME` environment variable per provider instance to isolate logins and usage.
-- **Updates**: In-app updates follow your install method (standalone script, Homebrew, mise, or Nix—update Nix and pinned installs via their package manager).
+- **Updates**: Managed installs update in-app inside CheCode's data directory (manually or automatically when idle via **Settings → Maintenance → Auto-update provider CLIs**). External installs follow your install method (standalone script, Homebrew, mise, or Nix—update Nix and pinned installs via their package manager).
 
 ## Capabilities and limits
 

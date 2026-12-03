@@ -13332,5 +13332,21 @@
   "e1a02bb88a3bbb1d": "会话副本已保存，请重试以重新打开终端。",
   "e43650a5ae2dc72d": "共享代码评审草稿意见，并将其发送到同一工作树下的其他对话。",
   "e73e1115fbe0de91": "工作目录",
-  "fa99334bd3b599de": "上一次分叉尚未获得确认结果。"
+  "fa99334bd3b599de": "上一次分叉尚未获得确认结果。",
+  "3eb79ada0dac28a4": "Codex CLI（支持应用内额度）",
+  "7d8b9f29ec6b13b3": "由 CheCode 通过 ChatGPT 订阅共享托管，额度需在 chatgpt.com 查看。",
+  "9f14d884fea4f215": "ChatGPT 订阅共享",
+  "b19d43c3597ea7a2": "正在准备 Codex CLI 登录。",
+  "db5121b560773bec": "连接模式",
+  "f0bbef0b43875dab": "使用 Codex CLI 与独立影子目录，支持应用内限额查看与 Fast 速度。",
+  "dbad0c2ec5dedd68": "托管 CLI v{version} 就绪 · 发现新版 v{latest}",
+  "0de6f13d3a4e5767": "更新到 v{version}",
+  "634bd7e2126b35ff": "Grok Build CLI",
+  "47142b8c5374060c": "Muse Code CLI",
+  "4c0863de527000a6": "Pi CLI",
+  "dd87343352ef4cc9": "fx CLI",
+  "a33a6a8c6adfa161": "自动更新提供方 CLI",
+  "5916bdcbbdc816ca": "空闲时在后台自动更新已安装的提供方 CLI。需要先开启“提供方更新检查”。",
+  "5351078089771d70": "将自动更新提供方 CLI 重置为默认值",
+  "1446012f3ee4f706": "自动 后台 更新 提供方 cli 托管 运行时 空闲 codex claude antigravity grok muse kiro opencode pi fx"
 }

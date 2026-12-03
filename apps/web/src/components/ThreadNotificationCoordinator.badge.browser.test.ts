@@ -247,8 +247,9 @@ it.each(["hasPendingApprovals", "hasPendingUserInput"] as const)(
     await using app = setup();
     app.start();
     state.shells.set("one", shell({ [flag]: true }));
-    expect(state.badge).toHaveBeenLastCalledWith(1);
+    expect(state.badge).toHaveBeenLastCalledWith(1, "attention");
     const notification = TestNotification.sent[0]!;
+    expect(notification.options.icon).toMatch(/^data:image\/png;base64,/);
     notification.dispatchEvent(new Event("click"));
     expect(state.navigate).toHaveBeenCalledWith({
       to: "/$environmentId/$threadId",
@@ -291,7 +292,37 @@ it("presents completion notifications and sound as soon as the shell completes",
     }),
   );
   expect(TestNotification.sent.map((sent) => sent.title)).toEqual(["Thread completed"]);
+  expect(TestNotification.sent[0]?.options.icon).toMatch(/^data:image\/png;base64,/);
+  expect(state.badge).toHaveBeenLastCalledWith(1, "completion");
   expect(state.sound).toHaveBeenCalledWith("completion", expect.any(Function));
+});
+
+it("prioritizes failed and attention badge tones over completion and steps down as notifications close", async () => {
+  await using app = setup();
+  state.shells.set("one", shell({ id: "done" }, { id: "asking" }, { id: "broken" }));
+  app.start();
+
+  const completed = {
+    id: "done",
+    latestTurn: {
+      turnId: "turn-done",
+      state: "completed",
+      completedAt: "2026-09-13T07:00:01.000Z",
+    },
+  };
+  state.shells.set("one", shell(completed, { id: "asking" }, { id: "broken" }));
+  expect(state.badge).toHaveBeenLastCalledWith(1, "completion");
+
+  const asking = { id: "asking", hasPendingApprovals: true };
+  state.shells.set("one", shell(completed, asking, { id: "broken" }));
+  expect(state.badge).toHaveBeenLastCalledWith(2, "attention");
+
+  const broken = {
+    id: "broken",
+    latestTurn: { turnId: "turn-err", state: "error", completedAt: "2026-09-13T07:00:02.000Z" },
+  };
+  state.shells.set("one", shell(completed, asking, broken));
+  expect(state.badge).toHaveBeenLastCalledWith(3, "failed");
 });
 
 it.each([

@@ -730,11 +730,23 @@ export function withInAppProviderEnvironment(
   } catch {}
   const isWinPath = /^[A-Za-z]:[\\/]/.test(baseDir) || baseDir.startsWith("\\\\");
   const sep = isWinPath ? ";" : ":";
-  const pathKey = Object.keys(next).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
-  const existing = next[pathKey] ?? "";
+  const pathKeys = Object.keys(next).filter((k) => k.toUpperCase() === "PATH");
+  const canonicalKey = isWinPath ? "PATH" : (pathKeys[0] ?? "PATH");
+  const existing =
+    (isWinPath ? (next["PATH"] ?? next["Path"] ?? next["path"]) : next[canonicalKey]) ?? "";
+  if (isWinPath) {
+    for (const key of pathKeys) {
+      if (key !== canonicalKey) delete next[key];
+    }
+  }
   const parts = existing.split(sep).filter((entry) => entry.length > 0);
-  if (!parts.includes(shimsDir)) {
-    next[pathKey] = [shimsDir, ...parts].join(sep);
+  const alreadyPresent = isWinPath
+    ? parts.some((entry) => entry.toLowerCase() === shimsDir.toLowerCase())
+    : parts.includes(shimsDir);
+  if (!alreadyPresent) {
+    next[canonicalKey] = [shimsDir, ...parts].join(sep);
+  } else if (isWinPath && next[canonicalKey] === undefined) {
+    next[canonicalKey] = existing;
   }
   return next;
 }
@@ -742,10 +754,13 @@ export function withInAppProviderEnvironment(
 const MANAGED_BINARY_CANDIDATES = {
   claude: ["package/claude.exe", "package/claude", "package/cli.js", "claude.exe", "claude"],
   codex: ["package/vendor/codex.exe", "package/vendor/codex", "codex.exe", "codex"],
+  grok: ["package/bin/grok.exe", "package/bin/grok", "grok.exe", "grok"],
   kiro: ["kirocli/bin/kiro-cli.exe", "kirocli/bin/kiro-cli", "kiro-cli.exe", "kiro-cli"],
+  muse: ["muse.exe", "muse"],
   opencode: ["package/bin/opencode.exe", "package/bin/opencode", "opencode.exe", "opencode"],
   gemini: ["package/bundle/gemini.js", "gemini.js"],
   pi: ["pi.exe", "pi/pi"],
+  fx: ["fx"],
 } as const;
 
 type LocalCli = keyof typeof MANAGED_BINARY_CANDIDATES;
@@ -762,6 +777,58 @@ function isRegularFile(filePath: string): boolean {
   }
 }
 
+function isExecutableFile(filePath: string, platform: NodeJS.Platform): boolean {
+  if (!isRegularFile(filePath)) return false;
+  if (platform === "win32") return true;
+  try {
+    NodeFS.accessSync(filePath, NodeFS.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface SetupRecordsCacheEntry {
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly versions: ReadonlyMap<string, string>;
+}
+
+const setupRecordsCache = new Map<string, SetupRecordsCacheEntry>();
+
+function readManagedCliVersion(recordsPath: string, cliId: LocalCli): string | undefined {
+  let stat: NodeFS.Stats;
+  try {
+    stat = NodeFS.statSync(recordsPath);
+  } catch {
+    setupRecordsCache.delete(recordsPath);
+    return undefined;
+  }
+  const cached = setupRecordsCache.get(recordsPath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.versions.get(cliId);
+  }
+  try {
+    const parsed = JSON.parse(NodeFS.readFileSync(recordsPath, "utf8")) as Record<
+      string,
+      { readonly version?: unknown }
+    >;
+    const versions = new Map<string, string>();
+    for (const [id, record] of Object.entries(parsed)) {
+      const rawVer = record?.version;
+      if (typeof rawVer === "string" && SAFE_ID_PATTERN.test(rawVer) && !rawVer.includes("..")) {
+        versions.set(id, rawVer);
+      }
+    }
+    if (setupRecordsCache.size >= 32) setupRecordsCache.clear();
+    setupRecordsCache.set(recordsPath, { mtimeMs: stat.mtimeMs, size: stat.size, versions });
+    return versions.get(cliId);
+  } catch {
+    setupRecordsCache.delete(recordsPath);
+    return undefined;
+  }
+}
+
 /** Resolves an Agent CLI binary installed in-app under `<baseDir>/providers/bin/<cliId>/versions/<ver>/`. */
 export function resolveManagedProviderExecutable(
   baseDir: string,
@@ -770,19 +837,7 @@ export function resolveManagedProviderExecutable(
   const p = pathModuleFor(baseDir);
   const providersRoot = p.join(baseDir, "providers");
   const recordsPath = p.join(providersRoot, "setup.json");
-  let version: string | undefined;
-  try {
-    const parsed = JSON.parse(NodeFS.readFileSync(recordsPath, "utf8")) as Record<
-      string,
-      { readonly version?: unknown }
-    >;
-    const rawVer = parsed[cliId]?.version;
-    if (typeof rawVer === "string" && SAFE_ID_PATTERN.test(rawVer) && !rawVer.includes("..")) {
-      version = rawVer;
-    }
-  } catch {
-    return undefined;
-  }
+  const version = readManagedCliVersion(recordsPath, cliId);
   if (!version) return undefined;
   const verRoot = p.join(providersRoot, "bin", cliId, "versions", version);
   const candidates: readonly string[] = MANAGED_BINARY_CANDIDATES[cliId];
@@ -823,14 +878,14 @@ function isCommandOnPath(
   const rawPath = env["PATH"] ?? env["Path"] ?? env["path"] ?? "";
   if (!rawPath) return undefined;
   const sep = platform === "win32" ? ";" : ":";
-  const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ".com", ""] : [""];
+  const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ".com"] : [""];
   const joiner = platform === "win32" ? NodePath.win32.join : NodePath.join;
   for (const rawDir of rawPath.split(sep)) {
     const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
     if (!dir) continue;
     for (const ext of exts) {
       const candidate = joiner(dir, `${commandName}${ext}`);
-      if (isRegularFile(candidate)) return candidate;
+      if (isExecutableFile(candidate, platform)) return candidate;
     }
   }
   return undefined;
@@ -902,6 +957,15 @@ export function findOffPathProviderExecutable(
       const agentDir = env["PI_CODING_AGENT_DIR"] || NodePath.win32.join(home, ".pi", "agent");
       fallbacks.push(NodePath.win32.join(agentDir, "bin", "pi.cmd"));
       if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "pi.cmd"));
+    } else if (cliId === "grok") {
+      const grokHome = env["GROK_HOME"]?.trim() || (home ? NodePath.win32.join(home, ".grok") : "");
+      if (grokHome) fallbacks.push(NodePath.win32.join(grokHome, "bin", "grok.exe"));
+      if (home) fallbacks.push(NodePath.win32.join(home, ".local", "bin", "grok.exe"));
+      if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "grok.cmd"));
+    } else if (cliId === "muse") {
+      if (home) fallbacks.push(NodePath.win32.join(home, ".local", "bin", "muse.exe"));
+      if (localAppData)
+        fallbacks.push(NodePath.win32.join(localAppData, "muse", "bin", "muse.exe"));
     }
   } else {
     if (cliId === "claude") {
@@ -934,6 +998,17 @@ export function findOffPathProviderExecutable(
         NodePath.posix.join(agentDir, "bin", "pi"),
         NodePath.posix.join(home, ".local", "bin", "pi"),
       );
+    } else if (cliId === "grok") {
+      const grokHome = env["GROK_HOME"]?.trim() || (home ? NodePath.posix.join(home, ".grok") : "");
+      if (grokHome) fallbacks.push(NodePath.posix.join(grokHome, "bin", "grok"));
+      if (home) fallbacks.push(NodePath.posix.join(home, ".local", "bin", "grok"));
+      fallbacks.push("/opt/homebrew/bin/grok", "/usr/local/bin/grok");
+    } else if (cliId === "muse") {
+      if (home) fallbacks.push(NodePath.posix.join(home, ".local", "bin", "muse"));
+      fallbacks.push("/opt/homebrew/bin/muse", "/usr/local/bin/muse");
+    } else if (cliId === "fx") {
+      if (home) fallbacks.push(NodePath.posix.join(home, ".local", "bin", "fx"));
+      fallbacks.push("/opt/homebrew/bin/fx", "/usr/local/bin/fx");
     }
   }
 

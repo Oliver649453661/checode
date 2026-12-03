@@ -2,9 +2,9 @@
 // @effect-diagnostics globalTimers:off -- Spawn timeout guard for non-Effect CLI probe/extract calls.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
-import { finished } from "node:stream/promises";
+import * as NodeStreamPromises from "node:stream/promises";
 import { killProcessTreeSync, spawnCli } from "@cheche/shared/SpawnCli";
-import { extractTarGz } from "./Archive.ts";
+import { decompressBrotliFile, extractTarGz } from "./Archive.ts";
 import type { LifecycleRuntime, SetupFs, SpawnInput, SpawnResult } from "./Types.ts";
 
 /** Injectable fs surface (writes go strictly under the CheCode data root). */
@@ -54,6 +54,22 @@ export function createNodeFs(): SetupFs {
       }
     },
     readBytes: (targetPath) => NodeFS.promises.readFile(targetPath),
+    readRange: async (targetPath, offset, length) => {
+      if (length <= 0) return new Uint8Array(0);
+      const handle = await NodeFS.promises.open(targetPath, "r");
+      try {
+        const buffer = Buffer.allocUnsafe(length);
+        let filled = 0;
+        while (filled < length) {
+          const { bytesRead } = await handle.read(buffer, filled, length - filled, offset + filled);
+          if (bytesRead === 0) break;
+          filled += bytesRead;
+        }
+        return filled === length ? buffer : buffer.subarray(0, filled);
+      } finally {
+        await handle.close();
+      }
+    },
     mkdir: (targetPath) => NodeFS.mkdirSync(targetPath, { recursive: true }),
     writeFile: (targetPath, data) => NodeFS.writeFileSync(targetPath, data),
     exclusiveCreateFile: (targetPath, data) => {
@@ -68,6 +84,7 @@ export function createNodeFs(): SetupFs {
       }
     },
     rename: (fromPath, toPath) => NodeFS.renameSync(fromPath, toPath),
+    copyFile: (fromPath, toPath) => NodeFS.copyFileSync(fromPath, toPath),
     appendFile: (targetPath, data) => NodeFS.appendFileSync(targetPath, data),
     chmod: (targetPath, mode) => {
       try {
@@ -76,14 +93,38 @@ export function createNodeFs(): SetupFs {
     },
     writeStream: (targetPath) => {
       const stream = NodeFS.createWriteStream(targetPath, { highWaterMark: 4 * 1024 * 1024 });
-      const closed = finished(stream, { cleanup: true });
+      const closed = NodeStreamPromises.finished(stream, { cleanup: true });
       // An open or write error can arrive before the caller reaches end().
-      void closed.catch(() => {});
+      let streamError: unknown;
+      void closed.catch((error: unknown) => {
+        streamError = error;
+      });
       return {
-        write: (chunk) =>
-          new Promise<void>((resolve, reject) => {
-            stream.write(chunk, (error) => (error ? reject(error) : resolve()));
-          }),
+        write: (chunk) => {
+          if (streamError !== undefined) return Promise.reject(streamError);
+          if (stream.write(chunk)) return Promise.resolve();
+          return new Promise<void>((resolve, reject) => {
+            const onDrain = () => {
+              stream.off("error", onError);
+              stream.off("close", onClose);
+              resolve();
+            };
+            const onError = (error: Error) => {
+              stream.off("drain", onDrain);
+              stream.off("close", onClose);
+              reject(error);
+            };
+            const onClose = () => {
+              stream.off("drain", onDrain);
+              stream.off("error", onError);
+              if (streamError !== undefined) reject(streamError);
+              else resolve();
+            };
+            stream.once("drain", onDrain);
+            stream.once("error", onError);
+            stream.once("close", onClose);
+          });
+        },
         end: () => {
           stream.end();
           return closed;
@@ -164,6 +205,7 @@ export function createNodeRuntime(): LifecycleRuntime {
     fetch,
     spawn: nodeSpawnAdapter,
     extractTarGz,
+    decompressBrotliFile,
     hashFile: (targetPath, algorithm) =>
       new Promise((resolve, reject) => {
         const hash = NodeCrypto.createHash(algorithm);

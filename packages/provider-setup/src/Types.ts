@@ -1,5 +1,15 @@
 // @effect-diagnostics extendsNativeError:off -- LifecycleError is used in plain Promise CLI setup helpers outside Effect channels.
-export type ExecutableKind = "claude" | "codex" | "kiro" | "opencode" | "gemini" | "generic";
+export type ExecutableKind =
+  | "claude"
+  | "codex"
+  | "grok"
+  | "kiro"
+  | "muse"
+  | "opencode"
+  | "gemini"
+  | "pi"
+  | "fx"
+  | "generic";
 
 export type DiscoverySource = "managed" | "home-bin" | "path";
 
@@ -43,6 +53,12 @@ export interface LifecycleRuntime {
     maxBytes: number,
     signal?: AbortSignal,
   ): Promise<void>;
+  decompressBrotliFile?(
+    sourcePath: string,
+    destinationPath: string,
+    maxBytes: number,
+    signal?: AbortSignal,
+  ): Promise<void>;
 }
 
 export interface SpawnInput {
@@ -72,10 +88,12 @@ export interface SetupFs {
   readDir(path: string): readonly string[];
   readTextFile(path: string): string | undefined;
   readBytes?(path: string): Uint8Array | undefined | Promise<Uint8Array | undefined>;
+  readRange?(path: string, offset: number, length: number): Promise<Uint8Array | undefined>;
   mkdir(path: string): void;
   writeFile(path: string, data: string | Uint8Array): void;
   exclusiveCreateFile?(path: string, data: string): boolean;
   rename?(fromPath: string, toPath: string): void;
+  copyFile?(fromPath: string, toPath: string): void;
   appendFile(path: string, data: string | Uint8Array): void;
   chmod?(path: string, mode: number): void;
   writeStream(path: string): { write(chunk: Uint8Array): Promise<void>; end(): Promise<void> };

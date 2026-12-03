@@ -24,11 +24,19 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import { FetchHttpClient, HttpClient } from "effect/http";
 
+import * as HostProcess from "@cheche/shared/HostProcess";
 import * as SecretResolver from "@cheche/secret-provider-core/server/SecretResolver";
 import { recipeForDriver, supportsManagedRecipe } from "@cheche/provider-setup";
 
+import {
+  createHttp1DirectDispatcher,
+  createHttp1EnvProxyDispatcher,
+  makeDispatcherFetch,
+} from "../outboundHttp.ts";
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
+import { ProviderDriverError } from "./Errors.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { AnyProviderDriver, ProviderInstance } from "@cheche/provider-core/server/driver";
 
@@ -263,6 +271,83 @@ const isEntryEnabled = Effect.fn("ProviderInstanceRegistry.isEntryEnabled")(func
   return Option.isSome(decoded) && resolveEntryEnabled(entry, decoded.value);
 });
 
+const INSTANCE_PROXY_ENV_NAMES = new Set(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]);
+const DEFAULT_INSTANCE_NO_PROXY = "localhost,127.0.0.1,::1,[::1]";
+
+const isValidInstanceProxyUrl = (value: string | undefined): value is string =>
+  value !== undefined && /^(?:https?|socks5?):\/\//iu.test(value) && URL.canParse(value);
+
+const resolveCaseInsensitiveEnv = (
+  hostEnv: NodeJS.ProcessEnv,
+  overrides: ResolvedProviderInstanceEnvironment,
+): ReadonlyMap<string, string> => {
+  const merged = new Map<string, string>();
+  for (const [key, value] of Object.entries(hostEnv)) {
+    if (value !== undefined) merged.set(key.toUpperCase(), value);
+  }
+  for (const entry of overrides) {
+    merged.set(entry.name.toUpperCase(), entry.value);
+  }
+  return merged;
+};
+
+const buildInstanceProxyDispatcher = (options: {
+  readonly httpProxy: string;
+  readonly httpsProxy: string;
+  readonly noProxy: string;
+}) => {
+  try {
+    return options.httpProxy || options.httpsProxy
+      ? createHttp1EnvProxyDispatcher(options)
+      : createHttp1DirectDispatcher();
+  } catch {
+    return undefined;
+  }
+};
+
+const acquireInstanceProxyHttpOverride = Effect.fn(
+  "ProviderInstanceRegistry.acquireInstanceProxyHttpOverride",
+)(function* (environment: ResolvedProviderInstanceEnvironment, childScope: Scope.Closeable) {
+  const hasExplicitProxyEntry = environment.some((entry) =>
+    INSTANCE_PROXY_ENV_NAMES.has(entry.name.toUpperCase()),
+  );
+  if (!hasExplicitProxyEntry) return undefined;
+
+  const envMap = resolveCaseInsensitiveEnv(yield* HostProcess.Environment, environment);
+  const rawAll = envMap.get("ALL_PROXY")?.trim();
+  const fallbackProxyAll = isValidInstanceProxyUrl(rawAll) ? rawAll : undefined;
+  const rawHttp = envMap.get("HTTP_PROXY")?.trim();
+  const rawHttps = envMap.get("HTTPS_PROXY")?.trim();
+  const httpCandidate = rawHttp === undefined ? fallbackProxyAll : rawHttp;
+  const httpsCandidate = rawHttps === undefined ? fallbackProxyAll : rawHttps;
+  const httpProxy = isValidInstanceProxyUrl(httpCandidate) ? httpCandidate : "";
+  const httpsProxy = isValidInstanceProxyUrl(httpsCandidate) ? httpsCandidate : "";
+  const noProxy = envMap.get("NO_PROXY")?.trim() || DEFAULT_INSTANCE_NO_PROXY;
+
+  const dispatcher = buildInstanceProxyDispatcher({
+    httpProxy,
+    httpsProxy,
+    noProxy,
+  });
+  if (!dispatcher) return undefined;
+
+  yield* Scope.addFinalizer(
+    childScope,
+    Effect.promise(() => dispatcher.destroy()).pipe(Effect.ignore),
+  );
+
+  const customFetch = makeDispatcherFetch(dispatcher);
+  const ambientHttp = yield* Effect.serviceOption(HttpClient.HttpClient);
+  return {
+    customFetch,
+    httpClient: Option.map(ambientHttp, (client) =>
+      HttpClient.transformResponse(client, (responseEffect) =>
+        Effect.provideService(responseEffect, FetchHttpClient.Fetch, customFetch),
+      ),
+    ),
+  };
+});
+
 const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R>(input: {
   readonly driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>;
   readonly blockedReason: BlockedReason;
@@ -380,8 +465,12 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
 
   const childScope = yield* Scope.fork(parentScope);
   let usageAccess = entry.usageAccess === "allowed";
+  const proxyHttpOverride = yield* acquireInstanceProxyHttpOverride(
+    secrets.environment,
+    childScope,
+  );
 
-  const createResult = yield* driver
+  let createEffect: Effect.Effect<ProviderInstance, ProviderDriverError, R> = driver
     .create({
       instanceId,
       displayName: entry.displayName,
@@ -394,7 +483,24 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
           ? typedConfig
           : withSettingsSecrets(typedConfig, secrets.config),
     })
-    .pipe(Effect.provideService(Scope.Scope, childScope), Effect.result);
+    .pipe(Effect.provideService(Scope.Scope, childScope));
+
+  if (proxyHttpOverride !== undefined) {
+    createEffect = Effect.provideService(
+      createEffect,
+      FetchHttpClient.Fetch,
+      proxyHttpOverride.customFetch,
+    );
+    if (Option.isSome(proxyHttpOverride.httpClient)) {
+      createEffect = Effect.provideService(
+        createEffect,
+        HttpClient.HttpClient,
+        proxyHttpOverride.httpClient.value,
+      ) as Effect.Effect<ProviderInstance, ProviderDriverError, R>;
+    }
+  }
+
+  const createResult = yield* Effect.result(createEffect);
   if (createResult._tag === "Failure") {
     yield* Effect.logError("Failed to create provider instance", {
       instanceId: rawInstanceId,

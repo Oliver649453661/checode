@@ -1,8 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Streaming archive I/O belongs to the Node installer.
-import { once } from "node:events";
-import { createReadStream } from "node:fs";
-import { pipeline } from "node:stream/promises";
-import { createGunzip } from "node:zlib";
+import * as NodeEvents from "node:events";
+import * as NodeFS from "node:fs";
+import * as NodeStreamPromises from "node:stream/promises";
+import * as NodeZlib from "node:zlib";
 import { LifecycleError } from "./Types.ts";
 
 export const MAX_ARCHIVE_ENTRIES = 10_000;
@@ -81,9 +81,9 @@ export async function extractTarGz(
     unpack.once("abort", resolve);
   });
   try {
-    await pipeline(
-      createReadStream(file),
-      createGunzip(),
+    await NodeStreamPromises.pipeline(
+      NodeFS.createReadStream(file),
+      NodeZlib.createGunzip(),
       async (chunks) => {
         let expanded = 0;
         for await (const chunk of chunks) {
@@ -91,7 +91,8 @@ export async function extractTarGz(
           if (expanded > maxBytes + 1024 * 1024) {
             throw new LifecycleError("verify", "Archive exceeds cap on decompressed bytes.");
           }
-          if (!unpack.write(chunk)) await once(unpack, "drain", { signal: active });
+          if (!unpack.write(chunk))
+            await NodeEvents.EventEmitter.once(unpack, "drain", { signal: active });
         }
       },
       { signal: active },
@@ -103,5 +104,51 @@ export async function extractTarGz(
     unpack.end();
     await closed;
   }
+  if (failure) throw failure;
+}
+
+/** Stream-decompresses a `.br` binary payload with a strict uncompressed byte cap. */
+export async function decompressBrotliFile(
+  sourcePath: string,
+  destinationPath: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) throw new LifecycleError("cancelled", "Installation cancelled.");
+  const stop = new AbortController();
+  const active = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
+  let failure: Error | undefined;
+  const output = NodeFS.createWriteStream(destinationPath, { highWaterMark: 1024 * 1024 });
+  const closed = new Promise<void>((resolve) => {
+    output.once("close", resolve);
+  });
+  try {
+    await NodeStreamPromises.pipeline(
+      NodeFS.createReadStream(sourcePath, { highWaterMark: 1024 * 1024 }),
+      NodeZlib.createBrotliDecompress({ chunkSize: 256 * 1024 }),
+      async function* (chunks: AsyncIterable<Buffer>) {
+        let expanded = 0;
+        for await (const chunk of chunks) {
+          expanded += chunk.length;
+          if (expanded > maxBytes) {
+            failure = new LifecycleError("verify", "Brotli binary exceeds cap on extracted bytes.");
+            stop.abort();
+            throw failure;
+          }
+          yield chunk;
+        }
+      },
+      output,
+      { signal: active },
+    );
+  } catch (error) {
+    if (!output.closed) {
+      output.destroy();
+      await closed;
+    }
+    if (signal?.aborted) throw new LifecycleError("cancelled", "Installation cancelled.");
+    throw failure ?? error;
+  }
+  if (!output.closed) await closed;
   if (failure) throw failure;
 }

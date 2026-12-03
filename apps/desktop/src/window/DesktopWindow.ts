@@ -157,6 +157,10 @@ export class DesktopWindow extends Context.Service<
     readonly runMainContentsCommand: (command: MainWindowContentsCommand) => Effect.Effect<void>;
     readonly syncAppearance: Effect.Effect<void>;
     readonly syncWindowsTray: Effect.Effect<void>;
+    readonly syncWindowsTrayBadge?: (badge: {
+      readonly image: Electron.NativeImage | null;
+      readonly description: string;
+    }) => void;
     readonly onMainWindowHide?: (listener: (window: Electron.BrowserWindow) => void) => () => void;
   }
 >()("@cheche/desktop/window/DesktopWindow") {}
@@ -1409,6 +1413,9 @@ export const make = Effect.gen(function* () {
     syncWindowsTray: Effect.sync(() => {
       activeWindowsTray?.syncEnabled();
     }),
+    syncWindowsTrayBadge: (badge) => {
+      activeWindowsTray?.setNotificationBadge(badge);
+    },
     syncAppearance: Effect.gen(function* () {
       const shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
       yield* electronWindow.syncAllAppearance((window, { titleBarOverlay }) =>

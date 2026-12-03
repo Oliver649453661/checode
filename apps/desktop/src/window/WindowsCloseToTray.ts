@@ -16,6 +16,8 @@ export function makeWindowsCloseToTray(
   },
 ) {
   let tray: Electron.Tray | undefined;
+  let badgeImage: Electron.NativeImage | null = null;
+  let badgeDescription = "";
   let enabled = false;
   let hiddenToTray = false;
   let minimizedAfterFailure = false;
@@ -40,6 +42,20 @@ export function makeWindowsCloseToTray(
   const reveal = () => {
     if (canInteract()) options.reveal();
   };
+  const applyTrayBadge = () => {
+    if (!tray) return;
+    const baseTooltip = options.tooltip ?? options.appName;
+    try {
+      if (badgeImage && !badgeImage.isEmpty()) {
+        tray.setImage?.(badgeImage);
+      } else if (options.iconPath) {
+        tray.setImage?.(options.iconPath);
+      }
+      tray.setToolTip(badgeDescription ? `${baseTooltip} - ${badgeDescription}` : baseTooltip);
+    } catch {
+      // Ignore transient shell notification area failures while updating badge appearance.
+    }
+  };
   const ensureTray = () => {
     if (tray || !options.iconPath) return;
     try {
@@ -47,6 +63,7 @@ export function makeWindowsCloseToTray(
       tray.setToolTip(options.tooltip ?? options.appName);
       tray.on("click", reveal);
       tray.setContextMenu(buildMenu());
+      if (badgeImage || badgeDescription) applyTrayBadge();
       unsubscribeLocale = onLocaleChange(() => {
         if (tray && !window.isDestroyed()) tray.setContextMenu(buildMenu());
       });
@@ -85,6 +102,8 @@ export function makeWindowsCloseToTray(
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    badgeImage = null;
+    badgeDescription = "";
     destroyTray();
     window.removeListener("show", onShow);
     window.removeListener("session-end", onSessionEnd);
@@ -95,6 +114,17 @@ export function makeWindowsCloseToTray(
 
   return {
     syncEnabled,
+    setNotificationBadge(badge: {
+      readonly image: Electron.NativeImage | null;
+      readonly description: string;
+    }) {
+      if (badgeImage === badge.image && badgeDescription === badge.description) {
+        return;
+      }
+      badgeImage = badge.image;
+      badgeDescription = badge.description;
+      applyTrayBadge();
+    },
     handleClose(event: Electron.Event) {
       if (!syncEnabled() || minimizedAfterFailure || (!hiddenToTray && !window.isVisible())) {
         return;

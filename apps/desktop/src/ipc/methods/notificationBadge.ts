@@ -1,44 +1,98 @@
+import { NotificationBadgeToneSchema, type NotificationBadgeTone } from "@cheche/contracts";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Electron from "electron";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as HostProcess from "@cheche/shared/HostProcess";
 
 import * as ElectronApp from "../../electron/ElectronApp.ts";
+import * as DesktopWindow from "../../window/DesktopWindow.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import { SET_NOTIFICATION_BADGE_CHANNEL } from "../channels.ts";
 
+const PngDataUrl = Schema.String.check(
+  Schema.isMaxLength(16_384),
+  Schema.isPattern(/^data:image\/png;base64,[a-z0-9+/]+={0,2}$/i),
+);
+
+const TrayPngDataUrl = Schema.String.check(
+  Schema.isMaxLength(24_576),
+  Schema.isPattern(/^data:image\/png;base64,[a-z0-9+/]+={0,2}$/i),
+);
+
 const NotificationBadge = Schema.Struct({
   count: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2_147_483_647 })),
-  image: Schema.NullOr(
-    Schema.String.check(
-      Schema.isMaxLength(16_384),
-      Schema.isPattern(/^data:image\/png;base64,[a-z0-9+/]+={0,2}$/i),
-    ),
-  ),
+  image: Schema.NullOr(PngDataUrl),
+  trayImage: Schema.optional(Schema.NullOr(TrayPngDataUrl)),
+  tone: Schema.optional(NotificationBadgeToneSchema),
 });
 
-function applyNotificationBadge(
-  platform: NodeJS.Platform,
-  { count, image }: typeof NotificationBadge.Type,
-): void {
-  try {
-    if (Electron.BrowserWindow.getFocusedWindow()) count = 0;
-    if (platform === "win32") {
-      const overlay = count > 0 && image ? Electron.nativeImage.createFromDataURL(image) : null;
-      for (const window of Electron.BrowserWindow.getAllWindows()) {
-        if (!window.isDestroyed()) {
-          window.setOverlayIcon(
-            overlay?.isEmpty() ? null : overlay,
-            count > 0 ? `${count} threads with new notifications` : "",
-          );
-        }
-      }
-    } else if (platform === "darwin" || platform === "linux") {
-      Electron.app.setBadgeCount(count);
-    }
-  } catch (error) {
-    Effect.runSync(Effect.logWarning("Could not update notification badge", error));
+const MAX_SCALED_ICON_CACHE_ENTRIES = 32;
+
+function formatBadgeDescription(count: number, tone: NotificationBadgeTone | undefined): string {
+  if (count <= 0) return "";
+  if (count === 1) {
+    if (tone === "failed") return "1 thread failed";
+    if (tone === "attention") return "1 thread needs input or approval";
+    return "1 thread completed";
   }
+  if (tone === "failed" || tone === "attention") {
+    return `${count} threads need attention`;
+  }
+  return `${count} threads with new notifications`;
+}
+
+function resolveScaleFactorForWindow(
+  window: Electron.BrowserWindow,
+  fallbackPrimary: () => number,
+): number {
+  try {
+    if (Electron.screen?.getDisplayMatching) {
+      // Minimized Windows windows report (-32000, -32000) for getBounds(); use normal bounds instead.
+      const bounds =
+        typeof window.isMinimized === "function" &&
+        window.isMinimized() &&
+        typeof window.getNormalBounds === "function"
+          ? window.getNormalBounds()
+          : typeof window.getBounds === "function"
+            ? window.getBounds()
+            : undefined;
+      if (bounds) {
+        const factor = Electron.screen.getDisplayMatching(bounds)?.scaleFactor;
+        if (typeof factor === "number" && Number.isFinite(factor) && factor > 0) return factor;
+      }
+    }
+  } catch {
+    // Fall back to primary display or 1x when bounds/display queries are unavailable.
+  }
+  return fallbackPrimary();
+}
+
+function readPrimaryScaleFactor(): number {
+  try {
+    const factor = Electron.screen?.getPrimaryDisplay?.()?.scaleFactor;
+    if (typeof factor === "number" && Number.isFinite(factor) && factor > 0) return factor;
+  } catch {
+    // Default to 1x in headless tests or before display initialization.
+  }
+  return 1;
+}
+
+function resizeSmallIcon(
+  source: Electron.NativeImage | null,
+  targetPx: number,
+): Electron.NativeImage | null {
+  if (!source || source.isEmpty()) return null;
+  if (typeof source.resize !== "function") return source;
+  const resized = source.resize({ width: targetPx, height: targetPx, quality: "best" });
+  return resized && !resized.isEmpty() ? resized : source;
+}
+
+interface AppliedBadgeState {
+  readonly count: number;
+  readonly image: string | null;
+  readonly trayImage: string | null;
+  readonly tone: NotificationBadgeTone | undefined;
 }
 
 export const installNotificationBadge = Effect.fn("desktop.ipc.installNotificationBadge")(
@@ -46,12 +100,113 @@ export const installNotificationBadge = Effect.fn("desktop.ipc.installNotificati
     const ipc = yield* DesktopIpc.DesktopIpc;
     const app = yield* ElectronApp.ElectronApp;
     const platform = yield* HostProcess.Platform;
-    const clear = () => {
-      applyNotificationBadge(platform, { count: 0, image: null });
+    const desktopWindow = yield* Effect.serviceOption(DesktopWindow.DesktopWindow);
+    const runSync = Effect.runSyncWith(yield* Effect.context<never>());
+    const scaledIconCache = new Map<string, Electron.NativeImage>();
+    const hasDisplayEvents = platform === "win32" && typeof Electron.screen?.on === "function";
+    let cachedPrimaryScaleFactor: number | null = null;
+    let activeBadge: typeof NotificationBadge.Type | null = null;
+    let lastApplied: AppliedBadgeState | null = null;
+
+    const resolvePrimaryScaleFactor = (): number => {
+      if (hasDisplayEvents) {
+        cachedPrimaryScaleFactor ??= readPrimaryScaleFactor();
+        return cachedPrimaryScaleFactor;
+      }
+      return readPrimaryScaleFactor();
+    };
+
+    const resolveScaledIcon = (
+      dataUrl: string | null | undefined,
+      scaleFactor: number,
+    ): Electron.NativeImage | null => {
+      if (!dataUrl) return null;
+      const targetPx = Math.max(16, Math.round(16 * scaleFactor));
+      const cacheKey = `${targetPx}:${dataUrl}`;
+      const cached = scaledIconCache.get(cacheKey);
+      if (cached) return cached;
+      const decoded = Electron.nativeImage.createFromDataURL(dataUrl);
+      const scaled = resizeSmallIcon(decoded, targetPx);
+      if (!scaled) return null;
+      if (scaledIconCache.size >= MAX_SCALED_ICON_CACHE_ENTRIES) {
+        const oldestKey = scaledIconCache.keys().next().value;
+        if (oldestKey !== undefined) scaledIconCache.delete(oldestKey);
+      }
+      scaledIconCache.set(cacheKey, scaled);
+      return scaled;
+    };
+
+    const applyNotificationBadge = (
+      badge: typeof NotificationBadge.Type,
+      options?: { readonly force?: boolean },
+    ): void => {
+      try {
+        const count = Electron.BrowserWindow.getFocusedWindow() ? 0 : badge.count;
+        const effective: AppliedBadgeState = {
+          count,
+          image: count > 0 ? badge.image : null,
+          trayImage: count > 0 ? (badge.trayImage ?? null) : null,
+          tone: count > 0 ? badge.tone : undefined,
+        };
+        activeBadge = count > 0 ? badge : null;
+        if (
+          options?.force !== true &&
+          lastApplied !== null &&
+          lastApplied.count === effective.count &&
+          lastApplied.image === effective.image &&
+          lastApplied.trayImage === effective.trayImage &&
+          lastApplied.tone === effective.tone
+        ) {
+          return;
+        }
+        lastApplied = effective;
+
+        if (platform === "win32") {
+          const description = formatBadgeDescription(effective.count, effective.tone);
+
+          for (const window of Electron.BrowserWindow.getAllWindows()) {
+            if (!window.isDestroyed()) {
+              const scaledOverlay = effective.image
+                ? resolveScaledIcon(
+                    effective.image,
+                    resolveScaleFactorForWindow(window, resolvePrimaryScaleFactor),
+                  )
+                : null;
+              window.setOverlayIcon(scaledOverlay, description);
+            }
+          }
+
+          if (Option.isSome(desktopWindow)) {
+            const scaledTray = effective.trayImage
+              ? resolveScaledIcon(effective.trayImage, resolvePrimaryScaleFactor())
+              : null;
+            desktopWindow.value.syncWindowsTrayBadge?.({
+              image: scaledTray,
+              description,
+            });
+          }
+        } else if (platform === "darwin" || platform === "linux") {
+          Electron.app.setBadgeCount(effective.count);
+        }
+      } catch (error) {
+        runSync(Effect.logWarning("Could not update notification badge", error));
+      }
+    };
+
+    const notifyRendererCleared = () => {
       for (const window of Electron.BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send(SET_NOTIFICATION_BADGE_CHANNEL);
       }
     };
+
+    const clear = (options?: { readonly alwaysNotifyRenderer?: boolean }) => {
+      const hadActive = activeBadge !== null;
+      applyNotificationBadge({ count: 0, image: null });
+      if (hadActive || options?.alwaysNotifyRenderer) {
+        notifyRendererCleared();
+      }
+    };
+
     yield* ipc.handle(
       DesktopIpc.makeIpcMethod({
         channel: SET_NOTIFICATION_BADGE_CHANNEL,
@@ -59,13 +214,53 @@ export const installNotificationBadge = Effect.fn("desktop.ipc.installNotificati
         result: Schema.Void,
         handler: (badge) =>
           Effect.sync(() => {
-            if (badge.count > 0 && Electron.BrowserWindow.getFocusedWindow()) clear();
-            else applyNotificationBadge(platform, badge);
+            if (badge.count > 0 && Electron.BrowserWindow.getFocusedWindow()) {
+              clear({ alwaysNotifyRenderer: true });
+            } else {
+              applyNotificationBadge(badge);
+            }
           }),
       }),
     );
-    yield* app.on("browser-window-focus", clear);
-    yield* app.on("before-quit", clear);
-    yield* Effect.addFinalizer(() => Effect.sync(clear));
+
+    if (hasDisplayEvents) {
+      const reapplyForDisplayChange = () => {
+        cachedPrimaryScaleFactor = null;
+        if (activeBadge !== null && !Electron.BrowserWindow.getFocusedWindow()) {
+          applyNotificationBadge(activeBadge, { force: true });
+        }
+      };
+      const onDisplayMetricsChanged = (
+        _event: Electron.Event,
+        _display: Electron.Display,
+        changedMetrics: ReadonlyArray<string>,
+      ) => {
+        if (changedMetrics.includes("scaleFactor")) {
+          reapplyForDisplayChange();
+        }
+      };
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          Electron.screen.on("display-metrics-changed", onDisplayMetricsChanged);
+          Electron.screen.on("display-added", reapplyForDisplayChange);
+          Electron.screen.on("display-removed", reapplyForDisplayChange);
+        }),
+        () =>
+          Effect.sync(() => {
+            Electron.screen.removeListener("display-metrics-changed", onDisplayMetricsChanged);
+            Electron.screen.removeListener("display-added", reapplyForDisplayChange);
+            Electron.screen.removeListener("display-removed", reapplyForDisplayChange);
+          }),
+      );
+    }
+
+    yield* app.on("browser-window-focus", () => clear());
+    yield* app.on("before-quit", () => clear());
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        clear();
+        scaledIconCache.clear();
+      }),
+    );
   },
 );

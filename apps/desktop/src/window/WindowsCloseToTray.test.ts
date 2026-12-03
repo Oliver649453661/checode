@@ -18,6 +18,7 @@ vi.mock("electron", () => ({
 
 function mockTray() {
   const tray = Object.assign(new NodeEvents.EventEmitter(), {
+    setImage: vi.fn(),
     setToolTip: vi.fn(),
     setContextMenu: vi.fn<(items: Electron.MenuItemConstructorOptions[]) => void>(),
     destroy: vi.fn(),
@@ -177,3 +178,19 @@ it.effect(
       expect(window.listenerCount("session-end")).toBe(0);
     }),
 );
+
+vitestIt("updates and restores the system tray icon and tooltip when badged", () => {
+  createTray.mockReset();
+  const tray = mockTray();
+  const { setNotificationBadge, dispose } = setup();
+  const badgeImage = { isEmpty: () => false } as unknown as Electron.NativeImage;
+
+  setNotificationBadge({ image: badgeImage, description: "1 thread completed" });
+  expect(tray.setImage).toHaveBeenLastCalledWith(badgeImage);
+  expect(tray.setToolTip).toHaveBeenLastCalledWith("CheCode (Dev) - 1 thread completed");
+
+  setNotificationBadge({ image: null, description: "" });
+  expect(tray.setImage).toHaveBeenLastCalledWith("checode.ico");
+  expect(tray.setToolTip).toHaveBeenLastCalledWith("CheCode (Dev)");
+  dispose();
+});

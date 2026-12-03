@@ -30,6 +30,7 @@ import * as ProviderLatestVersions from "@cheche/provider-core/server/ProviderLa
 import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
 import {
   resolveEffectiveProviderBinary,
+  resolveManagedProviderExecutable,
   withInAppProviderEnvironment,
 } from "@cheche/shared/DataHome";
 import { AgentScope } from "@cheche/shared/AgentScope";
@@ -325,7 +326,7 @@ export const OpenCodeDriver: ProviderDriver<
       serverPassword: settingsSecretLiteral(config.serverPassword),
     };
     const probeRuntime = (probeEnv: NodeJS.ProcessEnv) =>
-      probeOpenCodeRuntime(effectiveConfig, probeEnv).pipe(
+      Effect.suspend(() => probeOpenCodeRuntime(effectiveConfig, probeEnv)).pipe(
         Effect.provideService(HttpClient.HttpClient, httpClient),
         Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
       );
@@ -369,9 +370,8 @@ export const OpenCodeDriver: ProviderDriver<
     const cachedMaintenance = yield* makeCachedProviderMaintenanceResolution(
       maintenanceFor(
         isLocalOpenCodeServerUrl(effectiveConfig.serverUrl)
-          ? probeOpenCodeBinary(
-              effectiveConfig.binaryPath,
-              providerProbeEnvironment(processEnv),
+          ? Effect.suspend(() =>
+              probeOpenCodeBinary(effectiveConfig.binaryPath, providerProbeEnvironment(processEnv)),
             ).pipe(
               Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
               Effect.catch(() => runtimeProbe.get),
@@ -379,22 +379,38 @@ export const OpenCodeDriver: ProviderDriver<
           : runtimeProbe.get,
       ),
     );
+    let lastExternalBinaryPath: string | undefined;
     const resolveMaintenance = (options?: { readonly fresh?: boolean }) =>
-      !effectiveConfig.enabled
-        ? Effect.succeed(noUpdate)
-        : options?.fresh === true
+      Effect.suspend(() => {
+        if (!effectiveConfig.enabled) return Effect.succeed(noUpdate);
+        const liveBinary = effectiveConfig.binaryPath;
+        const managed = resolveManagedProviderExecutable(host.paths.baseDir, "opencode");
+        const isManaged =
+          managed !== undefined &&
+          (platform === "win32"
+            ? liveBinary.toLowerCase() === managed.toLowerCase()
+            : liveBinary === managed);
+        if (isManaged) {
+          return Effect.succeed(noUpdate);
+        }
+        const binaryChanged =
+          lastExternalBinaryPath !== undefined && lastExternalBinaryPath !== liveBinary;
+        lastExternalBinaryPath = liveBinary;
+        const shouldRefresh = options?.fresh === true || binaryChanged;
+        return shouldRefresh
           ? runtimeProbe.refresh.pipe(
               Effect.ignore,
               Effect.andThen(cachedMaintenance({ fresh: true })),
             )
           : cachedMaintenance();
+      });
     const openCodeV1Adapter = yield* OpenCodeAdapterV2.OpenCodeAdapterV2Driver.create({
       instanceId,
       displayName,
       accentColor,
       environment,
       enabled,
-      config: effectiveConfig,
+      config,
     }).pipe(
       Effect.mapError(
         (cause) =>
@@ -407,7 +423,7 @@ export const OpenCodeDriver: ProviderDriver<
       ),
     );
     const openCode2Server = yield* OpenCode2Server.make({
-      binaryPath: effectiveConfig.binaryPath,
+      binaryPath: () => effectiveConfig.binaryPath,
       serverUrl: effectiveConfig.serverUrl,
       serverPassword: effectiveConfig.serverPassword,
       directory: host.paths.cwd,
@@ -566,7 +582,7 @@ export const OpenCodeDriver: ProviderDriver<
         }).pipe(Effect.scoped),
       );
     const serverOwner = yield* OpenCodeServerOwner.make({
-      binaryPath: effectiveConfig.binaryPath,
+      binaryPath: () => effectiveConfig.binaryPath,
       directory: host.paths.cwd,
       ...(effectiveConfig.serverPassword ? { serverPassword: effectiveConfig.serverPassword } : {}),
       environment: processEnv,
@@ -629,9 +645,11 @@ export const OpenCodeDriver: ProviderDriver<
         // while that independently managed server still runs the previous binary.
         installedVersion:
           effectiveConfig.enabled && isLocalOpenCodeServerUrl(effectiveConfig.serverUrl)
-            ? probeOpenCodeBinary(
-                effectiveConfig.binaryPath,
-                providerProbeEnvironment(processEnv),
+            ? Effect.suspend(() =>
+                probeOpenCodeBinary(
+                  effectiveConfig.binaryPath,
+                  providerProbeEnvironment(processEnv),
+                ),
               ).pipe(
                 Effect.map((probed) => probed.version),
                 Effect.orElseSucceed(() => undefined),
@@ -740,11 +758,13 @@ export const OpenCodeDriver: ProviderDriver<
     const serverUrl = effectiveConfig.serverUrl.trim();
     const afterUpdate =
       serverUrl.length > 0
-        ? replaceOutdatedService({
-            binaryPath: effectiveConfig.binaryPath,
-            serverUrl,
-            environment: processEnv,
-          }).pipe(
+        ? Effect.suspend(() =>
+            replaceOutdatedService({
+              binaryPath: effectiveConfig.binaryPath,
+              serverUrl,
+              environment: processEnv,
+            }),
+          ).pipe(
             Effect.ensuring(openCode2Server.forget),
             Effect.mapError(
               (cause) =>

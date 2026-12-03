@@ -38,7 +38,7 @@ Each server checks npm/Homebrew/pnpm using its own local registry and proxy sett
 
 ## Update providers
 
-Open **Settings → Providers** and click **Update now** on individual providers or **Update all** across connected environments. Running chats keep using their current CLI until they end; new sessions and model catalogs refresh automatically. (Provider update checks in **Settings → Maintenance** must be enabled to fetch model catalog updates.)
+Open **Settings → Providers** and click **Update now** on individual providers or **Update all** across connected environments (both CheCode-managed in-app CLIs and supported external CLIs). To keep CLIs current automatically without manual clicks, leave **Settings → Maintenance → Auto-update provider CLIs** enabled—CheCode checks periodically and updates managed runtimes and idle external CLIs in the background without interrupting active turns. Running chats keep using their current CLI until they end; new sessions and model catalogs refresh automatically. (Provider update checks in **Settings → Maintenance** must be enabled to fetch model catalog updates and auto-update CLIs.)
 
 ## Mobile updates
 

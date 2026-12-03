@@ -5879,5 +5879,7 @@
   "68f7ff208114ce76": "Could not load review notes.",
   "aed8a4deac102776": "Share this comment",
   "b3edd582c872dfdc": "Send selected notes",
-  "ed78a56e6cba0ea3": "Review notes delivered."
+  "ed78a56e6cba0ea3": "Review notes delivered.",
+  "a33a6a8c6adfa161": "Auto-update provider CLIs",
+  "d79b73c66aaf47c9": "Automatically update installed provider CLIs in the background when idle."
 }

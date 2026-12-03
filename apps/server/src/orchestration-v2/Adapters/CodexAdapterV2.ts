@@ -135,7 +135,8 @@ import {
 import {
   codexHomeLaunchArgs,
   materializeCodexShadowHome,
-  resolveCodexHomeLayout,
+  resolveCodexInstanceHomeLayout,
+  type CodexHomeLayout,
 } from "../../provider/Drivers/CodexHomeLayout.ts";
 import {
   boundProviderEventForLogging,
@@ -2133,7 +2134,10 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
   hooks: Pick<
     CodexAdapterV2Options,
     "onUsageLimits" | "resolveRuntime" | "compatibility" | "models"
-  > = {},
+  > & {
+    /** Pre-materialized home layout from CodexDriver to avoid duplicating shadow home filesystem sync. */
+    readonly homeLayout?: CodexHomeLayout | undefined;
+  } = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
@@ -2143,32 +2147,50 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const portDiscovery = yield* PortScanner.PortDiscovery;
   const serverConfig = yield* ServerConfig;
-  const homeLayout = yield* resolveCodexHomeLayout(config);
+  const { homeLayout: preMaterializedLayout, ...adapterHooks } = hooks;
+  const homeLayout =
+    preMaterializedLayout ??
+    (yield* resolveCodexInstanceHomeLayout(serverConfig.stateDir, instanceId, config));
 
-  yield* materializeCodexShadowHome(homeLayout).pipe(
-    Effect.mapError(
-      (cause) =>
-        new ProviderAdapterDriverCreateError({
-          driver: CODEX_DRIVER_KIND,
-          instanceId,
-          detail: "Failed to materialize the Codex shadow home.",
-          cause,
-        }),
-    ),
+  if (!preMaterializedLayout) {
+    yield* materializeCodexShadowHome(homeLayout).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProviderAdapterDriverCreateError({
+            driver: CODEX_DRIVER_KIND,
+            instanceId,
+            detail: "Failed to materialize the Codex shadow home.",
+            cause,
+          }),
+      ),
+    );
+  }
+
+  const mergedEnvironment = yield* mergeProviderInstanceEnvironment(environment, hostEnvironment);
+  const resolvedLaunchArgs = codexHomeLaunchArgs(
+    yield* Path.Path,
+    homeLayout,
+    resolveCodexLaunchArgs(config.launchArgs, mergedEnvironment),
   );
+  const adapterEnvironment: NodeJS.ProcessEnv =
+    homeLayout.mode === "authOverlay" && mergedEnvironment.CHECODE_CODEX_LAUNCH_ARGS !== undefined
+      ? Object.fromEntries(
+          Object.entries(mergedEnvironment).filter(([key]) => key !== "CHECODE_CODEX_LAUNCH_ARGS"),
+        )
+      : mergedEnvironment;
 
   const settings = {
     ...config,
     enabled,
     binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
     homePath: homeLayout.effectiveHomePath ?? "",
-    launchArgs: codexHomeLaunchArgs(yield* Path.Path, homeLayout, config.launchArgs),
+    launchArgs: resolvedLaunchArgs,
   } satisfies CodexSettings;
 
   return yield* makeCodexAdapterV2({
     instanceId,
     settings,
-    environment: yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
+    environment: adapterEnvironment,
     clientFactory,
     digest,
     fileSystem,
@@ -2176,7 +2198,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
     serverConfig,
     continuationRequests,
     watchCommandStops: portDiscovery.watchAgentCommandStops,
-    ...hooks,
+    ...adapterHooks,
   });
 });
 

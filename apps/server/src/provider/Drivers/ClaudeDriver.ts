@@ -55,7 +55,14 @@ import {
   type ProviderInstance,
 } from "@cheche/provider-core/server/driver";
 import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdentity";
-import { enrichProviderSnapshotWithVersionAdvisory } from "@cheche/provider-core/server/maintenanceResolver";
+import {
+  enrichProviderSnapshotWithVersionAdvisory,
+  makeManualOnlyProviderMaintenanceCapabilities,
+} from "@cheche/provider-core/server/maintenanceResolver";
+import {
+  resolveManagedProviderExecutable,
+  withInAppProviderEnvironment,
+} from "@cheche/shared/DataHome";
 import {
   haveProviderSnapshotSettingsChanged,
   makeProviderSnapshotSettingsSource,
@@ -127,10 +134,11 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const modelCatalog = catalogService
       .current(DRIVER_KIND)
       .pipe(Effect.map(resolveClaudeModelCatalog));
-    const processEnv = yield* mergeClaudeProcessEnvironment(
-      { ...config, enabled },
-      environment,
-      process.env,
+    const hostEnvironment = yield* HostProcess.Environment;
+    const platform = yield* HostProcess.Platform;
+    const processEnv = withInAppProviderEnvironment(
+      host.paths.baseDir,
+      yield* mergeClaudeProcessEnvironment({ ...config, enabled }, environment, hostEnvironment),
     );
     const fallbackContinuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
@@ -149,7 +157,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       homePath: autoIsolatedHome,
       binaryPath: expandHomePath(config.binaryPath, homeDirectory),
     } satisfies ClaudeSettings;
-    const resolveMaintenance = yield* makeClaudeMaintenanceResolution({
+    const externalMaintenance = yield* makeClaudeMaintenanceResolution({
       binaryPath: effectiveConfig.binaryPath,
       env: processEnv,
       npmCacheDir: path.join(host.paths.providerStatusCacheDir, "npm"),
@@ -159,6 +167,24 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       Effect.provideService(Path.Path, path),
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
+    const managedMaintenance = makeManualOnlyProviderMaintenanceCapabilities({
+      provider: DRIVER_KIND,
+      packageName: null,
+    });
+    const isDefaultClaudeBinary =
+      effectiveConfig.binaryPath.trim() === "" || effectiveConfig.binaryPath.trim() === "claude";
+    const resolveMaintenance: typeof externalMaintenance = (options) =>
+      Effect.suspend(() => {
+        const managed = resolveManagedProviderExecutable(host.paths.baseDir, "claude");
+        const sameBinary =
+          managed !== undefined &&
+          (platform === "win32"
+            ? effectiveConfig.binaryPath.toLowerCase() === managed.toLowerCase()
+            : effectiveConfig.binaryPath === managed);
+        return managed !== undefined && (isDefaultClaudeBinary || sameBinary)
+          ? Effect.succeed(managedMaintenance)
+          : externalMaintenance(options);
+      });
     const continuationGroupKey = yield* makeClaudeContinuationGroupKey(effectiveConfig, processEnv);
     const configDir = yield* resolveClaudeHomePath(effectiveConfig, processEnv);
     const accountConfigPath = yield* ClaudeResetCredits.claudeAccountConfigPath(

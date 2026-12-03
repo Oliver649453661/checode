@@ -391,14 +391,8 @@ export function AddProviderInstanceDialog({
     const config =
       driver === "codex"
         ? {
-            setupMode: "managed",
             ...rawDraft,
-            ...(typeof rawDraft.shadowHomePath === "string" &&
-            rawDraft.shadowHomePath.trim().length > 0
-              ? {}
-              : typeof rawDraft.homePath === "string" && rawDraft.homePath.trim().length > 0
-                ? {}
-                : { shadowHomePath: `~/.che/accounts/codex/${instanceId}` }),
+            setupMode: "existing",
           }
         : driver === "claudeAgent"
           ? {
@@ -468,6 +462,7 @@ export function AddProviderInstanceDialog({
     return (
       <AddManagedCodexAccountDialog
         environmentId={environmentId}
+        environmentLabel={environmentLabel}
         onClose={() => onOpenChange(false)}
         onAccountCreated={(instanceId) => onCreated?.(instanceId, ProviderDriverKind.make("codex"))}
       />

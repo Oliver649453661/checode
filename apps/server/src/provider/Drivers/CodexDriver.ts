@@ -57,9 +57,10 @@ import {
   codexContinuationIdentity,
   codexHomeLaunchArgs,
   materializeCodexShadowHome,
-  resolveCodexHomeLayout,
+  resolveCodexInstanceHomeLayout,
 } from "./CodexHomeLayout.ts";
 import { makeManagedCodexProvider } from "./CodexManagedProvider.ts";
+import { makeCodexNativeAuth } from "./CodexNativeAuth.ts";
 import { codexUsageReader } from "./codexUsage.ts";
 import {
   isDefaultCodexBinaryPath,
@@ -190,23 +191,50 @@ export const CodexDriver: ProviderDriver<
     const resetCreditCoordinator = yield* ResetCreditCoordinator.ResetCreditCoordinator;
     const fileSystem = yield* FileSystem.FileSystem;
     const pathService = yield* Path.Path;
+    const serverConfig = yield* ServerConfig.ServerConfig;
     const host = yield* ProviderHost.ProviderHost;
     const httpClient = yield* HttpClient.HttpClient;
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
     const installation = yield* CodexInstallation.CodexInstallation;
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER_KIND);
-    const processEnv = yield* mergeProviderInstanceEnvironment(
+    const rawProcessEnv = yield* mergeProviderInstanceEnvironment(
       environment,
       yield* HostProcess.Environment,
     );
-    const environmentHome = processEnv.CODEX_HOME;
+    const environmentHome = rawProcessEnv.CODEX_HOME;
     const homeConfig =
       !config.homePath.trim() && environmentHome?.trim()
         ? { ...config, homePath: environmentHome }
         : config;
-    const homeLayout = yield* resolveCodexHomeLayout(homeConfig);
+    const homeLayout = yield* resolveCodexInstanceHomeLayout(
+      serverConfig.stateDir,
+      instanceId,
+      homeConfig,
+    );
+    // Resolve CHECODE_CODEX_LAUNCH_ARGS before prepending shadow-home overrides, and strip it
+    // from downstream env for shadow homes so downstream helpers don't clobber file credential storage.
+    const effectiveLaunchArgs = codexHomeLaunchArgs(
+      pathService,
+      homeLayout,
+      resolveCodexLaunchArgs(config.launchArgs, rawProcessEnv),
+    );
+    const processEnv: NodeJS.ProcessEnv =
+      homeLayout.mode === "authOverlay" && rawProcessEnv.CHECODE_CODEX_LAUNCH_ARGS !== undefined
+        ? Object.fromEntries(
+            Object.entries(rawProcessEnv).filter(([key]) => key !== "CHECODE_CODEX_LAUNCH_ARGS"),
+          )
+        : rawProcessEnv;
+    const effectiveHomeConfig =
+      homeLayout.mode === "authOverlay" && homeLayout.effectiveHomePath
+        ? { ...homeConfig, shadowHomePath: homeLayout.effectiveHomePath }
+        : homeConfig;
     const continuationIdentity = codexContinuationIdentity(homeLayout);
+    const runtimePaths = {
+      homePath: homeLayout.sharedHomePath,
+      shadowHomePath:
+        homeLayout.mode === "authOverlay" ? (homeLayout.effectiveHomePath ?? null) : null,
+    };
     const stampIdentity = withInstanceIdentity({
       instanceId,
       driverKind: DRIVER_KIND,
@@ -214,6 +242,12 @@ export const CodexDriver: ProviderDriver<
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
+    const stampSnapshot = <S extends Parameters<typeof stampIdentity>[0]>(draft: S) =>
+      stampIdentity({
+        ...draft,
+        setup: { canAuthenticate: true, canInstall: draft.setup?.canInstall ?? false },
+        runtimePaths,
+      });
     yield* materializeCodexShadowHome(homeLayout).pipe(
       Effect.mapError(
         (cause) =>
@@ -271,7 +305,7 @@ export const CodexDriver: ProviderDriver<
       enabled,
       binaryPath: resolvedBinaryPath,
       homePath: homeLayout.effectiveHomePath ?? "",
-      launchArgs: codexHomeLaunchArgs(pathService, homeLayout, config.launchArgs),
+      launchArgs: effectiveLaunchArgs,
     } satisfies CodexSettings;
     const resolveCurrentConfig = !enabled
       ? Effect.succeed(effectiveConfig)
@@ -319,7 +353,7 @@ export const CodexDriver: ProviderDriver<
         accentColor,
         environment,
         enabled,
-        config: { ...homeConfig, binaryPath: resolvedBinaryPath },
+        config: { ...effectiveHomeConfig, binaryPath: resolvedBinaryPath },
       },
       {
         onUsageLimits: (update) => snapshot.applyUsageLimits(update),
@@ -327,6 +361,7 @@ export const CodexDriver: ProviderDriver<
           Effect.map((value) => value.models),
         ),
         resolveRuntime,
+        homeLayout,
         compatibility: installation.compatibility,
       },
     ).pipe(
@@ -352,7 +387,7 @@ export const CodexDriver: ProviderDriver<
             ),
           ),
           currentCatalog,
-          (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
+          (draft, catalog) => stampSnapshot(applyCodexModelCatalog(draft, catalog)),
           { concurrent: true },
         ),
       ),
@@ -383,7 +418,7 @@ export const CodexDriver: ProviderDriver<
         Effect.zipWith(
           makePendingCodexProvider(settings.provider),
           currentCatalog,
-          (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
+          (draft, catalog) => stampSnapshot(applyCodexModelCatalog(draft, catalog)),
         ),
       checkProvider,
       checkUsageLimits,
@@ -501,6 +536,20 @@ export const CodexDriver: ProviderDriver<
           ),
         );
 
+    const auth = yield* makeCodexNativeAuth({
+      instanceId,
+      homeLayout,
+      hasExplicitHomePath: homeConfig.homePath.trim().length > 0,
+      processEnv,
+      resolveCurrentConfig,
+      invalidateHelper: codexHelper.invalidateAll,
+      refreshSnapshot: snapshot.refresh,
+    }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, pathService),
+    );
+
     // `codex login` and `codex logout` rewrite auth.json outside Che.
     if (effectiveConfig.enabled) {
       yield* fileSystem.watch(accountKey).pipe(
@@ -526,6 +575,7 @@ export const CodexDriver: ProviderDriver<
       enabled,
       snapshot,
       snapshotForCwd,
+      auth,
       consumeResetCredit,
       orchestrationAdapter,
       textGeneration,

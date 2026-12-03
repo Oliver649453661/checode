@@ -22,6 +22,9 @@ import type {
   DesktopAppActivationResponse,
 } from "./desktopAppActivation.ts";
 
+export const NotificationBadgeToneSchema = Schema.Literals(["completion", "attention", "failed"]);
+export type NotificationBadgeTone = typeof NotificationBadgeToneSchema.Type;
+
 export interface ContextMenuItem<T extends string = string> {
   id: T;
   label: string;
@@ -1124,7 +1127,12 @@ export interface DesktopBridge {
   getPathForFile: (file: File) => string;
   getClientPlatform: () => string;
   restartAudioService?: () => Promise<boolean>;
-  setNotificationBadge: (badge: { count: number; image: string | null }) => Promise<void>;
+  setNotificationBadge: (badge: {
+    count: number;
+    image: string | null;
+    trayImage?: string | null | undefined;
+    tone?: NotificationBadgeTone | undefined;
+  }) => Promise<void>;
   onNotificationBadgeClear: (listener: () => void) => () => void;
   onTrackpadScrollBegin: (listener: () => void) => () => void;
   onTrackpadScrollEnd: (listener: () => void) => () => void;

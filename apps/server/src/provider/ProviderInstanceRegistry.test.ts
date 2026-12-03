@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off - tests start a local HTTP proxy server to verify per-instance proxy routing.
+import * as NodeHttp from "node:http";
+import type * as NodeNet from "node:net";
+
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CodexInstallation from "./CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "./CodexManagedTokenBroker.ts";
@@ -39,7 +43,7 @@ import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
@@ -1238,4 +1242,81 @@ describe("ProviderInstanceRegistry secret environment", () => {
       expect(yield* registry.listUnavailable).toEqual([]);
     });
   });
+
+  it.effect("routes provider HttpClient calls through the instance's configured HTTP_PROXY", () =>
+    Effect.gen(function* () {
+      const proxiedRequests: Array<string> = [];
+      const proxyServer = yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<NodeHttp.Server>((resolve) => {
+              const srv = NodeHttp.createServer((req, res) => {
+                proxiedRequests.push(req.url ?? "");
+                res.writeHead(200, { "content-type": "text/plain" });
+                res.end("proxied-for-instance");
+              });
+              srv.listen(0, "127.0.0.1", () => resolve(srv));
+            }),
+        ),
+        (srv) => Effect.promise(() => new Promise<void>((resolve) => srv.close(() => resolve()))),
+      );
+      const proxyPort = (proxyServer.address() as NodeNet.AddressInfo).port;
+      const driverKind = ProviderDriverKind.make("fake-proxy");
+      const proxiedInstanceId = ProviderInstanceId.make("fake-proxy-1");
+      let capturedBody = "";
+
+      const driver: AnyProviderDriver<HttpClient.HttpClient> = {
+        driverKind,
+        metadata: { displayName: "Fake Proxy" },
+        configSchema: Schema.Struct({}),
+        defaultConfig: () => ({}),
+        create: (input) =>
+          Effect.gen(function* () {
+            const http = yield* HttpClient.HttpClient;
+            return {
+              instanceId: input.instanceId,
+              enabled: input.enabled,
+              refresh: Effect.gen(function* () {
+                const response = yield* http.get("http://instance-target.invalid/oauth");
+                capturedBody = yield* response.text;
+              }),
+            } as unknown as ProviderInstance;
+          }),
+      };
+
+      const resolver = Layer.succeed(SecretResolver.SecretResolver, {
+        label: (provider) => Effect.succeed(provider),
+        read: () => Effect.succeed([]),
+        invalidate: () => Effect.void,
+      });
+
+      const { registry } = yield* makeProviderInstanceRegistry({
+        drivers: [driver],
+        configMap: {
+          [proxiedInstanceId]: {
+            driver: driverKind,
+            config: {},
+            environment: [
+              {
+                name: "HTTP_PROXY",
+                value: `http://127.0.0.1:${proxyPort}`,
+                sensitive: false,
+              },
+              {
+                name: "NO_PROXY",
+                value: "localhost,127.0.0.1,::1",
+                sensitive: false,
+              },
+            ],
+          },
+        },
+      }).pipe(Effect.provide(Layer.mergeAll(resolver, FetchHttpClient.layer)));
+
+      const instance = yield* registry.getInstance(proxiedInstanceId);
+      expect(instance).toBeDefined();
+      yield* (instance as unknown as { refresh: Effect.Effect<void> }).refresh;
+      expect(capturedBody).toBe("proxied-for-instance");
+      expect(proxiedRequests).toEqual(["http://instance-target.invalid/oauth"]);
+    }),
+  );
 });

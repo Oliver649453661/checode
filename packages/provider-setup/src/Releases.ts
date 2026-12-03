@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeOS from "node:os";
-import type { CliRecipe } from "./Recipes.ts";
+import type { CliRecipe, ReleaseResolutionContext } from "./Recipes.ts";
 import {
   LifecycleError,
   type LifecycleRuntime,
@@ -68,29 +68,77 @@ export async function resolveLatest(
     );
   }
   assertAllowedReleaseUrl(base, "release mirror/base");
-  const manifestUrl = recipe.releaseUrl(base, platform, arch);
-  assertAllowedReleaseUrl(manifestUrl, "release manifest");
 
-  let response: Awaited<ReturnType<LifecycleRuntime["fetch"]>>;
-  try {
-    response = await runtime.fetch(manifestUrl, {
-      redirect: "follow",
-      ...(options?.signal ? { signal: options.signal } : {}),
-    });
-  } catch (err) {
-    if (options?.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
-      throw new LifecycleError("cancelled", "Download cancelled.");
+  const MANIFEST_FETCH_TIMEOUT_MS = 30_000;
+
+  const fetchChecked = async <T>(
+    rawUrl: string,
+    label: string,
+    readBody: (response: Awaited<ReturnType<LifecycleRuntime["fetch"]>>) => Promise<T>,
+  ): Promise<T> => {
+    const allowedUrl = assertAllowedReleaseUrl(rawUrl, label);
+    const timeoutSignal = AbortSignal.timeout(MANIFEST_FETCH_TIMEOUT_MS);
+    const requestSignal = options?.signal
+      ? AbortSignal.any([options.signal, timeoutSignal])
+      : timeoutSignal;
+    let response: Awaited<ReturnType<LifecycleRuntime["fetch"]>>;
+    try {
+      response = await runtime.fetch(allowedUrl, {
+        redirect: "follow",
+        signal: requestSignal,
+      });
+    } catch (err) {
+      if (options?.signal?.aborted) {
+        throw new LifecycleError("cancelled", "Download cancelled.");
+      }
+      if (timeoutSignal.aborted) {
+        throw new LifecycleError("fetch", `Timed out reaching ${label} for ${recipe.displayName}.`);
+      }
+      if (err instanceof Error && err.name === "AbortError") {
+        throw new LifecycleError("cancelled", "Download cancelled.");
+      }
+      throw new LifecycleError("fetch", `Failed to reach ${label} for ${recipe.displayName}.`);
     }
-    throw new LifecycleError(
-      "fetch",
-      `Failed to reach release manifest for ${recipe.displayName}.`,
+    if (!response.ok) {
+      void response.body?.cancel?.().catch(() => undefined);
+      throw new LifecycleError("fetch", `${label} request failed (HTTP ${response.status}).`);
+    }
+    try {
+      return await readBody(response);
+    } catch (err) {
+      if (options?.signal?.aborted) {
+        throw new LifecycleError("cancelled", "Download cancelled.");
+      }
+      if (timeoutSignal.aborted) {
+        throw new LifecycleError("fetch", `Timed out reading ${label} for ${recipe.displayName}.`);
+      }
+      if (err instanceof Error && err.name === "AbortError") {
+        throw new LifecycleError("cancelled", "Download cancelled.");
+      }
+      throw new LifecycleError("fetch", `Failed to parse ${label} for ${recipe.displayName}.`);
+    }
+  };
+
+  let asset: ReleaseAsset | undefined;
+  if (recipe.resolveAsset) {
+    const context: ReleaseResolutionContext = {
+      base,
+      baseUrlOverride: options?.baseUrlOverride,
+      platform,
+      arch,
+      fetchJson: (url, label = "release manifest") =>
+        fetchChecked(url, label, (response) => response.json()),
+      fetchText: (url, label = "release manifest") =>
+        fetchChecked(url, label, (response) => response.text()),
+    };
+    asset = await recipe.resolveAsset(context);
+  } else {
+    const manifestUrl = recipe.releaseUrl(base, platform, arch);
+    const manifest: unknown = await fetchChecked(manifestUrl, "release manifest", (response) =>
+      response.json(),
     );
+    asset = recipe.selectAsset(platform, arch, manifest);
   }
-  if (!response.ok) {
-    throw new LifecycleError("fetch", `Release manifest request failed (HTTP ${response.status}).`);
-  }
-  const manifest: unknown = await response.json();
-  const asset = recipe.selectAsset(platform, arch, manifest);
   if (asset === undefined) {
     throw new LifecycleError(
       "fetch",

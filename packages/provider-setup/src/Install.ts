@@ -8,7 +8,12 @@ import { isWindowsAbsolutePath as isWindowsStylePath } from "@cheche/shared/path
 import { MAX_ARCHIVE_ENTRIES, validateArchiveEntryPath } from "./Archive.ts";
 import type { CliRecipe } from "./Recipes.ts";
 import { resolveLatest } from "./Releases.ts";
-import { LifecycleError, type InstallRecord, type LifecycleRuntime } from "./Types.ts";
+import {
+  LifecycleError,
+  type InstallRecord,
+  type LifecycleRuntime,
+  type ReleaseAsset,
+} from "./Types.ts";
 
 const SAFE_ID_PATTERN = /^[a-zA-Z0-9._-]+$/;
 const LOCK_TIMEOUT_MS = 120_000;
@@ -238,6 +243,39 @@ async function withProviderLock<T>(
   }
 }
 
+const TRANSIENT_RENAME_ERROR_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+function isTransientWindowsRenameError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" && TRANSIENT_RENAME_ERROR_CODES.has(code);
+}
+
+async function renameWithWindowsRetry(
+  runtime: LifecycleRuntime,
+  fromPath: string,
+  toPath: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const rename = runtime.fs.rename;
+  if (!rename) return;
+  const delaysMs = isWindowsStylePath(toPath) ? [25, 75, 150, 300, 500] : [];
+  let attempt = 0;
+  while (true) {
+    try {
+      rename(fromPath, toPath);
+      return;
+    } catch (error) {
+      const delay = delaysMs[attempt];
+      if (delay === undefined || !isTransientWindowsRenameError(error)) {
+        throw error;
+      }
+      assertNotAborted(signal);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      attempt += 1;
+    }
+  }
+}
+
 function writeJsonAtomically(runtime: LifecycleRuntime, targetPath: string, value: unknown): void {
   const p = pathFor(targetPath);
   const dir = p.dirname(targetPath);
@@ -250,7 +288,15 @@ function writeJsonAtomically(runtime: LifecycleRuntime, targetPath: string, valu
     );
     try {
       runtime.fs.writeFile(temp, serialized);
-      runtime.fs.rename(temp, targetPath);
+      try {
+        runtime.fs.rename(temp, targetPath);
+      } catch (error) {
+        if (!isWindowsStylePath(targetPath) || !isTransientWindowsRenameError(error)) {
+          throw error;
+        }
+        // Fallback direct write when a concurrent reader transiently locks rename on Windows.
+        runtime.fs.writeFile(targetPath, serialized);
+      }
       return;
     } finally {
       runtime.fs.remove(temp);
@@ -497,7 +543,7 @@ function abandonedInstallFiles(
   const tmp = p.join(dirs.providersRoot, "tmp");
   for (const name of runtime.fs.readDir(tmp)) {
     if (!name.startsWith(cliId + "-")) continue;
-    const pid = /-(\d+)-[a-f0-9]{8}\.(?:tar\.gz|zip|msi)$/i.exec(name)?.[1];
+    const pid = /-(\d+)-[a-f0-9]{8}\.(?:tar\.gz|zip|msi|bin|exe)$/i.exec(name)?.[1];
     if (pid && abandoned(pid)) {
       const file = p.join(tmp, name);
       if (runtime.fs.isFile(file)) stale.push({ path: file });
@@ -565,9 +611,11 @@ export function installedExecutable(
   if (record === undefined) return undefined;
   const root = versionDir(dirs, recipe.id, record.version);
   const candidates = [
-    effectiveBinaryPath(recipe, platform),
-    recipe.binaryPath,
-    ...(recipe.binaryCandidates ?? []),
+    ...new Set([
+      effectiveBinaryPath(recipe, platform),
+      recipe.binaryPath,
+      ...(recipe.binaryCandidates ?? []),
+    ]),
   ];
   return findFirstBinaryCandidate(root, candidates, runtime);
 }
@@ -627,6 +675,8 @@ export async function removeRecipeInstallation(
   );
 }
 
+const DOWNLOAD_INACTIVITY_TIMEOUT_MS = 60_000;
+
 async function downloadCapped(
   url: string,
   runtime: LifecycleRuntime,
@@ -637,24 +687,56 @@ async function downloadCapped(
 ): Promise<void> {
   assertNotAborted(signal);
   const p = pathFor(targetPath);
+  const inactivityController = new AbortController();
+  let inactivityTimedOut = false;
+  let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
+  const resetInactivityTimer = () => {
+    if (inactivityTimer !== undefined) clearTimeout(inactivityTimer);
+    inactivityTimer = setTimeout(() => {
+      inactivityTimedOut = true;
+      inactivityController.abort();
+    }, DOWNLOAD_INACTIVITY_TIMEOUT_MS);
+  };
+  const clearInactivityTimer = () => {
+    if (inactivityTimer !== undefined) {
+      clearTimeout(inactivityTimer);
+      inactivityTimer = undefined;
+    }
+  };
+  const requestSignal = signal
+    ? AbortSignal.any([signal, inactivityController.signal])
+    : inactivityController.signal;
+
   let response: Awaited<ReturnType<LifecycleRuntime["fetch"]>>;
+  resetInactivityTimer();
   try {
     response = await runtime.fetch(url, {
       redirect: "follow",
-      ...(signal ? { signal } : {}),
+      signal: requestSignal,
     });
   } catch (err) {
-    if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+    clearInactivityTimer();
+    if (signal?.aborted) {
+      throw new LifecycleError("cancelled", "Download cancelled.");
+    }
+    if (inactivityTimedOut) {
+      throw new LifecycleError("fetch", "Timed out connecting to release server.");
+    }
+    if (err instanceof Error && err.name === "AbortError") {
       throw new LifecycleError("cancelled", "Download cancelled.");
     }
     throw new LifecycleError("fetch", "Failed to connect to release server.");
   }
   if (!response.ok || response.body === null) {
+    clearInactivityTimer();
+    void response.body?.cancel?.().catch(() => undefined);
     throw new LifecycleError("fetch", `Download failed (HTTP ${response.status}).`);
   }
   const rawLen = response.headers.get("content-length");
   const declared = rawLen ? Number(rawLen) : 0;
   if (declared > maxBytes) {
+    clearInactivityTimer();
+    void response.body.cancel?.().catch(() => undefined);
     throw new LifecycleError("verify", `Asset exceeds size cap (${maxBytes} bytes).`);
   }
   const totalBytes = declared > 0 && Number.isFinite(declared) ? declared : null;
@@ -664,71 +746,66 @@ async function downloadCapped(
   let received = 0;
   try {
     for await (const chunk of response.body) {
+      resetInactivityTimer();
       assertNotAborted(signal);
       received += chunk.byteLength;
       if (received > maxBytes) {
+        void response.body.cancel?.().catch(() => undefined);
         throw new LifecycleError("verify", "Download exceeded size cap; aborted.");
       }
       onProgress(received, totalBytes);
       await writer.write(chunk);
     }
   } catch (err) {
+    clearInactivityTimer();
+    void response.body.cancel?.().catch(() => undefined);
     await writer.end().catch(() => undefined);
-    if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+    if (signal?.aborted) {
       throw new LifecycleError("cancelled", "Download cancelled.");
     }
-    throw err;
+    if (inactivityTimedOut) {
+      throw new LifecycleError("fetch", "Download stalled before completing.");
+    }
+    if (err instanceof LifecycleError) {
+      throw err;
+    }
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new LifecycleError("cancelled", "Download cancelled.");
+    }
+    throw new LifecycleError(
+      "fetch",
+      err instanceof Error && err.message
+        ? `Download interrupted: ${err.message}`
+        : "Download interrupted before completing.",
+    );
   }
+  clearInactivityTimer();
   await writer.end();
 }
 
-function inspectZipBytes(zipBytes: Uint8Array, maxExtractedBytes: number): void {
-  const buf = Buffer.from(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
-  if (buf.length < 22) {
-    throw new LifecycleError("verify", "Malformed zip archive (too short).");
-  }
-  let eocdOffset = -1;
-  const minSearch = Math.max(0, buf.length - 65_557);
-  for (let i = buf.length - 22; i >= minSearch; i -= 1) {
-    if (buf.readUInt32LE(i) === 0x06054b50) {
-      eocdOffset = i;
-      break;
-    }
-  }
-  if (eocdOffset < 0) {
-    throw new LifecycleError("verify", "Malformed zip archive (missing central directory).");
-  }
-  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
-  if (totalEntries > MAX_ARCHIVE_ENTRIES) {
-    throw new LifecycleError(
-      "verify",
-      `Zip entry count (${totalEntries}) exceeds safety limit (${MAX_ARCHIVE_ENTRIES}).`,
-    );
-  }
-  const cdSize = buf.readUInt32LE(eocdOffset + 12);
-  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
-  if (cdOffset + cdSize > buf.length) {
-    throw new LifecycleError("verify", "Malformed zip central directory bounds.");
-  }
-
-  let cursor = cdOffset;
+function inspectZipCentralDirectory(
+  cdBuf: Buffer,
+  totalEntries: number,
+  maxExtractedBytes: number,
+): void {
+  let cursor = 0;
   let totalUncompressed = 0;
   for (let idx = 0; idx < totalEntries; idx += 1) {
-    if (cursor + 46 > cdOffset + cdSize || buf.readUInt32LE(cursor) !== 0x02014b50) {
+    if (cursor + 46 > cdBuf.length || cdBuf.readUInt32LE(cursor) !== 0x02014b50) {
       throw new LifecycleError("verify", "Corrupt zip central directory header.");
     }
-    const versionMadeBy = buf.readUInt16LE(cursor + 4);
-    const uncompressedSize = buf.readUInt32LE(cursor + 24);
-    const fileNameLen = buf.readUInt16LE(cursor + 28);
-    const extraLen = buf.readUInt16LE(cursor + 30);
-    const commentLen = buf.readUInt16LE(cursor + 32);
-    const externalAttrs = buf.readUInt32LE(cursor + 38);
+    const versionMadeBy = cdBuf.readUInt16LE(cursor + 4);
+    const uncompressedSize = cdBuf.readUInt32LE(cursor + 24);
+    const fileNameLen = cdBuf.readUInt16LE(cursor + 28);
+    const extraLen = cdBuf.readUInt16LE(cursor + 30);
+    const commentLen = cdBuf.readUInt16LE(cursor + 32);
+    const externalAttrs = cdBuf.readUInt32LE(cursor + 38);
     const nameStart = cursor + 46;
     const nameEnd = nameStart + fileNameLen;
-    if (nameEnd + extraLen + commentLen > cdOffset + cdSize) {
+    if (nameEnd + extraLen + commentLen > cdBuf.length) {
       throw new LifecycleError("verify", "Truncated zip central directory entry.");
     }
-    const entryName = buf.subarray(nameStart, nameEnd).toString("utf8");
+    const entryName = cdBuf.subarray(nameStart, nameEnd).toString("utf8");
     validateArchiveEntryPath(entryName);
 
     const creatorOs = versionMadeBy >> 8;
@@ -753,6 +830,74 @@ function inspectZipBytes(zipBytes: Uint8Array, maxExtractedBytes: number): void 
   }
 }
 
+function parseZipEocd(tail: Buffer, totalLength: number) {
+  if (totalLength < 22 || tail.length < 22) {
+    throw new LifecycleError("verify", "Malformed zip archive (too short).");
+  }
+  let eocdOffset = -1;
+  for (let i = tail.length - 22; i >= 0; i -= 1) {
+    if (tail.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new LifecycleError("verify", "Malformed zip archive (missing central directory).");
+  }
+  const totalEntries = tail.readUInt16LE(eocdOffset + 10);
+  if (totalEntries > MAX_ARCHIVE_ENTRIES) {
+    throw new LifecycleError(
+      "verify",
+      `Zip entry count (${totalEntries}) exceeds safety limit (${MAX_ARCHIVE_ENTRIES}).`,
+    );
+  }
+  const cdSize = tail.readUInt32LE(eocdOffset + 12);
+  const cdOffset = tail.readUInt32LE(eocdOffset + 16);
+  if (cdOffset + cdSize > totalLength) {
+    throw new LifecycleError("verify", "Malformed zip central directory bounds.");
+  }
+  return { totalEntries, cdSize, cdOffset };
+}
+
+function inspectZipBytes(zipBytes: Uint8Array, maxExtractedBytes: number): void {
+  const buf = Buffer.from(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+  const tailStart = Math.max(0, buf.length - 65_557);
+  const { totalEntries, cdSize, cdOffset } = parseZipEocd(buf.subarray(tailStart), buf.length);
+  inspectZipCentralDirectory(
+    buf.subarray(cdOffset, cdOffset + cdSize),
+    totalEntries,
+    maxExtractedBytes,
+  );
+}
+
+async function inspectZipArchive(
+  runtime: LifecycleRuntime,
+  archivePath: string,
+  maxExtractedBytes: number,
+): Promise<void> {
+  const totalLength = runtime.fs.fileSize(archivePath);
+  if (runtime.fs.readRange !== undefined && totalLength !== undefined) {
+    const tailOffset = Math.max(0, totalLength - 65_557);
+    const tailRaw = await runtime.fs.readRange(archivePath, tailOffset, totalLength - tailOffset);
+    if (!tailRaw) throw new LifecycleError("verify", "Could not read the ZIP archive.");
+    const tail = Buffer.from(tailRaw.buffer, tailRaw.byteOffset, tailRaw.byteLength);
+    const { totalEntries, cdSize, cdOffset } = parseZipEocd(tail, totalLength);
+    const cdRaw =
+      cdOffset >= tailOffset && cdOffset + cdSize <= totalLength
+        ? tail.subarray(cdOffset - tailOffset, cdOffset - tailOffset + cdSize)
+        : await runtime.fs.readRange(archivePath, cdOffset, cdSize);
+    if (!cdRaw || cdRaw.length < cdSize) {
+      throw new LifecycleError("verify", "Could not read the ZIP central directory.");
+    }
+    const cdBuf = Buffer.from(cdRaw.buffer, cdRaw.byteOffset, cdRaw.byteLength);
+    inspectZipCentralDirectory(cdBuf, totalEntries, maxExtractedBytes);
+    return;
+  }
+  const bytes = await runtime.fs.readBytes?.(archivePath);
+  if (!bytes) throw new LifecycleError("verify", "Could not read the ZIP archive.");
+  inspectZipBytes(bytes, maxExtractedBytes);
+}
+
 async function extract(
   archive: CliRecipe["archive"],
   archivePath: string,
@@ -762,10 +907,37 @@ async function extract(
   platform: NodeJS.Platform,
   baseEnv: NodeJS.ProcessEnv,
   maxExtractedBytes: number,
+  plainBinaryRelPath: string,
   signal?: AbortSignal,
 ): Promise<void> {
   assertNotAborted(signal);
   runtime.fs.mkdir(targetDir);
+  if (archive === "plain") {
+    const p = pathFor(targetDir);
+    validateArchiveEntryPath(plainBinaryRelPath);
+    const destPath = p.join(targetDir, ...plainBinaryRelPath.split(/[\\/]+/));
+    runtime.fs.mkdir(p.dirname(destPath));
+    if (runtime.fs.rename) {
+      try {
+        await renameWithWindowsRetry(runtime, archivePath, destPath, signal);
+      } catch {
+        if (runtime.fs.copyFile) {
+          runtime.fs.copyFile(archivePath, destPath);
+        } else {
+          const bytes = await runtime.fs.readBytes?.(archivePath);
+          if (!bytes) throw new LifecycleError("extract", "Could not stage downloaded binary.");
+          runtime.fs.writeFile(destPath, bytes);
+        }
+      }
+    } else if (runtime.fs.copyFile) {
+      runtime.fs.copyFile(archivePath, destPath);
+    } else {
+      const bytes = await runtime.fs.readBytes?.(archivePath);
+      if (!bytes) throw new LifecycleError("extract", "Could not stage downloaded binary.");
+      runtime.fs.writeFile(destPath, bytes);
+    }
+    return;
+  }
   if (archive === "tar-gz") {
     await runtime.extractTarGz(archivePath, targetDir, maxExtractedBytes, signal);
     return;
@@ -939,6 +1111,7 @@ export async function installRecipe(
     arch?: string | undefined;
     env?: NodeJS.ProcessEnv | undefined;
     signal?: AbortSignal | undefined;
+    asset?: ReleaseAsset | undefined;
     onProgress?: ((receivedBytes: number, totalBytes: number | null) => void) | undefined;
     onPhaseChange?: ((phase: "downloading" | "verifying" | "extracting") => void) | undefined;
   },
@@ -949,18 +1122,17 @@ export async function installRecipe(
   const baseEnv = options?.env ?? process.env;
   const p = pathFor(dirs.providersRoot);
 
-  const asset = await resolveLatest(recipe, runtime, {
-    baseUrlOverride: options?.baseUrlOverride,
-    platform,
-    arch: options?.arch,
-    signal: options?.signal,
-  });
+  const asset =
+    options?.asset ??
+    (await resolveLatest(recipe, runtime, {
+      baseUrlOverride: options?.baseUrlOverride,
+      platform,
+      arch: options?.arch,
+      signal: options?.signal,
+    }));
   assertSafeSegment(asset.version, "version");
   const binRel = effectiveBinaryPath(recipe, platform);
   const archiveKind = effectiveArchiveKind(recipe, platform);
-  if (archiveKind === "plain") {
-    throw new LifecycleError("unsupported", `${recipe.displayName} has no installable archive.`);
-  }
 
   return withProviderLock(
     runtime,
@@ -986,13 +1158,24 @@ export async function installRecipe(
         `.staging-${asset.version}-${process.pid}-${nonce}`,
       );
       const rollbackDir = `${targetDir}.rollback-${process.pid}-${nonce}`;
-      const ext = archiveKind === "msi" ? ".msi" : archiveKind === "zip" ? ".zip" : ".tar.gz";
+      const ext =
+        archiveKind === "msi"
+          ? ".msi"
+          : archiveKind === "zip"
+            ? ".zip"
+            : archiveKind === "plain"
+              ? platform === "win32"
+                ? ".exe"
+                : ".bin"
+              : ".tar.gz";
       const archivePath = p.join(
         tmpDir,
         `${recipe.id}-${asset.version}-${process.pid}-${nonce}${ext}`,
       );
       const maxExtractedBytes = recipe.maxDownloadBytes * EXTRACTION_SIZE_MULTIPLIER;
-      const candidates = [binRel, recipe.binaryPath, ...(recipe.binaryCandidates ?? [])];
+      const candidates = [
+        ...new Set([binRel, recipe.binaryPath, ...(recipe.binaryCandidates ?? [])]),
+      ];
 
       try {
         options?.onPhaseChange?.("downloading");
@@ -1012,9 +1195,7 @@ export async function installRecipe(
           throw new LifecycleError("verify", "Checksum mismatch on downloaded CLI archive.");
         }
         if (archiveKind === "zip") {
-          const bytes = await runtime.fs.readBytes?.(archivePath);
-          if (!bytes) throw new LifecycleError("verify", "Could not read the ZIP archive.");
-          inspectZipBytes(bytes, maxExtractedBytes);
+          await inspectZipArchive(runtime, archivePath, maxExtractedBytes);
         }
         assertNotAborted(options?.signal);
 
@@ -1029,8 +1210,28 @@ export async function installRecipe(
           platform,
           baseEnv,
           maxExtractedBytes,
+          binRel,
           options?.signal,
         );
+        assertNotAborted(options?.signal);
+
+        if (
+          findFirstBinaryCandidate(stagingDir, candidates, runtime) === undefined &&
+          runtime.decompressBrotliFile !== undefined
+        ) {
+          const brotliCandidates = candidates.map((candidate) => `${candidate}.br`);
+          const brotliExe = findFirstBinaryCandidate(stagingDir, brotliCandidates, runtime);
+          if (brotliExe !== undefined && brotliExe.toLowerCase().endsWith(".br")) {
+            const expandedExe = brotliExe.slice(0, -3);
+            await runtime.decompressBrotliFile(
+              brotliExe,
+              expandedExe,
+              maxExtractedBytes,
+              options?.signal,
+            );
+            runtime.fs.remove(brotliExe);
+          }
+        }
         assertNotAborted(options?.signal);
 
         validateExtractedStagingTree(stagingDir, runtime, maxExtractedBytes);
@@ -1072,7 +1273,7 @@ export async function installRecipe(
           if (hadExistingTarget) {
             runtime.fs.remove(rollbackDir);
             if (runtime.fs.rename) {
-              runtime.fs.rename(targetDir, rollbackDir);
+              await renameWithWindowsRetry(runtime, targetDir, rollbackDir, options?.signal);
               movedTargetToRollback = true;
             } else {
               runtime.fs.remove(targetDir);
@@ -1086,7 +1287,7 @@ export async function installRecipe(
 
           runtime.fs.mkdir(p.dirname(targetDir));
           if (runtime.fs.rename) {
-            runtime.fs.rename(stagingDir, targetDir);
+            await renameWithWindowsRetry(runtime, stagingDir, targetDir, options?.signal);
           } else {
             copyTreeFallback(stagingDir, targetDir, runtime);
           }
@@ -1140,7 +1341,7 @@ export async function installRecipe(
             }
             if (movedTargetToRollback) {
               if (runtime.fs.rename) {
-                runtime.fs.rename(rollbackDir, targetDir);
+                await renameWithWindowsRetry(runtime, rollbackDir, targetDir);
               } else {
                 copyTreeFallback(rollbackDir, targetDir, runtime);
                 runtime.fs.remove(rollbackDir);

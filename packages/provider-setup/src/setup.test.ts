@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeAssert from "node:assert/strict";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -19,7 +20,10 @@ import { buildProfileEnv, probeVersion, profileDirs } from "./Login.ts";
 import {
   CLAUDE_RECIPE,
   CODEX_RECIPE,
+  FX_RECIPE,
+  GROK_RECIPE,
   KIRO_RECIPE,
+  MUSE_RECIPE,
   OPENCODE_RECIPE,
   PI_RECIPE,
   launchCommand,
@@ -899,5 +903,199 @@ NodeTest.describe(
         NodeAssert.equal(NodeFS.existsSync(NodePath.join(locksFolder, "opencode.txn.json")), false);
       },
     );
+  },
+);
+
+NodeTest.test(
+  "GROK_RECIPE resolves pinned platform package and decompresses brotli binary",
+  async () => {
+    const grokRoot = NodePath.join(TEST_ROOT, "grok-install");
+    NodeFS.mkdirSync(grokRoot, { recursive: true });
+    const dirs = { root: grokRoot, providersRoot: grokRoot };
+    const realRt = createNodeRuntime();
+
+    const rawBinary = Buffer.from("MZ-fake-grok-binary-v1.0.100", "utf8");
+    const compressedBinary = NodeZlib.brotliCompressSync(rawBinary);
+    const tgz = buildTarGz([
+      { name: "package/package.json", content: '{"name":"@xai-official/grok-win32-x64"}' },
+      { name: "package/bin/grok.exe.br", content: compressedBinary },
+    ]);
+    const digestHex = NodeCrypto.createHash("sha512").update(tgz).digest("hex");
+    const sri = `sha512-${Buffer.from(digestHex, "hex").toString("base64")}`;
+
+    const fetchedUrls: string[] = [];
+    const rt: LifecycleRuntime = {
+      ...realRt,
+      fetch: (async (url: string) => {
+        fetchedUrls.push(url);
+        if (url === "https://registry.npmjs.org/@xai-official%2Fgrok/latest") {
+          return new Response(
+            JSON.stringify({
+              name: "@xai-official/grok",
+              version: "1.0.100",
+              optionalDependencies: {
+                "@xai-official/grok-win32-x64": "1.0.100",
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url === "https://registry.npmjs.org/%40xai-official%2Fgrok-win32-x64/1.0.100") {
+          return new Response(
+            JSON.stringify({
+              version: "1.0.100",
+              dist: {
+                tarball:
+                  "https://registry.npmjs.org/@xai-official/grok-win32-x64/-/grok-1.0.100.tgz",
+                integrity: sri,
+                unpackedSize: tgz.length,
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("grok-1.0.100.tgz")) {
+          return new Response(Buffer.from(tgz), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    };
+
+    const result = await installRecipe(GROK_RECIPE, rt, dirs, {
+      platform: "win32",
+      arch: "x64",
+    });
+
+    NodeAssert.equal(result.version, "1.0.100");
+    const installedExecutable = findInstalledBinary(
+      versionDir(dirs, "grok", result.version),
+      "package/bin/grok.exe",
+      realRt,
+    );
+    NodeAssert.equal(
+      installedExecutable,
+      NodePath.join(versionDir(dirs, "grok", "1.0.100"), "package", "bin", "grok.exe"),
+    );
+    NodeAssert.deepEqual(NodeFS.readFileSync(installedExecutable!), rawBinary);
+    NodeAssert.equal(NodeFS.existsSync(`${installedExecutable!}.br`), false);
+    NodeAssert.equal(readInstallRecords(realRt, dirs)["grok"]?.version, "1.0.100");
+    NodeAssert.ok(
+      fetchedUrls.includes("https://registry.npmjs.org/%40xai-official%2Fgrok-win32-x64/1.0.100"),
+    );
+    NodeAssert.equal(recipeForDriver("grok"), GROK_RECIPE);
+    NodeAssert.equal(
+      resolveRegistryMirrorOverride("grok", { CHECODE_NPM_REGISTRY: "https://mirror.example/npm" }),
+      "https://mirror.example/npm/",
+    );
+  },
+);
+
+NodeTest.test(
+  "MUSE_RECIPE resolves channel manifest and installs plain binary with SHA-256",
+  async () => {
+    const museRoot = NodePath.join(TEST_ROOT, "muse-install");
+    NodeFS.mkdirSync(museRoot, { recursive: true });
+    const dirs = { root: museRoot, providersRoot: museRoot };
+    const realRt = createNodeRuntime();
+
+    const binaryPayload = Buffer.from("MZ-fake-muse-executable-1.4.25", "utf8");
+    const sha256 = NodeCrypto.createHash("sha256").update(binaryPayload).digest("hex");
+
+    const rt: LifecycleRuntime = {
+      ...realRt,
+      fetch: (async (url: string) => {
+        if (url === "https://api.meta.ai/muse-code/channels/muse-stable") {
+          return new Response(
+            JSON.stringify({
+              version: "1.4.25-R9361.1",
+              manifest_url: "https://cdn.meta.ai/muse/1.4.25-R9361.1/manifest.json",
+            }),
+            { status: 200 },
+          );
+        }
+        if (url === "https://cdn.meta.ai/muse/1.4.25-R9361.1/manifest.json") {
+          return new Response(
+            JSON.stringify({
+              version: "1.4.25-R9361.1",
+              checksum_algorithm: "sha256",
+              artifacts: {
+                x86_windows: {
+                  url: "https://cdn.meta.ai/muse/1.4.25-R9361.1/muse-x86_windows.exe",
+                  checksum: sha256,
+                  size: binaryPayload.length,
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url === "https://cdn.meta.ai/muse/1.4.25-R9361.1/muse-x86_windows.exe") {
+          return new Response(binaryPayload, { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    };
+
+    const result = await installRecipe(MUSE_RECIPE, rt, dirs, {
+      platform: "win32",
+      arch: "x64",
+    });
+
+    NodeAssert.equal(result.version, "1.4.25-R9361.1");
+    const installedExecutable = findInstalledBinary(
+      versionDir(dirs, "muse", result.version),
+      "muse.exe",
+      realRt,
+    );
+    NodeAssert.equal(
+      installedExecutable,
+      NodePath.join(versionDir(dirs, "muse", "1.4.25-R9361.1"), "muse.exe"),
+    );
+    NodeAssert.deepEqual(NodeFS.readFileSync(installedExecutable!), binaryPayload);
+    NodeAssert.equal(readInstallRecords(realRt, dirs)["muse"]?.version, "1.4.25-R9361.1");
+    NodeAssert.equal(recipeForDriver("muse"), MUSE_RECIPE);
+    NodeAssert.equal(
+      resolveRegistryMirrorOverride("muse", {
+        CHECODE_MUSE_RELEASE_BASE: "https://mirror.example/muse",
+      }),
+      "https://mirror.example/muse/",
+    );
+  },
+);
+
+NodeTest.test(
+  "FX_RECIPE resolves latest.txt + sha256 on Linux/macOS and rejects native win32",
+  async () => {
+    NodeAssert.equal(supportsManagedRecipe(FX_RECIPE, "win32", "x64"), false);
+    NodeAssert.equal(supportsManagedRecipe(FX_RECIPE, "linux", "x64"), true);
+    NodeAssert.equal(supportsManagedRecipe(FX_RECIPE, "darwin", "arm64"), true);
+    NodeAssert.equal(recipeForDriver("fx"), FX_RECIPE);
+    NodeAssert.equal(
+      resolveRegistryMirrorOverride("fx", {
+        CHECODE_FX_RELEASE_BASE: "https://mirror.example/fx",
+      }),
+      "https://mirror.example/fx/",
+    );
+
+    const sha = "a".repeat(64);
+    const rt = mockRuntime({
+      fetch: (async (url: string) => {
+        if (url === "https://releases.fx.sh/latest.txt") {
+          return new Response("v0.0.18\n", { status: 200 });
+        }
+        if (url === "https://releases.fx.sh/v0.0.18/fx-linux-x86_64.tar.gz.sha256") {
+          return new Response(`${sha}  fx-linux-x86_64.tar.gz\n`, { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const asset = await resolveLatest(FX_RECIPE, rt, { platform: "linux", arch: "x64" });
+    NodeAssert.deepEqual(asset, {
+      version: "0.0.18",
+      url: "https://releases.fx.sh/v0.0.18/fx-linux-x86_64.tar.gz",
+      digest: { algorithm: "sha256", value: sha },
+      size: 0,
+    });
   },
 );

@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
 import { isShadowConfigFile, syncWindowsShadowConfig } from "./CodexWindowsShadowConfig.ts";
-import { ProviderDriverKind, type CodexSettings } from "@cheche/contracts";
+import { ProviderDriverKind, type CodexSettings, type ProviderInstanceId } from "@cheche/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -50,6 +50,11 @@ const REPLACEABLE_SHARED_RUNTIME_ENTRIES = new Set([
   ".sqlite-maintenance.lock",
 ]);
 
+function normalizePathForCompare(value: string, platform: NodeJS.Platform): string {
+  if (platform !== "win32") return value;
+  return value.replace(/^\\\\\?\\/u, "").toLowerCase();
+}
+
 function resolveHomePath(path: Path.Path, home: string, value: string | undefined): string {
   const expanded =
     value && value.trim().length > 0 ? expandHomePath(value, home) : path.join(home, ".codex");
@@ -81,6 +86,26 @@ export const resolveCodexHomeLayout = Effect.fn("resolveCodexHomeLayout")(functi
   };
 });
 
+export const resolveCodexInstanceHomeLayout = Effect.fn("resolveCodexInstanceHomeLayout")(
+  function* (
+    stateDir: string,
+    instanceId: ProviderInstanceId,
+    config: CodexSettings,
+  ): Effect.fn.Return<CodexHomeLayout, never, Path.Path> {
+    const path = yield* Path.Path;
+    const shadowHomePath =
+      instanceId !== "codex" &&
+      config.homePath.trim().length === 0 &&
+      config.shadowHomePath.trim().length === 0
+        ? path.join(stateDir, "providers", "codex", instanceId, "shadow")
+        : config.shadowHomePath;
+    return yield* resolveCodexHomeLayout({
+      ...config,
+      shadowHomePath,
+    });
+  },
+);
+
 // Codex accepts bundled plugins only from this path under CODEX_HOME. The shared
 // config names the original home, so shadow homes must override it through their .tmp link.
 const BUNDLED_MARKETPLACE = "openai-bundled";
@@ -92,9 +117,14 @@ export function codexHomeLaunchArgs(path: Path.Path, layout: CodexHomeLayout, la
   if (layout.mode !== "authOverlay" || homePath === undefined) return launchArgs;
   const source = path.join(homePath, ".tmp", "bundled-marketplaces", BUNDLED_MARKETPLACE);
   const setting = `marketplaces.${BUNDLED_MARKETPLACE}.source=${JSON.stringify(source)}`;
-  const override = `-c ${quoteCliArg(setting)}`;
+  const overrides = [`-c ${quoteCliArg(setting)}`];
+  // Keep shadow account credentials in the shadow directory's auth.json instead of a shared OS keyring.
+  if (!/\bcli_auth_credentials_store\b/u.test(launchArgs)) {
+    overrides.push(`-c ${quoteCliArg('cli_auth_credentials_store="file"')}`);
+  }
+  const prefix = overrides.join(" ");
   // User launch args come last so an explicit source still wins.
-  return launchArgs.length > 0 ? `${override} ${launchArgs}` : override;
+  return launchArgs.length > 0 ? `${prefix} ${launchArgs}` : prefix;
 }
 
 const CodexShadowHomeContext = {
@@ -374,7 +404,10 @@ const ensureSymlink = Effect.fn("CodexHomeLayout.ensureSymlink")(function* (inpu
   }
 
   const resolvedExisting = path.resolve(path.dirname(link), state.target);
-  if (resolvedExisting !== target) {
+  if (
+    normalizePathForCompare(resolvedExisting, platform) !==
+    normalizePathForCompare(target, platform)
+  ) {
     yield* input.fileSystem.remove(link).pipe(
       Effect.catchTags({
         PlatformError: (cause) =>
@@ -423,7 +456,11 @@ export const materializeCodexShadowHome = Effect.fn("materializeCodexShadowHome"
   if (layout.mode !== "authOverlay") return;
   const effectiveHomePath = layout.effectiveHomePath;
   if (!effectiveHomePath) return;
-  if (layout.sharedHomePath === effectiveHomePath) {
+  const platform = yield* HostProcess.Platform;
+  if (
+    normalizePathForCompare(layout.sharedHomePath, platform) ===
+    normalizePathForCompare(effectiveHomePath, platform)
+  ) {
     return yield* new CodexShadowHomePathConflictError({
       sharedHomePath: layout.sharedHomePath,
       effectiveHomePath,
@@ -510,7 +547,7 @@ export const materializeCodexShadowHome = Effect.fn("materializeCodexShadowHome"
         entryName,
       });
     },
-    { discard: true },
+    { discard: true, concurrency: 8 },
   );
 
   yield* ensureShadowAuthIsPrivate({

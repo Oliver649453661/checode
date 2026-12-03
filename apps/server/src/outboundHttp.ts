@@ -4,31 +4,407 @@ import * as NodeNet from "node:net";
 import type * as Undici from "undici";
 
 // undici is external to the CLI bundle; Node single-executables can load it from disk only with require.
-const requireUndici = NodeModule.createRequire(import.meta.url);
+const requireFromServer = NodeModule.createRequire(import.meta.url);
+
+export interface WindowsInternetProxySettings {
+  readonly proxyEnable: boolean;
+  readonly proxyServer?: string | undefined;
+  readonly proxyOverride?: string | undefined;
+}
+
+export interface ResolvedProxyEnvironment {
+  readonly httpProxy?: string | undefined;
+  readonly httpsProxy?: string | undefined;
+  readonly allProxy?: string | undefined;
+  readonly noProxy?: string | undefined;
+}
+
+const LOOPBACK_NO_PROXY_ENTRIES = ["localhost", "127.0.0.1", "::1", "[::1]"] as const;
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "http_proxy",
+  "HTTPS_PROXY",
+  "https_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+] as const;
+
+// (HKEY)(LONG)0x80000001, sign-extended to 64 bits.
+const HKEY_CURRENT_USER = -0x7fffffffn;
+const INTERNET_SETTINGS_SUBKEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+const KEY_READ = 0x20_019;
+const REG_SZ = 1;
+const REG_BINARY = 3;
+const REG_DWORD = 4;
+const ERROR_MORE_DATA = 234;
+const PROXY_ADVAPI32_LIBRARY = "che-proxy-advapi32";
+
+let proxyAdvapi32Opened = false;
+
+const loadUndici = (): typeof Undici => requireFromServer("undici") as typeof Undici;
+
+const http1AgentOptions = (undici: typeof Undici): Undici.EnvHttpProxyAgent.Options => ({
+  allowH2: false,
+  // ProxyAgent's connector forces h2 and ignores allowH2; replace it for HTTPS proxies.
+  clientFactory: (origin) => new undici.Pool(origin, { allowH2: false }),
+});
+
+const ensureProxyUrlScheme = (
+  rawValue: string,
+  defaultScheme: "http" | "socks4" | "socks5",
+): string | undefined => {
+  const trimmed = rawValue.trim();
+  if (trimmed.length === 0) return undefined;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed)
+    ? trimmed
+    : `${defaultScheme}://${trimmed}`;
+  return URL.canParse(candidate) ? candidate : undefined;
+};
+
+const isHttpOrHttpsUrl = (value: string | undefined): value is string =>
+  value !== undefined && /^https?:\/\//iu.test(value);
+
+/**
+ * Parses WinInet's `ProxyServer` registry value (`host:port`, `scheme://host:port`, or
+ * `http=host:port;https=host:port;socks=host:port`) into standard proxy URLs.
+ */
+export function parseWindowsProxyServer(
+  proxyServer: string,
+): Omit<ResolvedProxyEnvironment, "noProxy"> {
+  const trimmed = proxyServer.trim();
+  if (trimmed.length === 0) return {};
+
+  const segments = trimmed
+    .split(";")
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  if (segments.length === 0) return {};
+
+  const hasSchemeAssignments = segments.some((segment) => {
+    const eqIndex = segment.indexOf("=");
+    const schemeSepIndex = segment.indexOf("://");
+    return eqIndex > 0 && (schemeSepIndex === -1 || eqIndex < schemeSepIndex);
+  });
+
+  if (!hasSchemeAssignments) {
+    const single = segments[0]!;
+    if (/^socks[45a-z]*:\/\//iu.test(single)) {
+      const allProxy = ensureProxyUrlScheme(single, "socks5");
+      return allProxy ? { allProxy } : {};
+    }
+    const proxyUrl = ensureProxyUrlScheme(single, "http");
+    if (!isHttpOrHttpsUrl(proxyUrl)) return {};
+    return {
+      httpProxy: proxyUrl,
+      httpsProxy: proxyUrl,
+      allProxy: proxyUrl,
+    };
+  }
+
+  let httpProxy: string | undefined;
+  let httpsProxy: string | undefined;
+  let socksProxy: string | undefined;
+
+  for (const segment of segments) {
+    const eqIndex = segment.indexOf("=");
+    if (eqIndex <= 0) continue;
+    const key = segment.slice(0, eqIndex).trim().toLowerCase();
+    const rawTarget = segment.slice(eqIndex + 1).trim();
+    if (rawTarget.length === 0) continue;
+
+    if (key === "http") {
+      const url = ensureProxyUrlScheme(rawTarget, "http");
+      if (isHttpOrHttpsUrl(url)) httpProxy = url;
+    } else if (key === "https") {
+      // WinInet `https=127.0.0.1:7897` speaks HTTP CONNECT over plaintext TCP unless `https://` is explicit.
+      const url = ensureProxyUrlScheme(rawTarget, "http");
+      if (isHttpOrHttpsUrl(url)) httpsProxy = url;
+    } else if (key === "socks" || key === "socks5" || key === "socks4") {
+      socksProxy = ensureProxyUrlScheme(rawTarget, key === "socks4" ? "socks4" : "socks5");
+    }
+  }
+
+  const allProxy = socksProxy ?? httpsProxy ?? httpProxy;
+  return {
+    ...(httpProxy ? { httpProxy } : {}),
+    ...(httpsProxy ? { httpsProxy } : {}),
+    ...(allProxy ? { allProxy } : {}),
+  };
+}
+
+/**
+ * Converts WinInet's semicolon-delimited `ProxyOverride` list into a portable comma-delimited
+ * `NO_PROXY` value understood by undici, Go, reqwest, Python, curl, and git, while always keeping
+ * local loopback direct.
+ */
+export function normalizeWindowsNoProxy(proxyOverride?: string, existingNoProxy?: string): string {
+  const seen = new Set<string>();
+  const result: Array<string> = [];
+
+  const pushEntry = (entry: string) => {
+    const key = entry.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    result.push(entry);
+  };
+
+  for (const loopback of LOOPBACK_NO_PROXY_ENTRIES) {
+    pushEntry(loopback);
+  }
+
+  if (existingNoProxy) {
+    for (const raw of existingNoProxy.split(/[,\s]+/u)) {
+      const token = raw.trim();
+      if (token.length > 0) pushEntry(token);
+    }
+  }
+
+  if (proxyOverride) {
+    for (const raw of proxyOverride.split(/[;,\s]+/u)) {
+      const token = raw.trim();
+      if (token.length === 0 || token.toLowerCase() === "<local>") continue;
+      if (token === "*") {
+        pushEntry("*");
+        continue;
+      }
+      // WinInet uses `*.cn`, `*.example.com`, and `*example.com`; leading-dot `.example.com` is universal across NO_PROXY parsers.
+      const domainWildcard =
+        /^\*(?:\.([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*(?::\d+)?)|([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?::\d+)?))$/u.exec(
+          token,
+        );
+      const matchedDomain = domainWildcard?.[1] ?? domainWildcard?.[2];
+      if (matchedDomain) {
+        pushEntry(`.${matchedDomain}`);
+        continue;
+      }
+      // Skip non-standard WinInet IP globs such as `127.*` or `172.2*` that break strict NO_PROXY parsers.
+      if (token.includes("*") || token.includes("?")) continue;
+      pushEntry(token);
+    }
+  }
+
+  return result.join(",");
+}
+
+export function resolveWindowsSystemProxyEnv(
+  settings: WindowsInternetProxySettings | undefined,
+  existingNoProxy?: string,
+): ResolvedProxyEnvironment | undefined {
+  if (!settings?.proxyEnable || !settings.proxyServer) return undefined;
+  const parsed = parseWindowsProxyServer(settings.proxyServer);
+  if (!parsed.httpProxy && !parsed.httpsProxy && !parsed.allProxy) return undefined;
+  return {
+    ...parsed,
+    noProxy: normalizeWindowsNoProxy(settings.proxyOverride, existingNoProxy),
+  };
+}
+
+function readWindowsInternetProxySettingsFromRegistry(
+  arch: string,
+): WindowsInternetProxySettings | undefined {
+  if (arch !== "x64" && arch !== "arm64") return undefined;
+  try {
+    const { DataType, load, open } = requireFromServer("ffi-rs") as typeof import("ffi-rs");
+    if (!proxyAdvapi32Opened) {
+      open({ library: PROXY_ADVAPI32_LIBRARY, path: "advapi32.dll" });
+      proxyAdvapi32Opened = true;
+    }
+    const call = (
+      funcName: string,
+      paramsType: Array<(typeof DataType)[keyof typeof DataType]>,
+      paramsValue: Array<unknown>,
+    ): number =>
+      load({
+        library: PROXY_ADVAPI32_LIBRARY,
+        funcName,
+        retType: DataType.I32,
+        paramsType,
+        paramsValue,
+      } as Parameters<typeof load>[0]) as number;
+
+    const handle = Buffer.alloc(8);
+    const opened = call(
+      "RegOpenKeyExW",
+      [DataType.BigInt, DataType.WString, DataType.U32, DataType.U32, DataType.U8Array],
+      [HKEY_CURRENT_USER, INTERNET_SETTINGS_SUBKEY, 0, KEY_READ, handle],
+    );
+    if (opened !== 0) return undefined;
+
+    const key = handle.readBigInt64LE();
+    try {
+      const type = Buffer.alloc(4);
+      const bytes = Buffer.alloc(4);
+      const queryValue = (valueName: string, initialBytes: number) => {
+        let data = Buffer.alloc(initialBytes);
+        const attempt = () => {
+          bytes.writeUInt32LE(data.length);
+          return call(
+            "RegQueryValueExW",
+            [
+              DataType.BigInt,
+              DataType.WString,
+              DataType.BigInt,
+              DataType.U8Array,
+              DataType.U8Array,
+              DataType.U8Array,
+            ],
+            [key, valueName, 0n, type, data, bytes],
+          );
+        };
+        let code = attempt();
+        if (code === ERROR_MORE_DATA) {
+          data = Buffer.alloc(bytes.readUInt32LE());
+          code = attempt();
+        }
+        if (code !== 0) return undefined;
+        return {
+          valueType: type.readUInt32LE(),
+          stored: data.subarray(0, bytes.readUInt32LE()),
+        };
+      };
+
+      const enableEntry = queryValue("ProxyEnable", 16);
+      const proxyEnable =
+        enableEntry !== undefined &&
+        (enableEntry.valueType === REG_DWORD || enableEntry.valueType === REG_BINARY) &&
+        enableEntry.stored.length >= 4 &&
+        enableEntry.stored.readUInt32LE() !== 0;
+      if (!proxyEnable) {
+        return { proxyEnable: false };
+      }
+
+      const serverEntry = queryValue("ProxyServer", 512);
+      const proxyServer =
+        serverEntry?.valueType === REG_SZ
+          ? serverEntry.stored.toString("utf16le").replace(/\0+$/u, "")
+          : undefined;
+
+      const overrideEntry = queryValue("ProxyOverride", 2_048);
+      const proxyOverride =
+        overrideEntry?.valueType === REG_SZ
+          ? overrideEntry.stored.toString("utf16le").replace(/\0+$/u, "")
+          : undefined;
+
+      return { proxyEnable, proxyServer, proxyOverride };
+    } finally {
+      call("RegCloseKey", [DataType.BigInt], [key]);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+const hasConfiguredProxyEnv = (env: NodeJS.ProcessEnv): boolean =>
+  PROXY_ENV_KEYS.some((key) => (env[key]?.trim().length ?? 0) > 0);
+
+const hasConfiguredHttpProxyEnv = (env: NodeJS.ProcessEnv): boolean =>
+  isHttpOrHttpsUrl(env.http_proxy?.trim() || env.HTTP_PROXY?.trim()) ||
+  isHttpOrHttpsUrl(env.https_proxy?.trim() || env.HTTPS_PROXY?.trim());
 
 /** Node 26 bundles h2-capable undici 8; Node 22/24 and Electron stay on HTTP/1.1 with 6/7. */
 export const builtinFetchUsesHttp2 = (bundledUndiciVersion: string | undefined) =>
   Number.parseInt(bundledUndiciVersion ?? "", 10) >= 8;
 
+export function createHttp1DirectDispatcher(): Undici.Dispatcher {
+  const undici = loadUndici();
+  return new undici.Agent({ allowH2: false });
+}
+
+export function createHttp1EnvProxyDispatcher(options?: {
+  readonly httpProxy?: string | undefined;
+  readonly httpsProxy?: string | undefined;
+  readonly noProxy?: string | undefined;
+}): Undici.Dispatcher {
+  const undici = loadUndici();
+  return new undici.EnvHttpProxyAgent({
+    ...(options?.httpProxy !== undefined ? { httpProxy: options.httpProxy } : {}),
+    ...(options?.httpsProxy !== undefined ? { httpsProxy: options.httpsProxy } : {}),
+    ...(options?.noProxy !== undefined ? { noProxy: options.noProxy } : {}),
+    ...http1AgentOptions(undici),
+  });
+}
+
+/**
+ * Executes a Fetch API request on npm undici's own `fetch` so an undici 8 dispatcher works even
+ * when the host runtime (such as Electron / Node 24) bundles undici 7 on `globalThis.fetch`.
+ */
+export function makeDispatcherFetch(dispatcher: Undici.Dispatcher): typeof globalThis.fetch {
+  const undici = loadUndici();
+  return ((input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) =>
+    undici.fetch(input as Parameters<typeof undici.fetch>[0], {
+      ...(init as Parameters<typeof undici.fetch>[1]),
+      dispatcher,
+    }) as unknown as Promise<Response>) as typeof globalThis.fetch;
+}
+
 /** Preserves the EnvHttpProxyAgent installed by --use-env-proxy / NODE_USE_ENV_PROXY. */
 export function installHttp1FetchDispatcher(): void {
-  const undici = requireUndici("undici") as typeof Undici;
+  const undici = loadUndici();
   // Node's agent comes from its internal undici copy, so `instanceof` against the npm class is false.
   const usesEnvProxy = undici.getGlobalDispatcher().constructor.name === "EnvHttpProxyAgent";
   undici.setGlobalDispatcher(
-    usesEnvProxy
-      ? new undici.EnvHttpProxyAgent({
-          allowH2: false,
-          // ProxyAgent's connector forces h2 and ignores allowH2; replace it for HTTPS proxies.
-          clientFactory: (origin) => new undici.Pool(origin, { allowH2: false }),
-        })
-      : new undici.Agent({ allowH2: false }),
+    usesEnvProxy ? createHttp1EnvProxyDispatcher() : createHttp1DirectDispatcher(),
   );
 }
 
 /** Avoids uncaught idle-timeout errors on h2 streams (https://github.com/nodejs/undici/issues/5936). */
 export function keepOutboundFetchOnHttp1(): void {
   if (builtinFetchUsesHttp2(process.versions.undici)) installHttp1FetchDispatcher();
+}
+
+/**
+ * Hydrates proxy environment variables from Windows Internet Settings when unset, ensures child
+ * Node/CLI processes inherit `NODE_USE_ENV_PROXY=1` and loopback `NO_PROXY`, and installs an
+ * HTTP/1.1 `EnvHttpProxyAgent` on `globalThis.fetch` whenever HTTP(S) proxy variables are active.
+ */
+export function configureOutboundHttpProxy(options?: {
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly arch?: string | undefined;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly readWindowsSettings?: (() => WindowsInternetProxySettings | undefined) | undefined;
+}): void {
+  // oxlint-disable-next-line checode/no-global-process-runtime -- Runs during early CLI/worker bootstrap before the Effect graph loads.
+  const platform = options?.platform ?? process.platform;
+  // oxlint-disable-next-line checode/no-global-process-runtime -- Runs during early CLI/worker bootstrap before the Effect graph loads.
+  const arch = options?.arch ?? process.arch;
+  const env = options?.env ?? process.env;
+
+  if (!hasConfiguredProxyEnv(env) && platform === "win32") {
+    const readSettings =
+      options?.readWindowsSettings ?? (() => readWindowsInternetProxySettingsFromRegistry(arch));
+    const existingNoProxy = [env.no_proxy, env.NO_PROXY]
+      .filter((value): value is string => Boolean(value?.trim()))
+      .join(",");
+    const resolved = resolveWindowsSystemProxyEnv(readSettings(), existingNoProxy || undefined);
+    if (resolved) {
+      if (resolved.httpProxy) env.HTTP_PROXY = resolved.httpProxy;
+      if (resolved.httpsProxy) env.HTTPS_PROXY = resolved.httpsProxy;
+      if (resolved.allProxy) env.ALL_PROXY = resolved.allProxy;
+      if (resolved.noProxy) {
+        // Remove lowercase `no_proxy` BEFORE assigning `NO_PROXY` because Windows `process.env` is case-insensitive.
+        if (env.no_proxy !== undefined) delete env.no_proxy;
+        env.NO_PROXY = resolved.noProxy;
+      }
+    }
+  }
+
+  if (env.NODE_USE_ENV_PROXY !== "0" && hasConfiguredHttpProxyEnv(env)) {
+    if (!env.NO_PROXY?.trim() && !env.no_proxy?.trim()) {
+      env.NO_PROXY = LOOPBACK_NO_PROXY_ENTRIES.join(",");
+    }
+    if (!env.NODE_USE_ENV_PROXY?.trim()) {
+      env.NODE_USE_ENV_PROXY = "1";
+    }
+    const httpProxy = env.http_proxy?.trim() || env.HTTP_PROXY?.trim() || "";
+    const httpsProxy = env.https_proxy?.trim() || env.HTTPS_PROXY?.trim() || "";
+    const noProxy = env.no_proxy?.trim() || env.NO_PROXY?.trim() || "";
+    loadUndici().setGlobalDispatcher(
+      createHttp1EnvProxyDispatcher({ httpProxy, httpsProxy, noProxy }),
+    );
+    return;
+  }
+
+  keepOutboundFetchOnHttp1();
 }
 
 // @types/node does not declare setTypeOfService yet.

@@ -33,6 +33,7 @@ import {
   resolveClaudeModelSlug,
   scopeClaudeModelCatalog,
 } from "../provider/ClaudeModelCatalog.ts";
+import { resolveClaudeSdkExecutablePath } from "../provider/Drivers/ClaudeExecutable.ts";
 import {
   hasClaudeManagedMcpConfig,
   makeClaudeEnvironment,
@@ -332,8 +333,12 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       const streamJson = withImages && imageStdin !== undefined;
       const stdin = streamJson ? imageStdin : prompt;
       const managedMcpConfig = yield* hasClaudeManagedMcpConfig();
-      const spawnCommand = yield* resolveSpawnCommand(
+      const executablePath = yield* resolveClaudeSdkExecutablePath(
         claudeSettings.binaryPath || "claude",
+        claudeEnvironment,
+      );
+      const spawnCommand = yield* resolveSpawnCommand(
+        executablePath,
         [
           "-p",
           ...(streamJson

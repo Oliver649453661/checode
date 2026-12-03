@@ -2,6 +2,7 @@ import type { ProviderInstanceId } from "@cheche/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 
 // Executions share `room` and an update drains it. A Semaphore lets a smaller request overtake a
@@ -9,6 +10,8 @@ import * as Semaphore from "effect/Semaphore";
 interface InstanceGate {
   readonly turnstile: Semaphore.Semaphore;
   readonly room: Semaphore.Semaphore;
+  inFlight: number;
+  updating: number;
 }
 
 const ROOM_PERMITS = Number.MAX_SAFE_INTEGER;
@@ -26,6 +29,13 @@ export class ProviderInstallationGate extends Context.Service<
       instanceIds: ReadonlyArray<ProviderInstanceId>,
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
+    /** Non-blocking update: skips immediately with Option.none() if any instance is busy or updating. */
+    readonly tryUpdate?: <A, E, R>(
+      instanceIds: ReadonlyArray<ProviderInstanceId>,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<Option.Option<A>, E, R>;
+    /** Non-blocking check: true when none of the named instances have active work or updates. */
+    readonly isIdle?: (instanceIds: ReadonlyArray<ProviderInstanceId>) => Effect.Effect<boolean>;
   }
 >()("che/provider/ProviderInstallationGate") {}
 
@@ -36,9 +46,11 @@ export const layer = Layer.sync(ProviderInstallationGate, () => {
     Effect.sync(() => {
       const existing = gates.get(instanceId);
       if (existing) return existing;
-      const gate = {
+      const gate: InstanceGate = {
         turnstile: Semaphore.makeUnsafe(1),
         room: Semaphore.makeUnsafe(ROOM_PERMITS),
+        inFlight: 0,
+        updating: 0,
       };
       gates.set(instanceId, gate);
       return gate;
@@ -50,7 +62,18 @@ export const layer = Layer.sync(ProviderInstallationGate, () => {
   ) {
     const gate = yield* gateFor(instanceId);
     yield* gate.turnstile.withPermits(1)(Effect.void);
-    return yield* gate.room.withPermits(1)(effect);
+    return yield* gate.room.withPermits(1)(
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          gate.inFlight += 1;
+        }),
+        () => effect,
+        () =>
+          Effect.sync(() => {
+            gate.inFlight = Math.max(0, gate.inFlight - 1);
+          }),
+      ),
+    );
   });
 
   const update = Effect.fn("ProviderInstallationGate.update")(function* <A, E, R>(
@@ -59,15 +82,67 @@ export const layer = Layer.sync(ProviderInstallationGate, () => {
   ) {
     // A stable order keeps two updates that share instances from deadlocking.
     const instanceGates = yield* Effect.forEach(Array.from(new Set(instanceIds)).sort(), gateFor);
-    const drained = instanceGates.reduceRight(
-      (inner, gate) => gate.room.withPermits(ROOM_PERMITS)(inner),
-      effect,
-    );
-    return yield* instanceGates.reduceRight(
-      (inner, gate) => gate.turnstile.withPermits(1)(inner),
-      drained,
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => {
+        for (const gate of instanceGates) gate.updating += 1;
+      }),
+      () => {
+        const drained = instanceGates.reduceRight(
+          (inner, gate) => gate.room.withPermits(ROOM_PERMITS)(inner),
+          effect,
+        );
+        return instanceGates.reduceRight(
+          (inner, gate) => gate.turnstile.withPermits(1)(inner),
+          drained,
+        );
+      },
+      () =>
+        Effect.sync(() => {
+          for (const gate of instanceGates) gate.updating = Math.max(0, gate.updating - 1);
+        }),
     );
   });
 
-  return ProviderInstallationGate.of({ execute, update });
+  const tryUpdate = Effect.fn("ProviderInstallationGate.tryUpdate")(function* <A, E, R>(
+    instanceIds: ReadonlyArray<ProviderInstanceId>,
+    effect: Effect.Effect<A, E, R>,
+  ) {
+    const instanceGates = yield* Effect.forEach(Array.from(new Set(instanceIds)).sort(), gateFor);
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => {
+        if (instanceGates.some((gate) => gate.inFlight > 0 || gate.updating > 0)) {
+          return false;
+        }
+        for (const gate of instanceGates) gate.updating += 1;
+        return true;
+      }),
+      (claimed) => {
+        if (!claimed) return Effect.succeed(Option.none<A>());
+        const drained = instanceGates.reduceRight(
+          (inner, gate) => gate.room.withPermits(ROOM_PERMITS)(inner),
+          effect.pipe(Effect.asSome),
+        );
+        return instanceGates.reduceRight(
+          (inner, gate) => gate.turnstile.withPermits(1)(inner),
+          drained,
+        );
+      },
+      (claimed) =>
+        claimed
+          ? Effect.sync(() => {
+              for (const gate of instanceGates) gate.updating = Math.max(0, gate.updating - 1);
+            })
+          : Effect.void,
+    );
+  });
+
+  const isIdle = (instanceIds: ReadonlyArray<ProviderInstanceId>) =>
+    Effect.sync(() =>
+      instanceIds.every((instanceId) => {
+        const gate = gates.get(instanceId);
+        return gate === undefined || (gate.inFlight === 0 && gate.updating === 0);
+      }),
+    );
+
+  return ProviderInstallationGate.of({ execute, update, tryUpdate, isIdle });
 });

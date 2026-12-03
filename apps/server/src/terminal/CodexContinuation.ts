@@ -30,9 +30,11 @@ import {
 import * as CodexInstallation from "../provider/CodexInstallation.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
+import * as ServerConfig from "../config.ts";
 import {
   codexHomeLaunchArgs,
   resolveCodexHomeLayout,
+  resolveCodexInstanceHomeLayout,
 } from "../provider/Drivers/CodexHomeLayout.ts";
 import { codexExecLaunchArgs, resolveCodexLaunchArgs } from "../provider/codexLaunchArgs.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -60,6 +62,7 @@ export const makeCodexContinuation = Effect.gen(function* () {
   const optionalFs = yield* Effect.serviceOption(FileSystem.FileSystem);
   const optionalSpawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
   const optionalInstallation = yield* Effect.serviceOption(CodexInstallation.CodexInstallation);
+  const optionalServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const localDiscoveryCache = new Map<string, LocalCodexProbeCacheEntry>();
   const localAppxCache = new Map<string, WindowsAppxLocationsCacheEntry>();
   const resolveTerminalShell = Effect.fn("CodexContinuation.resolveTerminalShell")(function* (
@@ -153,9 +156,24 @@ export const makeCodexContinuation = Effect.gen(function* () {
       const policy = yield* policies.resolve({ thread, modelSelection: run.modelSelection });
       const cwd = policy.cwd;
       if (!cwd) return yield* fail("The original working directory is unavailable.");
-      const layout = yield* resolveCodexHomeLayout(config).pipe(
-        Effect.provideService(Path.Path, path),
+      const mergedEnv = yield* mergeProviderInstanceEnvironment(
+        instance.environment,
+        yield* HostProcess.Environment,
       );
+      const environmentHome = mergedEnv.CODEX_HOME;
+      const homeConfig =
+        !config.homePath.trim() && environmentHome?.trim()
+          ? { ...config, homePath: environmentHome }
+          : config;
+      const layout = yield* (
+        Option.isSome(optionalServerConfig)
+          ? resolveCodexInstanceHomeLayout(
+              optionalServerConfig.value.stateDir,
+              source.providerInstanceId,
+              homeConfig,
+            )
+          : resolveCodexHomeLayout(homeConfig)
+      ).pipe(Effect.provideService(Path.Path, path));
       const binding = yield* digest
         .digest(
           Digest.sha256,

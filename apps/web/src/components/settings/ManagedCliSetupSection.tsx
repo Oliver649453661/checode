@@ -84,10 +84,21 @@ function ManagedCliInstallActions({
   const usingExistingCli =
     !state?.installedVersion &&
     Boolean(state?.source === "local" || (provider?.installed && provider.version !== null));
+  const hasManagedUpdate =
+    Boolean(state?.installedVersion) &&
+    Boolean(state?.version) &&
+    state?.version !== state?.installedVersion;
   const mirrorHint =
-    driver === "kiro" || driver === "pi"
+    driver === "kiro" || driver === "pi" || driver === "muse" || driver === "fx"
       ? gt("Set {variable} on the environment to use a release mirror.", {
-          variable: driver === "kiro" ? "CHECODE_KIRO_RELEASE_BASE" : "CHECODE_PI_RELEASE_BASE",
+          variable:
+            driver === "kiro"
+              ? "CHECODE_KIRO_RELEASE_BASE"
+              : driver === "pi"
+                ? "CHECODE_PI_RELEASE_BASE"
+                : driver === "muse"
+                  ? "CHECODE_MUSE_RELEASE_BASE"
+                  : "CHECODE_FX_RELEASE_BASE",
         })
       : gt(
           "Supports custom mirrors via CHECODE_NPM_REGISTRY or NPM_CONFIG_REGISTRY for restricted networks.",
@@ -111,7 +122,12 @@ function ManagedCliInstallActions({
           : state?.phase === "verifying"
             ? gt("Verifying archive checksum…")
             : state?.installedVersion
-              ? gt("Managed CLI v{version} ready", { version: state.installedVersion })
+              ? hasManagedUpdate && state.version
+                ? gt("Managed CLI v{version} ready · v{latest} available", {
+                    version: state.installedVersion,
+                    latest: state.version,
+                  })
+                : gt("Managed CLI v{version} ready", { version: state.installedVersion })
               : usingExistingCli
                 ? gt("Detected local CLI{version}", {
                     version: provider?.version ? ` (v${provider.version})` : "",
@@ -179,7 +195,11 @@ function ManagedCliInstallActions({
                 disabled={busy || !!query.error}
                 onClick={() => void run(() => start(target))}
               >
-                <T>Check & update CLI</T>
+                {hasManagedUpdate && state.version ? (
+                  gt("Update to v{version}", { version: state.version })
+                ) : (
+                  <T>Check & update CLI</T>
+                )}
               </Button>
               <Button
                 size="sm"

@@ -8,6 +8,7 @@ import {
   type SecretReference,
   type ServerProvider,
   type ServerProviderUpdateState,
+  type ServerProviderVersionAdvisory,
 } from "@cheche/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -144,6 +145,11 @@ export class ProviderRegistry extends Context.Service<
       readonly action: ProviderMaintenanceActionKind;
       readonly state: ServerProviderUpdateState | null;
       readonly targetVersion?: string | undefined;
+    }) => Effect.Effect<ReadonlyArray<ServerProvider>>;
+
+    readonly setManagedVersionAdvisory?: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly advisory: ServerProviderVersionAdvisory | null;
     }) => Effect.Effect<ReadonlyArray<ServerProvider>>;
 
     readonly streamChanges: Stream.Stream<ReadonlyArray<ServerProvider>>;
@@ -585,6 +591,9 @@ export const layer = Layer.effect(
         { readonly update?: ServerProviderUpdateState; readonly targetVersion?: string | undefined }
       >
     >(new Map());
+    const managedAdvisoriesRef = yield* Ref.make<
+      ReadonlyMap<ProviderInstanceId, ServerProviderVersionAdvisory>
+    >(new Map());
 
     const liveSubsRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, ProviderInstance>>(
       new Map(),
@@ -616,13 +625,19 @@ export const layer = Layer.effect(
       provider: ServerProvider,
     ) {
       const maintenanceActionStates = yield* Ref.get(maintenanceActionStatesRef);
+      const managedAdvisories = yield* Ref.get(managedAdvisoriesRef);
       const updateState = maintenanceActionStates.get(provider.instanceId)?.update;
+      const managedAdvisory = managedAdvisories.get(provider.instanceId);
+      let next: ServerProvider = provider;
+      if (managedAdvisory && provider.enabled && provider.installed) {
+        next = { ...next, versionAdvisory: managedAdvisory };
+      }
       if (!updateState) {
-        const { updateState: _updateState, ...providerWithoutUpdateState } = provider;
+        const { updateState: _updateState, ...providerWithoutUpdateState } = next;
         return providerWithoutUpdateState;
       }
       return {
-        ...provider,
+        ...next,
         updateState,
       };
     });
@@ -758,6 +773,70 @@ export const layer = Layer.effect(
         });
       },
     );
+
+    const setManagedVersionAdvisory = Effect.fn("setManagedVersionAdvisory")(function* (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly advisory: ServerProviderVersionAdvisory | null;
+    }) {
+      const changed = yield* Ref.modify(managedAdvisoriesRef, (previous) => {
+        const existing = previous.get(input.instanceId);
+        if (input.advisory === null) {
+          if (existing === undefined) return [false, previous] as const;
+          const next = new Map(previous);
+          next.delete(input.instanceId);
+          return [true, next] as const;
+        }
+        if (
+          existing !== undefined &&
+          existing.status === input.advisory.status &&
+          existing.currentVersion === input.advisory.currentVersion &&
+          existing.latestVersion === input.advisory.latestVersion &&
+          existing.canUpdate === input.advisory.canUpdate &&
+          existing.updateCommand === input.advisory.updateCommand &&
+          existing.message === input.advisory.message
+        ) {
+          return [false, previous] as const;
+        }
+        const next = new Map(previous);
+        next.set(input.instanceId, input.advisory);
+        return [true, next] as const;
+      });
+      if (input.advisory?.status === "current") {
+        yield* Ref.update(maintenanceActionStatesRef, (previous) => {
+          const action = previous.get(input.instanceId);
+          if (
+            action?.targetVersion !== undefined ||
+            (action?.update?.status !== "unchanged" && action?.update?.status !== "failed")
+          ) {
+            return previous;
+          }
+          const next = new Map(previous);
+          next.delete(input.instanceId);
+          return next;
+        });
+      }
+      const existingProviders = yield* Ref.get(providersRef);
+      if (!changed && input.advisory?.status !== "current") {
+        return existingProviders;
+      }
+      const matchingProvider = existingProviders.find(
+        (candidate) => candidate.instanceId === input.instanceId,
+      );
+      if (!matchingProvider) {
+        return existingProviders;
+      }
+      const baseProvider =
+        input.advisory === null
+          ? (() => {
+              const { versionAdvisory: _old, ...rest } = matchingProvider;
+              return rest;
+            })()
+          : matchingProvider;
+      const nextProvider = yield* applyProviderUpdateState(baseProvider);
+      return yield* upsertProviders([nextProvider], {
+        persist: false,
+      });
+    });
 
     const isCurrentInstance = (instance: ProviderInstance) =>
       instanceRegistry
@@ -1170,6 +1249,15 @@ export const layer = Layer.effect(
           }
           return next;
         });
+        yield* Ref.update(managedAdvisoriesRef, (previous) => {
+          const next = new Map(previous);
+          for (const instanceId of previous.keys()) {
+            if (!knownInstanceIds.has(instanceId)) {
+              next.delete(instanceId);
+            }
+          }
+          return next;
+        });
       }),
     );
     const syncLiveSourcesAndContinue = syncLiveSources.pipe(
@@ -1551,6 +1639,7 @@ export const layer = Layer.effect(
         ),
       getProviderMaintenanceCapabilitiesForInstance,
       setProviderMaintenanceActionState,
+      setManagedVersionAdvisory,
       get streamChanges() {
         return Stream.fromPubSub(changesPubSub);
       },

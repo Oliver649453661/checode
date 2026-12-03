@@ -442,4 +442,36 @@ describe("getProviderUpdateRunToastView", () => {
       description: "Mac Studio · Claude: npm exited with code 1.\nLaptop · Codex: WebSocket closed",
     });
   });
+
+  it("supports one-click updates for CheCode-managed runtimes with null updateCommand", () => {
+    const candidate = updateCandidate({
+      driver: driver("grok"),
+      instanceId: instanceId("grok"),
+      version: "1.0.99",
+      latestVersion: "1.0.100",
+      canUpdate: true,
+      updateCommand: null,
+    });
+
+    expect(isProviderUpdateCandidate(candidate)).toBe(true);
+    expect(isProviderSettingsUpdateCandidate(candidate)).toBe(true);
+    expect(hasOneClickUpdateProviderCandidate(candidate, [candidate])).toBe(true);
+    expect(canOneClickUpdateProviderCandidate(candidate, [candidate])).toBe(true);
+  });
+
+  it("does not show an updated sidebar pill when an update check reports already up to date", () => {
+    const view = getProviderUpdateSidebarPillView(
+      [
+        provider({
+          driver: driver("codex"),
+          version: "1.1.0",
+          latestVersion: "1.1.0",
+          advisoryStatus: "current",
+          updateState: updateState("succeeded", "Already up to date."),
+        }),
+      ],
+      { visibleAfterIso: sessionStartedAt },
+    );
+    expect(view).toBeNull();
+  });
 });

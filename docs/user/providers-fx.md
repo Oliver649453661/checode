@@ -4,7 +4,7 @@ Run [fx](https://fx.sh) in CheCode using the fx login and backends configured on
 
 ## Set up and update
 
-1. Install fx on the server machine:
+1. Download the managed **fx CLI** in **Settings → Providers → fx** (on macOS, Linux, or WSL), or install it manually on the server machine:
    ```bash
    curl -fsSL https://fx.sh/setup.sh | bash
    ```
@@ -13,7 +13,7 @@ Run [fx](https://fx.sh) in CheCode using the fx login and backends configured on
 
 All fx instances on a machine share that machine's fx login.
 
-- **Updates**: Click **Update now** in **Settings → Providers** for standalone (`fx upgrade`) or Homebrew (`fx-agent`) installs. Update mise, MacPorts, Nix, or dev-channel installs manually.
+- **Updates**: Click **Update now** in **Settings → Providers** for managed in-app installs, standalone (`fx upgrade`), or Homebrew (`fx-agent`) installs (managed installs also auto-update when idle). Update mise, MacPorts, Nix, or dev-channel installs manually.
 
 ## Backends, models, skills, and MCP
 

@@ -107,7 +107,7 @@ export const makeClaudeMaintenanceResolution = Effect.fn("ClaudeMaintenance.make
     ProviderMaintenanceResolverServices | HttpClient.HttpClient
   >();
   const resolveInstallation = yield* makeCachedProviderMaintenanceResolution(
-    resolveProviderMaintenanceCapabilitiesEffect(update, options).pipe(
+    Effect.suspend(() => resolveProviderMaintenanceCapabilitiesEffect(update, options)).pipe(
       Effect.provideContext(services),
     ),
   );

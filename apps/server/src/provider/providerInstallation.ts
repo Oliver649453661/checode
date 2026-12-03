@@ -12,6 +12,7 @@ import { resolveCommandPath } from "@cheche/shared/shell";
 import { recipeForDriver, supportsManagedRecipe } from "@cheche/provider-setup";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -30,6 +31,7 @@ import {
   makeManagedRecipeController,
   type ManagedRecipeInstallationError,
 } from "./ManagedRecipeInstallation.ts";
+import { buildManagedVersionAdvisory } from "./managedProviderUpdate.ts";
 import { deriveProviderInstanceConfigMap } from "./ProviderInstanceRegistryHydration.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
@@ -55,6 +57,15 @@ export class ProviderInstallation extends Context.Service<
     readonly remove: (
       input: ProviderSetupInput,
     ) => Effect.Effect<ProviderInstallState, ProviderSetupError>;
+    readonly getManagedState?: (
+      instanceId: ProviderInstanceId,
+    ) => Effect.Effect<ProviderInstallState | undefined>;
+    readonly checkManagedUpdate?: (
+      instanceId: ProviderInstanceId,
+    ) => Effect.Effect<ProviderInstallState | undefined>;
+    readonly updateManagedInstance?: (
+      instanceId: ProviderInstanceId,
+    ) => Effect.Effect<ProviderInstallState, ProviderSetupError>;
   }
 >()("che/provider/providerInstallation") {}
 
@@ -69,10 +80,57 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
   const scope = yield* Effect.scope;
   const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const managedBaseDir = Option.isSome(serverConfigOpt) ? serverConfigOpt.value.baseDir : undefined;
+  const syncManagedDriverAdvisories = Effect.fn("ProviderInstallation.syncManagedDriverAdvisories")(
+    function* (driver: ProviderDriverKind, state: ProviderInstallState) {
+      if (!providers.setManagedVersionAdvisory) return;
+      const allInstances = yield* instances.listInstances;
+      const matching = allInstances.filter((instance) => instance.driverKind === driver);
+      if (matching.length === 0) return;
+      const entries = yield* settings.getSettings.pipe(
+        Effect.map(deriveProviderInstanceConfigMap),
+        Effect.orElseSucceed(() => ({}) as ReturnType<typeof deriveProviderInstanceConfigMap>),
+      );
+      const checkedAt = DateTime.formatIso(yield* DateTime.now);
+      const recipe = recipeForDriver(driver);
+      const isCodex = driver === ProviderDriverKind.make("codex");
+      const advisory = buildManagedVersionAdvisory({ driver, state, checkedAt });
+      for (const instance of matching) {
+        const rawConfig = entries[instance.instanceId]?.config;
+        let usesManaged = instance.enabled;
+        if (usesManaged && isCodex) {
+          const decoded = yield* decodeCodexSettings(rawConfig ?? {}).pipe(Effect.option);
+          usesManaged =
+            Option.isSome(decoded) &&
+            decoded.value.setupMode === "managed" &&
+            (!decoded.value.binaryPath || decoded.value.binaryPath === "codex");
+        } else if (usesManaged && driver === ANTIGRAVITY) {
+          const decoded = yield* decodeAntigravitySettings(rawConfig ?? {}).pipe(Effect.option);
+          usesManaged = Option.isSome(decoded) && !decoded.value.binaryPath;
+        } else if (usesManaged && recipe) {
+          const configuredBinary = hasBinaryPath(rawConfig) ? rawConfig.binaryPath.trim() : "";
+          usesManaged = configuredBinary.length === 0 || configuredBinary === recipe.commandName;
+        }
+        yield* Effect.sync(() => providers.setManagedVersionAdvisory).pipe(
+          Effect.flatMap((setAdvisory) =>
+            setAdvisory
+              ? setAdvisory({
+                  instanceId: instance.instanceId,
+                  advisory: usesManaged ? advisory : null,
+                })
+              : Effect.void,
+          ),
+          Effect.ignoreCause,
+        );
+      }
+    },
+  );
+
   const recipeControllers = yield* Cache.makeWith(
     Effect.fn("ProviderInstallation.getRecipeController")(function* (driver: ProviderDriverKind) {
       const recipe = recipeForDriver(driver);
-      if (recipe) return yield* makeManagedRecipeController(driver, recipe, managedBaseDir);
+      if (recipe) {
+        return yield* makeManagedRecipeController(driver, recipe, managedBaseDir, scope);
+      }
       return undefined;
     }),
     {
@@ -134,6 +192,19 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
           operation,
           detail: `${recipe.displayName} has no managed CLI release for this operating system and architecture.`,
         });
+      }
+      if (managedOnly && recipe) {
+        const entries = yield* readEntries(instanceId, operation);
+        const rawConfig = entries[instanceId]?.config;
+        const configuredBinary = hasBinaryPath(rawConfig) ? rawConfig.binaryPath.trim() : "";
+        if (configuredBinary.length > 0 && configuredBinary !== recipe.commandName) {
+          return yield* new ProviderSetupError({
+            instanceId,
+            operation,
+            detail:
+              "This instance uses a custom executable. Clear its binary path to manage installation in CheCode.",
+          });
+        }
       }
       return { installation: recipeCtrl, driver: instance.driverKind };
     }
@@ -200,11 +271,14 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     }
   });
 
-  const start = Effect.fn("ProviderInstallation.start")(function* (input: ProviderSetupInput) {
+  const startInternal = Effect.fn("ProviderInstallation.startInternal")(function* (
+    input: ProviderSetupInput,
+    options?: { readonly skipPostRefresh?: boolean },
+  ) {
     const { installation, driver } = yield* requireInstance(input.instanceId, "install", true);
     const started = yield* installation.start.pipe(Effect.mapError(failure(input.instanceId)));
     const opId = started.operationId;
-    if (opId !== null && !watchedOperations.has(opId)) {
+    if (!options?.skipPostRefresh && opId !== null && !watchedOperations.has(opId)) {
       watchedOperations.add(opId);
       yield* installation.changes.pipe(
         Stream.filter(
@@ -219,7 +293,9 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
           Option.isSome(result) &&
           result.value.operationId === opId &&
           result.value.phase === "succeeded"
-            ? refreshManagedDriverInstances(input.instanceId, driver)
+            ? syncManagedDriverAdvisories(driver, result.value).pipe(
+                Effect.andThen(refreshManagedDriverInstances(input.instanceId, driver)),
+              )
             : Effect.void,
         ),
         Effect.ignore({ log: true }),
@@ -228,6 +304,10 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       );
     }
     return started;
+  });
+
+  const start = Effect.fn("ProviderInstallation.start")(function* (input: ProviderSetupInput) {
+    return yield* startInternal(input);
   });
 
   const cancel = Effect.fn("ProviderInstallation.cancel")(function* (
@@ -246,13 +326,17 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
           settings.getSettings.pipe(
             Effect.flatMap((current) =>
               current.enableProviderUpdateChecks
-                ? Effect.forkDetach(installation.checkForUpdate)
+                ? Effect.forkIn(installation.checkForUpdate, scope)
                 : Effect.void,
             ),
             Effect.ignore,
           ),
         ),
-        Effect.map(({ installation }) => installation.changes),
+        Effect.map(({ installation, driver }) =>
+          installation.changes.pipe(
+            Stream.tap((state) => syncManagedDriverAdvisories(driver, state)),
+          ),
+        ),
       ),
     );
 
@@ -288,10 +372,76 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       (instance) => providers.refreshInstance(instance.instanceId),
       { discard: true },
     );
-    return yield* installation.state;
+    const nextState = yield* installation.state;
+    yield* syncManagedDriverAdvisories(driver, nextState);
+    return nextState;
   });
 
-  return { start, cancel, subscribe, remove };
+  const getManagedState = Effect.fn("ProviderInstallation.getManagedState")(function* (
+    instanceId: ProviderInstanceId,
+  ) {
+    const resolved = yield* requireInstance(instanceId, "observe-install", true).pipe(
+      Effect.option,
+    );
+    if (Option.isNone(resolved)) return undefined;
+    return yield* resolved.value.installation.state;
+  });
+
+  const checkManagedUpdate = Effect.fn("ProviderInstallation.checkManagedUpdate")(function* (
+    instanceId: ProviderInstanceId,
+  ) {
+    const resolved = yield* requireInstance(instanceId, "observe-install", true).pipe(
+      Effect.option,
+    );
+    if (Option.isNone(resolved)) return undefined;
+    yield* resolved.value.installation.checkForUpdate.pipe(Effect.ignore);
+    const state = yield* resolved.value.installation.state;
+    yield* syncManagedDriverAdvisories(resolved.value.driver, state);
+    return state;
+  });
+
+  const updateManagedInstance = Effect.fn("ProviderInstallation.updateManagedInstance")(function* (
+    instanceId: ProviderInstanceId,
+  ) {
+    const { installation, driver } = yield* requireInstance(instanceId, "install", true);
+    const started = yield* startInternal({ instanceId }, { skipPostRefresh: true });
+    const opId = started.operationId;
+    if (
+      opId === null ||
+      started.phase === "succeeded" ||
+      started.phase === "failed" ||
+      started.phase === "cancelled"
+    ) {
+      const settled = yield* installation.state;
+      yield* syncManagedDriverAdvisories(driver, settled);
+      return settled;
+    }
+    const settled = yield* installation.changes.pipe(
+      Stream.filter(
+        (state) =>
+          state.operationId !== opId ||
+          state.phase === "succeeded" ||
+          state.phase === "failed" ||
+          state.phase === "cancelled",
+      ),
+      Stream.runHead,
+      Effect.flatMap((result) =>
+        Option.isSome(result) ? Effect.succeed(result.value) : installation.state,
+      ),
+    );
+    yield* syncManagedDriverAdvisories(driver, settled);
+    return settled;
+  });
+
+  return {
+    start,
+    cancel,
+    subscribe,
+    remove,
+    getManagedState,
+    checkManagedUpdate,
+    updateManagedInstance,
+  };
 });
 
 export const layer = Layer.effect(ProviderInstallation, make());

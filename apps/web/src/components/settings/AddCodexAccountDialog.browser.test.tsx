@@ -13,7 +13,7 @@ import { act, render } from "../../../test/render";
 import { AppAtomRegistryProvider, appAtomRegistry as registry } from "../../rpc/atomRegistry";
 
 const setup = vi.hoisted(() => ({
-  update: vi.fn(async () => ({ _tag: "Success" as const })),
+  persist: vi.fn(async () => ({ _tag: "Success" as const })),
 }));
 
 const providersAtom = vi.hoisted(() => ({ current: null as unknown }));
@@ -25,14 +25,9 @@ vi.mock(import("../../state/server"), async (original) => {
     serverEnvironment: {
       ...actual.serverEnvironment,
       providersValueAtom: (() => providersAtom.current) as never,
-      updateSettings: setup.update as never,
     },
   };
 });
-vi.mock(import("../../state/use-atom-command"), async (original) => ({
-  ...(await original()),
-  useAtomCommand: ((command: unknown) => command) as never,
-}));
 vi.mock(import("../../state/session"), async (original) => ({
   ...(await original()),
   useEnvironmentScope: () => true,
@@ -40,7 +35,7 @@ vi.mock(import("../../state/session"), async (original) => ({
 }));
 vi.mock(import("../../hooks/useSettings"), async (original) => ({
   ...(await original()),
-  useEnvironmentSettings: (() => ({ providerInstances: {} })) as never,
+  usePersistEnvironmentProviderInstanceMutation: (() => setup.persist) as never,
 }));
 
 import { AddCodexAccountDialog } from "./AddCodexAccountDialog";
@@ -68,10 +63,10 @@ function codexProvider(
 }
 
 function createdInstanceId(): ProviderInstanceId {
-  const [call] = setup.update.mock.calls as unknown as [
-    [{ input: { patch: { providerInstances: Record<string, unknown> } } }],
+  const [call] = setup.persist.mock.calls as unknown as [
+    [{ operation: "create"; instanceId: ProviderInstanceId }],
   ];
-  return ProviderInstanceId.make(Object.keys(call[0].input.patch.providerInstances)[0]!);
+  return call[0].instanceId;
 }
 
 function Owner({
@@ -135,5 +130,38 @@ describe("AddCodexAccountDialog", () => {
     await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     // onClose runs before the owner's unmount commits, so wait for the dialog to leave the DOM.
     await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("defaults to existing Codex CLI mode when a local Codex CLI is installed and closes once signed in", async () => {
+    setup.persist.mockClear();
+    const atom = Atom.make<ReadonlyArray<ServerProvider> | null>([
+      codexProvider(ProviderInstanceId.make("codex"), { status: "authenticated" }),
+    ]).pipe(Atom.keepAlive);
+    providersAtom.current = atom;
+    const onClose = vi.fn();
+    const onAccountCreated = vi.fn();
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <Owner onClose={onClose} onAccountCreated={onAccountCreated} />
+      </AppAtomRegistryProvider>,
+    );
+
+    await userEvent.click(page.getByRole("button", { name: "Continue" }));
+    const instanceId = createdInstanceId();
+    const [call] = setup.persist.mock.calls as unknown as [
+      [{ operation: "create"; instanceId: ProviderInstanceId; instance: { config?: unknown } }],
+    ];
+    expect(call[0].instance.config).toEqual({
+      enabled: true,
+      setupMode: "existing",
+    });
+
+    await act(() =>
+      registry.set(atom, [
+        codexProvider(ProviderInstanceId.make("codex"), { status: "authenticated" }),
+        codexProvider(instanceId, { status: "authenticated" }),
+      ]),
+    );
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
 });

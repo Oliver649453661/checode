@@ -1,6 +1,11 @@
 import { TextGenerationError } from "@cheche/contracts";
 import { FxSettings } from "../settings.ts";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import {
+  resolveEffectiveProviderBinary,
+  resolveManagedProviderExecutable,
+  withInAppProviderEnvironment,
+} from "@cheche/shared/DataHome";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -28,11 +33,11 @@ import {
 } from "@cheche/provider-core/server/driver";
 import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdentity";
 import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
-import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
 import { discoverFxSkills } from "./skills.ts";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
   makeCachedProviderMaintenanceResolution,
+  makeManualOnlyProviderMaintenanceCapabilities,
   resolveProviderMaintenanceCapabilitiesEffect,
 } from "@cheche/provider-core/server/maintenanceResolver";
 import { fetchLatestFxVersion, makeFxMaintenance } from "./maintenance.ts";
@@ -99,10 +104,13 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
     const host = yield* ProviderHost.ProviderHost;
     const httpClient = yield* HttpClient.HttpClient;
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
-    const processEnv = yield* mergeProviderInstanceEnvironment(
+    const homeDirectory = yield* HostProcess.HomeDirectory;
+    const platform = yield* HostProcess.Platform;
+    const mergedEnv = yield* mergeProviderInstanceEnvironment(
       environment,
       yield* HostProcess.Environment,
     );
+    const processEnv = withInAppProviderEnvironment(host.paths.baseDir, mergedEnv);
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: FX_DRIVER_KIND,
       instanceId,
@@ -117,24 +125,59 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
     const effectiveConfig = {
       ...config,
       enabled,
-      binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
-    } satisfies FxSettings;
-    const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
-      resolveProviderMaintenanceCapabilitiesEffect(
-        makeFxMaintenance(
-          fetchLatestFxVersion().pipe(Effect.provideService(HttpClient.HttpClient, httpClient)),
-        ),
-        {
-          binaryPath: effectiveConfig.binaryPath,
+      // An install or update may complete while this provider instance is already running.
+      get binaryPath() {
+        return resolveEffectiveProviderBinary({
+          configuredPath: config.binaryPath,
+          defaultCommand: "fx",
+          cliId: "fx",
+          baseDir: host.paths.baseDir,
           env: processEnv,
-          npmCacheDir: path.join(host.paths.providerStatusCacheDir, "npm"),
-        },
+          homeDirectory,
+          platform,
+        });
+      },
+    } satisfies FxSettings;
+    const externalMaintenance = yield* makeCachedProviderMaintenanceResolution(
+      Effect.suspend(() =>
+        resolveProviderMaintenanceCapabilitiesEffect(
+          makeFxMaintenance(
+            fetchLatestFxVersion().pipe(Effect.provideService(HttpClient.HttpClient, httpClient)),
+          ),
+          {
+            binaryPath: effectiveConfig.binaryPath,
+            env: processEnv,
+            npmCacheDir: path.join(host.paths.providerStatusCacheDir, "npm"),
+          },
+        ),
       ).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       ),
     );
+    const managedMaintenance = makeManualOnlyProviderMaintenanceCapabilities({
+      provider: FX_DRIVER_KIND,
+      packageName: null,
+    });
+    let lastExternalBinaryPath: string | undefined;
+    const resolveMaintenance: typeof externalMaintenance = (options) =>
+      Effect.suspend(() => {
+        const liveBinary = effectiveConfig.binaryPath;
+        const managed = resolveManagedProviderExecutable(host.paths.baseDir, "fx");
+        const isManaged =
+          managed !== undefined &&
+          (platform === "win32"
+            ? liveBinary.toLowerCase() === managed.toLowerCase()
+            : liveBinary === managed);
+        if (isManaged) {
+          return Effect.succeed(managedMaintenance);
+        }
+        const binaryChanged =
+          lastExternalBinaryPath !== undefined && lastExternalBinaryPath !== liveBinary;
+        lastExternalBinaryPath = liveBinary;
+        return externalMaintenance(binaryChanged ? { fresh: true } : options);
+      });
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<FxSettings>>({
       resolveMaintenance,
@@ -145,13 +188,13 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
         buildInitialFxProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
       checkUsageLimits: withUsageAccess(
         usageAccess,
-        readFxAccountUsage(effectiveConfig, processEnv),
+        Effect.suspend(() => readFxAccountUsage(effectiveConfig, processEnv)),
       ).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       ),
-      checkProvider: checkFxProviderStatus(effectiveConfig, processEnv).pipe(
+      checkProvider: Effect.suspend(() => checkFxProviderStatus(effectiveConfig, processEnv)).pipe(
         Effect.map(stampIdentity),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -191,7 +234,7 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
         accentColor,
         environment,
         enabled,
-        config: effectiveConfig,
+        config,
       })
       .pipe(
         Effect.mapError(

@@ -441,6 +441,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
         "-c",
         `marketplaces.openai-bundled.source=${JSON.stringify(bundledSource)}`,
         "-c",
+        'cli_auth_credentials_store="file"',
+        "-c",
         "model_auto_compact_token_limit=250000",
       ]);
     }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn), Effect.scoped),
@@ -952,5 +954,44 @@ it.layer(layerTest)("CodexDriver", (it) => {
 
       yield* Queue.take(probes);
     }),
+  );
+
+  it.effect(
+    "auto-isolates secondary existing Codex instances in a shadow home with native auth",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-codex-secondary-" });
+        const config = yield* ServerConfig.ServerConfig;
+        const instanceId = ProviderInstanceId.make("codex_plus");
+        const instance = yield* CodexDriver.create({
+          instanceId,
+          displayName: "plus",
+          enabled: false,
+          environment: [],
+          config: { ...CodexDriver.defaultConfig(), setupMode: "existing" },
+        }).pipe(
+          Effect.provideService(HostProcess.HomeDirectory, tempDir),
+          Effect.provideService(HostProcess.Environment, {}),
+        );
+
+        const expectedShadow = NodePath.join(
+          config.stateDir,
+          "providers",
+          "codex",
+          instanceId,
+          "shadow",
+        );
+        const snapshot = yield* instance.snapshot.getSnapshot;
+        expect(snapshot.setup?.canAuthenticate).toBe(true);
+        expect(snapshot.runtimePaths).toEqual({
+          homePath: NodePath.join(tempDir, ".codex"),
+          shadowHomePath: expectedShadow,
+        });
+        expect(instance.auth?.credentialBinding).toEqual({
+          key: `codex:home:${expectedShadow}`,
+          owner: "che",
+        });
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn)),
   );
 });

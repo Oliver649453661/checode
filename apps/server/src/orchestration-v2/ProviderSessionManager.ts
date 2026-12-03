@@ -330,6 +330,10 @@ export interface ProviderSessionManagerV2Shape {
   readonly subscribePromptSuggestion: (
     threadId: ThreadId,
   ) => Stream.Stream<OrchestrationV2PromptSuggestion>;
+  /** True when any named provider instance currently has a live session or busy turn. */
+  readonly hasActiveSessions?: (
+    instanceIds: ReadonlyArray<ProviderInstanceId>,
+  ) => Effect.Effect<boolean>;
 }
 
 export class ProviderSessionManagerV2 extends Context.Service<
@@ -3922,6 +3926,19 @@ export const layerWithOptions = (
                   ),
             ),
             Stream.changes,
+          ),
+        hasActiveSessions: (instanceIds) =>
+          Ref.get(sessions).pipe(
+            Effect.map((current) => {
+              if (current.size === 0 || instanceIds.length === 0) return false;
+              const wanted = new Set(instanceIds);
+              for (const entry of current.values()) {
+                if (wanted.has(entry.runtime.instanceId)) {
+                  return true;
+                }
+              }
+              return false;
+            }),
           ),
       } satisfies ProviderSessionManagerV2Shape);
     }),

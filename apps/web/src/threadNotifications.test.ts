@@ -102,3 +102,106 @@ describe("playNotificationSound", () => {
     expect(audio.started).toBe(1);
   });
 });
+
+describe("resolveNotificationBadgeTone", () => {
+  it("prioritizes failed over attention and completion", async () => {
+    const { resolveNotificationBadgeTone } = await import("./threadNotifications");
+    expect(resolveNotificationBadgeTone([])).toBe("completion");
+    expect(resolveNotificationBadgeTone(["completion"])).toBe("completion");
+    expect(resolveNotificationBadgeTone(["completion", "attention"])).toBe("attention");
+    expect(resolveNotificationBadgeTone(["completion", "failed", "attention"])).toBe("failed");
+  });
+});
+
+describe("Porcelain Aurora badge rendering", () => {
+  it("renders distinct cached PNG seals per tone and syncs Windows desktop bridge", async () => {
+    const strokes: number[] = [];
+    const fills: string[] = [];
+    const fakeContext = {
+      save() {},
+      restore() {},
+      beginPath() {},
+      closePath() {},
+      moveTo() {},
+      lineTo() {},
+      arc() {},
+      arcTo() {},
+      clip() {},
+      fillRect() {},
+      fillText(text: string) {
+        fills.push(text);
+      },
+      fill() {},
+      stroke() {
+        strokes.push(1);
+      },
+      createLinearGradient: () => ({ addColorStop() {} }),
+      createRadialGradient: () => ({ addColorStop() {} }),
+      fillStyle: "",
+      strokeStyle: "",
+      shadowColor: "",
+      shadowBlur: 0,
+      shadowOffsetY: 0,
+      lineWidth: 1,
+      lineCap: "round",
+      lineJoin: "round",
+      font: "",
+      textAlign: "center",
+      textBaseline: "middle",
+    };
+    let exportSeq = 0;
+    const setBadge = vi.fn(async () => undefined);
+    vi.stubGlobal("document", {
+      createElement: (tag: string) =>
+        tag === "canvas"
+          ? {
+              width: 0,
+              height: 0,
+              getContext: () => fakeContext,
+              toDataURL: () => `data:image/png;base64,badge${++exportSeq}=`,
+            }
+          : {},
+    });
+    vi.stubGlobal("window", {
+      desktopBridge: {
+        getClientPlatform: () => "win32",
+        setNotificationBadge: setBadge,
+      },
+    });
+
+    const {
+      getNotificationCardIcon,
+      renderBadgedAppIconPng,
+      renderNotificationOverlayPng,
+      setNotificationBadge,
+    } = await import("./threadNotifications");
+
+    const completionOverlay = renderNotificationOverlayPng(1, "completion");
+    const completionOverlayCached = renderNotificationOverlayPng(1, "completion");
+    const attentionOverlay = renderNotificationOverlayPng(1, "attention");
+    const multiComposite = renderBadgedAppIconPng(12, "failed", 64);
+    const cardIcon = getNotificationCardIcon("completion");
+
+    expect(completionOverlay).toBe(completionOverlayCached);
+    expect(attentionOverlay).not.toBe(completionOverlay);
+    expect(multiComposite).toMatch(/^data:image\/png;base64,/);
+    expect(cardIcon).toMatch(/^data:image\/png;base64,/);
+    expect(fills).toContain("9+");
+    expect(strokes.length).toBeGreaterThan(0);
+
+    setNotificationBadge(1, "completion");
+    expect(setBadge).toHaveBeenLastCalledWith({
+      count: 1,
+      image: completionOverlay,
+      trayImage: expect.stringMatching(/^data:image\/png;base64,/),
+      tone: "completion",
+    });
+
+    setNotificationBadge(0);
+    expect(setBadge).toHaveBeenLastCalledWith({
+      count: 0,
+      image: null,
+      trayImage: null,
+    });
+  });
+});

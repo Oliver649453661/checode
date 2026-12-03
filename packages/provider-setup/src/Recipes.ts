@@ -13,6 +13,15 @@ const hostPlatform = (): NodeJS.Platform => NodeOS.platform();
 // oxlint-disable-next-line checode/no-global-process-runtime -- Default host values when caller omits explicit platform/arch.
 const hostArch = (): string => NodeOS.arch();
 
+export interface ReleaseResolutionContext {
+  readonly base: string;
+  readonly baseUrlOverride?: string | undefined;
+  readonly platform: NodeJS.Platform;
+  readonly arch: string;
+  readonly fetchJson: (url: string, label?: string) => Promise<unknown>;
+  readonly fetchText: (url: string, label?: string) => Promise<string>;
+}
+
 export interface CliRecipe {
   readonly id: string;
   readonly displayName: string;
@@ -26,6 +35,8 @@ export interface CliRecipe {
     arch: string,
     manifest: unknown,
   ) => ReleaseAsset | undefined;
+  /** Optional multi-step resolver (e.g. wrapper package -> platform package, channel -> manifest). */
+  readonly resolveAsset?: (context: ReleaseResolutionContext) => Promise<ReleaseAsset | undefined>;
   readonly archive: "tar-gz" | "zip" | "msi" | "plain";
   readonly archiveFor?: (platform: NodeJS.Platform) => "tar-gz" | "zip" | "msi" | "plain";
   readonly binaryPath: string;
@@ -58,16 +69,14 @@ export function acpLaunch(
 
 /** Node `.js`/`.mjs`/`.cjs` entrypoints run under `nodeExecutable`; native binaries run directly. */
 export function launchCommand(
-  recipe: CliRecipe,
+  _recipe: CliRecipe,
   executablePath: string,
   nodeExecutable: string,
 ): Launch {
   const isJsEntry = /\.(?:m|c)?js$/i.test(executablePath);
-  return isJsEntry || (recipe.needsNode && !/\.(?:exe|bin)$/i.test(executablePath) && isJsEntry)
+  return isJsEntry
     ? { command: nodeExecutable, args: [executablePath] }
-    : recipe.needsNode && !/\.(?:exe)$/i.test(executablePath) && executablePath.endsWith(".js")
-      ? { command: nodeExecutable, args: [executablePath] }
-      : { command: executablePath, args: [] };
+    : { command: executablePath, args: [] };
 }
 
 interface KiroPackage {
@@ -445,6 +454,222 @@ export const PI_RECIPE: CliRecipe = {
   maxDownloadBytes: 256 * 1024 * 1024,
 };
 
+function grokPlatformPackageName(
+  platform: NodeJS.Platform = hostPlatform(),
+  arch: string = hostArch(),
+): string | undefined {
+  if (!isNativeCliPlatform(platform, arch)) return undefined;
+  return `@xai-official/grok-${platform}-${arch}`;
+}
+
+async function resolveGrokAsset(
+  context: ReleaseResolutionContext,
+): Promise<ReleaseAsset | undefined> {
+  const platformPkg = grokPlatformPackageName(context.platform, context.arch);
+  if (!platformPkg) return undefined;
+  const base = context.base.endsWith("/") ? context.base : `${context.base}/`;
+  const wrapper = await context.fetchJson(
+    `${base}@xai-official%2Fgrok/latest`,
+    "Grok release manifest",
+  );
+  if (typeof wrapper !== "object" || wrapper === null) return undefined;
+  const rawWrapper = wrapper as {
+    version?: unknown;
+    "dist-tags"?: unknown;
+    versions?: unknown;
+    optionalDependencies?: unknown;
+  };
+  let latestVersion = typeof rawWrapper.version === "string" ? rawWrapper.version : undefined;
+  let optionalDeps =
+    typeof rawWrapper.optionalDependencies === "object" && rawWrapper.optionalDependencies !== null
+      ? (rawWrapper.optionalDependencies as Record<string, unknown>)
+      : undefined;
+  if (
+    !latestVersion &&
+    typeof rawWrapper["dist-tags"] === "object" &&
+    rawWrapper["dist-tags"] !== null
+  ) {
+    const tagLatest = (rawWrapper["dist-tags"] as Record<string, unknown>)["latest"];
+    if (typeof tagLatest === "string") {
+      latestVersion = tagLatest;
+      const versions = rawWrapper.versions as Record<string, unknown> | undefined;
+      const entry = versions?.[tagLatest] as { optionalDependencies?: unknown } | undefined;
+      if (typeof entry?.optionalDependencies === "object" && entry.optionalDependencies !== null) {
+        optionalDeps = entry.optionalDependencies as Record<string, unknown>;
+      }
+    }
+  }
+  const pinnedPlatformVersion =
+    typeof optionalDeps?.[platformPkg] === "string" ? optionalDeps[platformPkg] : latestVersion;
+  if (!pinnedPlatformVersion || !SAFE_VERSION_PATTERN.test(pinnedPlatformVersion)) {
+    return undefined;
+  }
+  const encodedPkg = encodeURIComponent(platformPkg);
+  const platformManifest = await context.fetchJson(
+    `${base}${encodedPkg}/${encodeURIComponent(pinnedPlatformVersion)}`,
+    "Grok platform package manifest",
+  );
+  return decodeNpmVersionEntry(pinnedPlatformVersion, platformManifest);
+}
+
+export const GROK_RECIPE: CliRecipe = {
+  id: "grok",
+  displayName: "Grok Build CLI",
+  commandName: "grok",
+  acpCommand: undefined,
+  acpArgs: ["agent", "stdio"],
+  needsNode: false,
+  releaseBase: "https://registry.npmjs.org/",
+  releaseUrl: (base) => `${base}@xai-official%2Fgrok/latest`,
+  selectAsset: selectNpmAsset,
+  resolveAsset: resolveGrokAsset,
+  archive: "tar-gz",
+  binaryPath: "package/bin/grok",
+  binaryPathFor: (platform) => (platform === "win32" ? "package/bin/grok.exe" : "package/bin/grok"),
+  binaryCandidates: ["package/bin/grok.exe", "package/bin/grok", "grok.exe", "grok"],
+  versionArgs: ["--version"],
+  loginArgs: ["login"],
+  profileEnv: (profile) => ({ GROK_HOME: profile.home, TMP: profile.tmp }),
+  maxDownloadBytes: 512 * 1024 * 1024,
+};
+
+function museArtifactKey(platform: NodeJS.Platform, arch: string): string | undefined {
+  if (!isNativeCliPlatform(platform, arch)) return undefined;
+  const cpu = arch === "arm64" ? "aarch64" : "x86";
+  const os = platform === "win32" ? "windows" : platform === "darwin" ? "macos" : "linux";
+  return `${cpu}_${os}`;
+}
+
+function selectMuseAsset(
+  platform: NodeJS.Platform,
+  arch: string,
+  manifest: unknown,
+): ReleaseAsset | undefined {
+  const key = museArtifactKey(platform, arch);
+  if (!key || typeof manifest !== "object" || manifest === null) return undefined;
+  const raw = manifest as {
+    version?: unknown;
+    checksum_algorithm?: unknown;
+    artifacts?: unknown;
+  };
+  if (
+    typeof raw.version !== "string" ||
+    !SAFE_VERSION_PATTERN.test(raw.version) ||
+    (raw.checksum_algorithm !== undefined && raw.checksum_algorithm !== "sha256") ||
+    typeof raw.artifacts !== "object" ||
+    raw.artifacts === null
+  ) {
+    return undefined;
+  }
+  const artifact = (raw.artifacts as Record<string, unknown>)[key] as
+    | { url?: unknown; checksum?: unknown; size?: unknown }
+    | undefined;
+  if (
+    !artifact ||
+    typeof artifact.url !== "string" ||
+    typeof artifact.checksum !== "string" ||
+    !SHA256_PATTERN.test(artifact.checksum) ||
+    typeof artifact.size !== "number" ||
+    !Number.isSafeInteger(artifact.size) ||
+    artifact.size <= 0
+  ) {
+    return undefined;
+  }
+  return {
+    version: raw.version,
+    url: artifact.url,
+    digest: { algorithm: "sha256", value: artifact.checksum.toLowerCase() },
+    size: artifact.size,
+  };
+}
+
+async function resolveMuseAsset(
+  context: ReleaseResolutionContext,
+): Promise<ReleaseAsset | undefined> {
+  const base = context.base.endsWith("/") ? context.base : `${context.base}/`;
+  const channel = await context.fetchJson(`${base}muse-stable`, "Muse release channel");
+  if (typeof channel !== "object" || channel === null) return undefined;
+  const direct = selectMuseAsset(context.platform, context.arch, channel);
+  if (direct) return direct;
+  const manifestUrl = (channel as { manifest_url?: unknown }).manifest_url;
+  if (typeof manifestUrl !== "string" || manifestUrl.trim().length === 0) return undefined;
+  let resolvedManifestUrl: string;
+  try {
+    resolvedManifestUrl = new URL(manifestUrl.trim(), base).toString();
+  } catch {
+    resolvedManifestUrl = manifestUrl.trim();
+  }
+  const manifest = await context.fetchJson(resolvedManifestUrl, "Muse release manifest");
+  return selectMuseAsset(context.platform, context.arch, manifest);
+}
+
+export const MUSE_RECIPE: CliRecipe = {
+  id: "muse",
+  displayName: "Muse Code CLI",
+  commandName: "muse",
+  acpCommand: undefined,
+  acpArgs: [],
+  needsNode: false,
+  releaseBase: "https://api.meta.ai/muse-code/channels/",
+  releaseUrl: (base) => `${base}muse-stable`,
+  selectAsset: selectMuseAsset,
+  resolveAsset: resolveMuseAsset,
+  archive: "plain",
+  binaryPath: "muse",
+  binaryPathFor: (platform) => (platform === "win32" ? "muse.exe" : "muse"),
+  binaryCandidates: ["muse.exe", "muse"],
+  versionArgs: ["--version"],
+  loginArgs: ["login"],
+  profileEnv: (profile) => ({ TMP: profile.tmp }),
+  maxDownloadBytes: 1024 * 1024 * 1024,
+};
+
+async function resolveFxAsset(
+  context: ReleaseResolutionContext,
+): Promise<ReleaseAsset | undefined> {
+  if (context.platform !== "darwin" && context.platform !== "linux") return undefined;
+  const cpu = context.arch === "arm64" ? "aarch64" : context.arch === "x64" ? "x86_64" : undefined;
+  if (!cpu) return undefined;
+  const os = context.platform === "darwin" ? "macos" : "linux";
+  const base = context.base.endsWith("/") ? context.base : `${context.base}/`;
+  const rawTag = (await context.fetchText(`${base}latest.txt`, "fx latest version")).trim();
+  const version = rawTag.replace(/^v/i, "");
+  if (!rawTag || !SAFE_VERSION_PATTERN.test(version)) return undefined;
+  const fileName = `fx-${os}-${cpu}.tar.gz`;
+  const checksumText = await context.fetchText(
+    `${base}${encodeURIComponent(rawTag)}/${fileName}.sha256`,
+    "fx release checksum",
+  );
+  const sha256 = checksumText.trim().split(/\s+/, 1)[0];
+  if (!sha256 || !SHA256_PATTERN.test(sha256)) return undefined;
+  return {
+    version,
+    url: `${base}${encodeURIComponent(rawTag)}/${fileName}`,
+    digest: { algorithm: "sha256", value: sha256.toLowerCase() },
+    size: 0,
+  };
+}
+
+export const FX_RECIPE: CliRecipe = {
+  id: "fx",
+  displayName: "fx CLI",
+  commandName: "fx",
+  acpCommand: undefined,
+  acpArgs: ["acp"],
+  needsNode: false,
+  releaseBase: "https://releases.fx.sh/",
+  releaseUrl: (base) => `${base}latest.txt`,
+  selectAsset: () => undefined,
+  resolveAsset: resolveFxAsset,
+  archive: "tar-gz",
+  binaryPath: "fx",
+  binaryCandidates: ["fx"],
+  versionArgs: ["--version"],
+  loginArgs: ["login"],
+  profileEnv: (profile) => ({ TMP: profile.tmp }),
+  maxDownloadBytes: 256 * 1024 * 1024,
+};
+
 function isNativeCliPlatform(platform: NodeJS.Platform, arch: string): boolean {
   return (
     (platform === "win32" || platform === "darwin" || platform === "linux") &&
@@ -460,7 +685,8 @@ export function supportsManagedRecipe(
 ): boolean {
   return (
     isNativeCliPlatform(platform, arch) &&
-    !(recipe.id === "kiro" && platform === "win32" && arch !== "x64")
+    !(recipe.id === "kiro" && platform === "win32" && arch !== "x64") &&
+    !(recipe.id === "fx" && platform === "win32")
   );
 }
 
@@ -468,9 +694,16 @@ export function resolveRegistryMirrorOverride(
   recipeId: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
-  if (recipeId === "kiro" || recipeId === "pi") {
-    const base =
-      env[recipeId === "kiro" ? "CHECODE_KIRO_RELEASE_BASE" : "CHECODE_PI_RELEASE_BASE"]?.trim();
+  if (recipeId === "kiro" || recipeId === "pi" || recipeId === "muse" || recipeId === "fx") {
+    const envVar =
+      recipeId === "kiro"
+        ? "CHECODE_KIRO_RELEASE_BASE"
+        : recipeId === "pi"
+          ? "CHECODE_PI_RELEASE_BASE"
+          : recipeId === "muse"
+            ? "CHECODE_MUSE_RELEASE_BASE"
+            : "CHECODE_FX_RELEASE_BASE";
+    const base = env[envVar]?.trim();
     return base ? (base.endsWith("/") ? base : `${base}/`) : undefined;
   }
   const npmMirror = (env["CHECODE_NPM_REGISTRY"] ?? env["NPM_CONFIG_REGISTRY"])?.trim();
@@ -480,18 +713,24 @@ export function resolveRegistryMirrorOverride(
 export const BUILT_IN_RECIPES: readonly CliRecipe[] = [
   CLAUDE_RECIPE,
   CODEX_RECIPE,
+  GROK_RECIPE,
   KIRO_RECIPE,
+  MUSE_RECIPE,
   GEMINI_RECIPE,
   OPENCODE_RECIPE,
   PI_RECIPE,
+  FX_RECIPE,
 ];
 
 // Codex and Antigravity have their own installation controllers.
 const managedDriverRecipes = new Map<string, CliRecipe>([
   ["claudeAgent", CLAUDE_RECIPE],
+  ["grok", GROK_RECIPE],
   ["kiro", KIRO_RECIPE],
+  ["muse", MUSE_RECIPE],
   ["opencode", OPENCODE_RECIPE],
   ["pi", PI_RECIPE],
+  ["fx", FX_RECIPE],
 ]);
 
 export const recipeForDriver = (driver: string): CliRecipe | undefined =>

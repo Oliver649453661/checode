@@ -10,6 +10,12 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderLatestVersions from "@cheche/provider-core/server/ProviderLatestVersions";
 import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
+import {
+  resolveEffectiveProviderBinary,
+  resolveManagedProviderExecutable,
+  withInAppProviderEnvironment,
+} from "@cheche/shared/DataHome";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import * as ProviderEventLoggers from "@cheche/provider-core/server/ProviderEventLoggers";
 import { makeGrokTextGeneration } from "./textGeneration.ts";
 import { GrokAdapterV2Driver, type GrokAdapterV2DriverEnv } from "./adapter.ts";
@@ -165,8 +171,14 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const host = yield* ProviderHost.ProviderHost;
+    const homeDirectory = yield* HostProcess.HomeDirectory;
+    const platform = yield* HostProcess.Platform;
     const { cwd } = host.paths;
-    const processEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const mergedEnv = yield* mergeProviderInstanceEnvironment(
+      environment,
+      yield* HostProcess.Environment,
+    );
+    const processEnv = withInAppProviderEnvironment(host.paths.baseDir, mergedEnv);
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -178,18 +190,57 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
-    const effectiveConfig = { ...config, enabled } satisfies GrokSettings;
-    const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
-      resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
-        binaryPath: effectiveConfig.binaryPath,
-        env: processEnv,
-        npmCacheDir: path.join(host.paths.providerStatusCacheDir, "npm"),
-      }).pipe(
+    const effectiveConfig = {
+      ...config,
+      enabled,
+      // An install or update may complete while this provider instance is already running.
+      get binaryPath() {
+        return resolveEffectiveProviderBinary({
+          configuredPath: config.binaryPath,
+          defaultCommand: "grok",
+          cliId: "grok",
+          baseDir: host.paths.baseDir,
+          env: processEnv,
+          homeDirectory,
+          platform,
+        });
+      },
+    } satisfies GrokSettings;
+    const externalMaintenance = yield* makeCachedProviderMaintenanceResolution(
+      Effect.suspend(() =>
+        resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
+          binaryPath: effectiveConfig.binaryPath,
+          env: processEnv,
+          npmCacheDir: path.join(host.paths.providerStatusCacheDir, "npm"),
+        }),
+      ).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       ),
     );
+    const managedMaintenance = makeManualOnlyProviderMaintenanceCapabilities({
+      provider: DRIVER_KIND,
+      packageName: null,
+    });
+    let lastExternalBinaryPath: string | undefined;
+    const resolveMaintenance: typeof externalMaintenance = (options) =>
+      Effect.suspend(() => {
+        const liveBinary = effectiveConfig.binaryPath;
+        const managed = resolveManagedProviderExecutable(host.paths.baseDir, "grok");
+        const isManaged =
+          managed !== undefined &&
+          (platform === "win32"
+            ? liveBinary.toLowerCase() === managed.toLowerCase()
+            : liveBinary === managed);
+        if (isManaged) {
+          return Effect.succeed(managedMaintenance);
+        }
+        const binaryChanged =
+          lastExternalBinaryPath !== undefined && lastExternalBinaryPath !== liveBinary;
+        lastExternalBinaryPath = liveBinary;
+        return externalMaintenance(binaryChanged ? { fresh: true } : options);
+      });
     const orchestrationAdapter = yield* GrokAdapterV2Driver.create({
       instanceId,
       displayName,
@@ -210,7 +261,9 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
     );
     const textGeneration = yield* makeGrokTextGeneration(effectiveConfig, processEnv);
 
-    const checkProvider = checkGrokProviderStatus(effectiveConfig, processEnv, cwd).pipe(
+    const checkProvider = Effect.suspend(() =>
+      checkGrokProviderStatus(effectiveConfig, processEnv, cwd),
+    ).pipe(
       Effect.filterOrElse(
         (snapshot) =>
           !(

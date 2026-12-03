@@ -1437,20 +1437,32 @@ function ProviderInstanceRow({
           />
         ) : mode === "editor" &&
           driver !== "codex" &&
-          (liveProvider?.setup?.canInstall ||
-            driver === "claudeAgent" ||
-            driver === "kiro" ||
-            driver === "opencode") ? (
+          (liveProvider?.setup?.canInstall === true ||
+            (liveProvider?.setup?.canInstall !== false &&
+              (driver === "claudeAgent" ||
+                driver === "grok" ||
+                driver === "kiro" ||
+                driver === "muse" ||
+                driver === "opencode" ||
+                driver === "pi"))) ? (
           <ManagedCliSetupSection
             key={`${environmentId}:${instanceId}:managed-cli`}
             cliLabel={
               driver === "claudeAgent"
                 ? gt("Claude Code CLI")
-                : driver === "kiro"
-                  ? gt("Kiro CLI")
-                  : driver === "opencode"
-                    ? gt("OpenCode CLI")
-                    : (driverOption?.label ?? driver)
+                : driver === "grok"
+                  ? gt("Grok Build CLI")
+                  : driver === "kiro"
+                    ? gt("Kiro CLI")
+                    : driver === "muse"
+                      ? gt("Muse Code CLI")
+                      : driver === "opencode"
+                        ? gt("OpenCode CLI")
+                        : driver === "pi"
+                          ? gt("Pi CLI")
+                          : driver === "fx"
+                            ? gt("fx CLI")
+                            : (driverOption?.label ?? driver)
             }
             driver={driver}
             environmentId={environmentId}
@@ -1463,7 +1475,8 @@ function ProviderInstanceRow({
         ) : mode === "editor" &&
           !readOnly &&
           liveProvider &&
-          (liveProvider.setup?.canAuthenticate ||
+          ((liveProvider.setup?.canAuthenticate &&
+            (liveProvider.driver !== "codex" || liveProvider.installed)) ||
             (liveProvider.driver === "acpRegistry" && liveProvider.installed)) ? (
           <ProviderAuthenticationSection
             key={`${environmentId}:${instanceId}`}

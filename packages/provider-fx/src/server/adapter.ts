@@ -1,4 +1,8 @@
 import * as HostProcess from "@cheche/shared/HostProcess";
+import {
+  resolveEffectiveProviderBinary,
+  withInAppProviderEnvironment,
+} from "@cheche/shared/DataHome";
 import { resolveSelfInvocation, type SelfInvocation } from "@cheche/shared/nodeRuntime";
 import { type OrchestrationV2ProviderCapabilities } from "@cheche/contracts";
 import { FxSettings } from "../settings.ts";
@@ -13,7 +17,7 @@ import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as EffectAcpErrors from "effect-acp/errors";
 
 import type * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSessions";
-import type * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
+import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
 import { makeAcpNativeLoggerFactory } from "@cheche/provider-acp/server/nativeLogging";
 import {
   applyFxEffortDefault,
@@ -262,14 +266,37 @@ export const makeFxAdapterV2Driver = (
   defaultConfig: (): FxSettings => DEFAULT_FX_SETTINGS,
   create: Effect.fn("FxAdapterV2Driver.create")(
     function* (input: ProviderAdapterDriverCreateInput<FxSettings>) {
+      const host = yield* ProviderHost.ProviderHost;
       const hostEnvironment = yield* HostProcess.Environment;
+      const hostPlatform = yield* HostProcess.Platform;
+      const homeDirectory = yield* HostProcess.HomeDirectory;
       const selfInvocation = yield* resolveSelfInvocation();
       const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
       const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
+      const mergedEnvironment = yield* mergeProviderInstanceEnvironment(
+        input.environment,
+        hostEnvironment,
+      );
+      const environment = withInAppProviderEnvironment(host.paths.baseDir, mergedEnvironment);
+      const settings: FxSettings = {
+        ...input.config,
+        enabled: input.enabled,
+        get binaryPath() {
+          return resolveEffectiveProviderBinary({
+            configuredPath: input.config.binaryPath,
+            defaultCommand: "fx",
+            cliId: "fx",
+            baseDir: host.paths.baseDir,
+            env: environment,
+            homeDirectory,
+            platform: hostPlatform,
+          });
+        },
+      };
       return yield* makeFxAdapterV2({
         instanceId: input.instanceId,
-        settings: { ...input.config, enabled: input.enabled },
-        environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
+        settings,
+        environment,
         selfInvocation,
         defaultChoice,
         nativeLogging: (threadId) =>

@@ -882,6 +882,8 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
               ...current,
               phase: "succeeded",
               installedVersion: asset.version,
+              source: "managed",
+              canRemove: true,
               message: null,
             }) satisfies ProviderInstallState,
         );
@@ -1242,6 +1244,9 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     if (latest === null) return;
     if (yield* isWithdrawn(latest.version)) {
       releaseAsset = null;
+      yield* SubscriptionRef.update(state, (value) =>
+        isRunning(value) ? value : { ...value, version: value.installedVersion },
+      );
       return;
     }
     releaseAsset = latest;
@@ -1301,6 +1306,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
           totalBytes: null,
           version: reuse?.version ?? asset?.version ?? null,
           installedVersion: current.installedVersion,
+          source: current.source ?? null,
           canRemove: current.canRemove,
           message:
             reuse === undefined
@@ -1320,6 +1326,8 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
                     ...value,
                     phase: "succeeded" as const,
                     installedVersion: reuse.version,
+                    source: "managed" as const,
+                    canRemove: true,
                     message: null,
                   })),
                 ),
@@ -1438,6 +1446,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
                 phase: "idle",
                 downloadedBytes: 0,
                 installedVersion: null,
+                source: null,
                 canRemove: false,
                 message: null,
               }) satisfies ProviderInstallState,
@@ -1483,6 +1492,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
           yield* SubscriptionRef.update(state, (current) => ({
             ...current,
             installedVersion: installed.version,
+            source: "managed" as const,
           }));
         }),
       ),
