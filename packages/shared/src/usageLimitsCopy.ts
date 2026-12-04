@@ -69,6 +69,7 @@ const cliQuotaNotices = new Map(
   [
     msg("Open /usage in Kiro CLI to view this account's credits."),
     msg("Antigravity could not read this account's quota."),
+    msg("Antigravity CLI reported a regional restriction while checking the remaining quota."),
     msg("Update Antigravity CLI to read quotas with agy usage --json."),
     msg("Antigravity CLI reports plan quotas for personal Google sign-ins."),
     msg("Could not start Antigravity CLI to read this account's quota."),

@@ -1364,6 +1364,7 @@
   "3b42682fde265141": "Muse 在会话中报告额度后会显示在这里。",
   "2404af893563dbc6": "此 CLI 尚未报告账户额度。",
   "ae53fbfbb22237aa": "Antigravity 未能读取此账户的额度。",
+  "0b5b4a76a6a64227": "Antigravity CLI 查询剩余额度时提示地区受限。",
   "f09861dec7180fe4": "请更新 Antigravity CLI，以便通过 agy usage --json 读取额度。",
   "e9ee97d73b0356ee": "Antigravity CLI 可查询个人 Google 账号的套餐额度。",
   "2672b7d50ac68e4c": "未能启动 Antigravity CLI 来查询此账户的额度。",

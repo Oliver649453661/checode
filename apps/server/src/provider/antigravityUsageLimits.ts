@@ -5,7 +5,7 @@ import type {
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
 } from "@cheche/contracts";
-import { spawnAndCollect } from "@cheche/provider-core/server/snapshotProbe";
+import { type CommandResult, spawnAndCollect } from "@cheche/provider-core/server/snapshotProbe";
 import {
   makeUnavailableUsageLimits,
   makeUsageLimits,
@@ -52,18 +52,36 @@ class AntigravityUsageLinkError extends Schema.TaggedError<AntigravityUsageLinkE
   { path: Schema.String, cause: Schema.Defect() },
 ) {}
 
-const failed = (checkedAt: string) =>
+const failed = (checkedAt: string, message = "Antigravity could not read this account's quota.") =>
   makeUnavailableUsageLimits({
     checkedAt,
     reason: "probeFailed",
-    message: "Antigravity could not read this account's quota.",
+    message,
   });
 
 export function antigravityCliUsageLimits(
-  stdout: string,
+  { code, stdout, stderr }: CommandResult,
   checkedAt: string,
   models: ReadonlyArray<ServerProviderModel>,
 ): ServerProviderUsageLimits {
+  if (code !== 0) {
+    if (/unknown command|flag provided but not defined|unknown flag/i.test(stderr))
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: "Update Antigravity CLI to read quotas with agy usage --json.",
+      });
+    if (
+      /not eligible for Antigravity,\s+because it is not (?:currently )?available in your location/i.test(
+        stderr,
+      )
+    )
+      return failed(
+        checkedAt,
+        "Antigravity CLI reported a regional restriction while checking the remaining quota.",
+      );
+    return failed(checkedAt);
+  }
   const result = decodeUsage(stdout);
   if (Option.isNone(result)) return failed(checkedAt);
   const windows = new Map<string, ServerProviderUsageWindow>();
@@ -183,16 +201,7 @@ export const readAntigravityCliUsageLimits = Effect.fn("Antigravity.readCliUsage
         ),
         { maxStdoutBytes: 256 * 1024 },
       );
-      if (run.code !== 0) {
-        if (/unknown command|flag provided but not defined|unknown flag/i.test(run.stderr))
-          return makeUnavailableUsageLimits({
-            checkedAt,
-            reason: "unsupported",
-            message: "Update Antigravity CLI to read quotas with agy usage --json.",
-          });
-        return failed(checkedAt);
-      }
-      return antigravityCliUsageLimits(run.stdout, checkedAt, input.models);
+      return antigravityCliUsageLimits(run, checkedAt, input.models);
     }).pipe(
       Effect.scoped,
       Effect.timeout("20 seconds"),

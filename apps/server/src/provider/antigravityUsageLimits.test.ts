@@ -24,8 +24,11 @@ const models: readonly ServerProviderModel[] = [
   },
   { slug: "claude-opus", name: "Claude Opus", isCustom: false, capabilities },
 ];
-const report = (groups: unknown[]) =>
-  JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups } } });
+const report = (groups: unknown[]) => ({
+  code: 0,
+  stdout: JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups } } }),
+  stderr: "",
+});
 describe("agy usage --json", () => {
   it.live("runs the quota command against the ACP account and cleans up its temporary home", () =>
     Effect.gen(function* () {
@@ -42,7 +45,7 @@ describe("agy usage --json", () => {
       yield* fs.writeFileString(path.join(data, "antigravity-oauth-token"), "fixture");
       yield* fs.writeFileString(
         path.join(data, "mock-quota.json"),
-        report([{ name: "Gemini", buckets: [{ id: "g", remaining_fraction: 0.25 }] }]),
+        report([{ name: "Gemini", buckets: [{ id: "g", remaining_fraction: 0.25 }] }]).stdout,
       );
       const wrapped = ChildProcessSpawner.make((command) =>
         Effect.gen(function* () {
@@ -161,7 +164,33 @@ describe("agy usage --json", () => {
     expect(limits.windows).toEqual([
       { id: "new", kind: "other", label: "New group · new", usedPercent: 25, modelIds: [] },
     ]);
-    expect(antigravityCliUsageLimits("{}", at, models).unavailable?.reason).toBe("probeFailed");
+    expect(
+      antigravityCliUsageLimits({ code: 0, stdout: "{}", stderr: "" }, at, models).unavailable
+        ?.reason,
+    ).toBe("probeFailed");
     expect(antigravityCliUsageLimits(report([]), at, models).windows).toEqual([]);
+  });
+  it.each([
+    {
+      stderr:
+        "Error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.",
+      reason: "probeFailed",
+      message:
+        "Antigravity CLI reported a regional restriction while checking the remaining quota.",
+    },
+    {
+      stderr: "Error: Eligibility check failed: request timed out",
+      reason: "probeFailed",
+      message: "Antigravity could not read this account's quota.",
+    },
+    {
+      stderr: "unknown flag: --json",
+      reason: "unsupported",
+      message: "Update Antigravity CLI to read quotas with agy usage --json.",
+    },
+  ])("classifies quota command failures: $stderr", ({ stderr, reason, message }) => {
+    const limits = antigravityCliUsageLimits({ code: 1, stdout: "", stderr }, at, models);
+    expect(limits.windows).toEqual([]);
+    expect(limits.unavailable).toEqual({ reason, message });
   });
 });

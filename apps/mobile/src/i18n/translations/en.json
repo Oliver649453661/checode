@@ -1356,6 +1356,7 @@
   "3b42682fde265141": "Limits appear when Muse reports them during a session.",
   "2404af893563dbc6": "No account quota has been reported by this CLI.",
   "ae53fbfbb22237aa": "Antigravity could not read this account's quota.",
+  "0b5b4a76a6a64227": "Antigravity CLI reported a regional restriction while checking the remaining quota.",
   "f09861dec7180fe4": "Update Antigravity CLI to read quotas with agy usage --json.",
   "e9ee97d73b0356ee": "Antigravity CLI reports plan quotas for personal Google sign-ins.",
   "2672b7d50ac68e4c": "Could not start Antigravity CLI to read this account's quota.",
