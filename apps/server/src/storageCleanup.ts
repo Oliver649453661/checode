@@ -475,7 +475,14 @@ const make = Effect.gen(function* () {
             if (inStore && !inspectRepositories) return empty;
             const stat = yield* fs.lstat(target);
             if (stat.type === "SymbolicLink") return empty;
-            if ((yield* fs.realPath(target)) !== target) return null;
+            // Regular files discovered under a canonical parent directory cannot point outside it;
+            // checking realPath on directories and the root still catches junctions/mount points.
+            if (
+              (target === root || stat.type === "Directory") &&
+              (yield* fs.realPath(target)) !== target
+            ) {
+              return null;
+            }
             if (stat.type === "Directory") {
               if (!inStore) {
                 const names = yield* fs.readDirectory(target);

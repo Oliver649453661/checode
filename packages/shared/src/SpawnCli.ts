@@ -10,6 +10,30 @@ export interface ResolvedCliCommand {
   readonly file: string;
   readonly args: string[];
   readonly shell: boolean;
+  readonly windowsVerbatimArguments?: boolean;
+}
+
+function quoteCmdArg(value: string): string {
+  if (value.length === 0) return '""';
+  if (!/[\s"&|<>^()%!]/.test(value)) return value;
+  return `"${value.replace(/"/g, '""')}"`;
+}
+
+function quoteMsiExecArg(value: string): string {
+  const propertyMatch = /^([A-Za-z0-9_]+)=(.*)$/.exec(value);
+  if (propertyMatch !== null) {
+    const [, key, rawValue] = propertyMatch;
+    if (
+      rawValue !== undefined &&
+      /\s/.test(rawValue) &&
+      !(rawValue.startsWith('"') && rawValue.endsWith('"'))
+    ) {
+      return `${key}="${rawValue.replace(/"/g, '""')}"`;
+    }
+    return value;
+  }
+  if (!/[\s"]/.test(value)) return value;
+  return `"${value.replace(/"/g, '""')}"`;
 }
 
 // oxlint-disable-next-line checode/no-global-process-runtime -- synchronous bootstrap helper when caller omits platform.
@@ -107,10 +131,23 @@ export function resolveCliLaunch(
       };
     }
     const comspec = env["ComSpec"] ?? "cmd.exe";
+    const commandLine = [quoteCmdArg(located), ...args.map(quoteCmdArg)].join(" ");
     return {
       file: comspec,
-      args: ["/d", "/s", "/c", located, ...args],
+      args: ["/d", "/s", "/c", `"${commandLine}"`],
       shell: false,
+      windowsVerbatimArguments: true,
+    };
+  }
+  if (
+    (lower === "msiexec" || lower === "msiexec.exe" || lower.endsWith("\\msiexec.exe")) &&
+    args.some((arg) => /^[A-Za-z0-9_]+=.*\s/.test(arg))
+  ) {
+    return {
+      file: located,
+      args: args.map(quoteMsiExecArg),
+      shell: false,
+      windowsVerbatimArguments: true,
     };
   }
   return { file: located, args: [...args], shell: false };
@@ -130,6 +167,10 @@ export function spawnCli(
     env,
     shell: resolved.shell,
     windowsHide: options.windowsHide ?? true,
+    ...(resolved.windowsVerbatimArguments !== undefined &&
+    options.windowsVerbatimArguments === undefined
+      ? { windowsVerbatimArguments: resolved.windowsVerbatimArguments }
+      : {}),
   });
 }
 

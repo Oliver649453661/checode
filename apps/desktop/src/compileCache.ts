@@ -35,12 +35,16 @@ try {
     if (!prepared && !process.env.APPIMAGE) {
       NodeModule.enableCompileCache(directory);
       const activeDir = NodeModule.getCompileCacheDir?.();
-      if (activeDir)
-        pruneCompileCacheDirectory({
-          cacheRoot: directory,
-          activeDir,
-          runtimeKind: process.env.ELECTRON_RUN_AS_NODE === "1" ? "node" : "electron",
-        });
+      if (activeDir) {
+        const runtimeKind = process.env.ELECTRON_RUN_AS_NODE === "1" ? "node" : "electron";
+        // Defer stale compile-cache pruning off the critical cold-start path.
+        // @effect-diagnostics-next-line globalTimers:off -- Pre-Effect bootstrap; unreffed timer avoids keeping CLI exits alive.
+        setTimeout(() => {
+          try {
+            pruneCompileCacheDirectory({ cacheRoot: directory, activeDir, runtimeKind });
+          } catch {}
+        }, 0).unref();
+      }
     }
   }
 } catch {}

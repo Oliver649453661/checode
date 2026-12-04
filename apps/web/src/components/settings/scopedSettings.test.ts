@@ -511,6 +511,32 @@ describe("scoped settings writes", () => {
     }
   });
 
+  it("turns off project worktree cleanup without inheriting custom rules from the environment", () => {
+    const customEnvironment = environment("Server", {
+      settings: {
+        worktreeCleanup: {
+          mode: "custom",
+          rules: {
+            worktreeKeepWhen: "uncommitted-changes",
+            worktreeAfterDays: 7,
+            worktreeSettledAfterDays: 3,
+            worktreeOnMerge: true,
+            worktreeOnDelete: true,
+            worktreeUnchanged: true,
+          },
+        },
+        projectSettingsOverrides: {},
+      },
+    });
+    const plan = planScopedSettingsPatch(project, [customEnvironment], {
+      worktreeCleanup: { mode: "off" },
+    });
+    expect(plan.serverWrites).toHaveLength(1);
+    expect(plan.serverWrites[0]?.patch).toEqual({
+      projectSettingsOverrides: { [projectId]: { worktreeCleanup: { mode: "off" } } },
+    });
+  });
+
   it("clears overrides per member and removes an emptied entry", () => {
     const withOverrides = environment("Server", {
       settings: {

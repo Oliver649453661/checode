@@ -143,23 +143,25 @@ export const make = Effect.gen(function* () {
   );
   const iconPaths = { ico, icns, png } satisfies DesktopIconPaths;
 
-  const resolveTrayIconPath = Effect.gen(function* () {
-    if (Option.isNone(ico)) return Option.none<string>();
-    if (environment.platform !== "win32" || !isAsarInternalPath(ico.value)) {
-      return ico;
-    }
-    const extractedPath = environment.path.join(environment.stateDir, "tray-icon.ico");
-    const iconBytes = yield* fileSystem.readFile(ico.value);
-    const existing = yield* fileSystem.readFile(extractedPath).pipe(Effect.option);
-    if (Option.isNone(existing) || !sameBytes(existing.value, iconBytes)) {
-      yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
-      yield* fileSystem.writeFile(extractedPath, iconBytes);
-    }
-    return Option.some(extractedPath);
-  }).pipe(
-    Effect.catch((error) =>
-      Effect.logWarning("Could not prepare Windows tray icon", { error }).pipe(
-        Effect.as(Option.none<string>()),
+  const resolveTrayIconPath = yield* Effect.cached(
+    Effect.gen(function* () {
+      if (Option.isNone(ico)) return Option.none<string>();
+      if (environment.platform !== "win32" || !isAsarInternalPath(ico.value)) {
+        return ico;
+      }
+      const extractedPath = environment.path.join(environment.stateDir, "tray-icon.ico");
+      const iconBytes = yield* fileSystem.readFile(ico.value);
+      const existing = yield* fileSystem.readFile(extractedPath).pipe(Effect.option);
+      if (Option.isNone(existing) || !sameBytes(existing.value, iconBytes)) {
+        yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+        yield* fileSystem.writeFile(extractedPath, iconBytes);
+      }
+      return Option.some(extractedPath);
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not prepare Windows tray icon", { error }).pipe(
+          Effect.as(Option.none<string>()),
+        ),
       ),
     ),
   );

@@ -3328,15 +3328,19 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       });
       const turn = (attempt: string) =>
         Effect.gen(function* () {
-          return yield* runtime.startTurn(
-            makeCodexTestTurnInput({
+          return yield* runtime.startTurn({
+            ...makeCodexTestTurnInput({
               threadId,
               providerThread,
               now: yield* DateTime.now,
               attemptId: RunAttemptId.make(attempt),
               text: attempt,
             }),
-          );
+            modelSelection: {
+              ...CODEX_TEST_MODEL_SELECTION,
+              options: [{ id: "reasoningEffort", value: "high" }],
+            },
+          });
         });
 
       yield* turn("attempt-1");
@@ -3345,6 +3349,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
       assert.equal(turnSeq, 2);
       assert.equal(loadedConfig["mcp_servers.alpha.env.CHECODE_THREAD_ID"], threadId);
+      assert.equal(loadedConfig["model_reasoning_effort"], "high");
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -6076,6 +6081,388 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ),
         ),
       ),
+  );
+
+  it.effect(
+    "preserves selected and catalog-default reasoning effort across resume, chat fork, and cross-account fork fallback",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const nativeThreadId = "effort-source";
+          const explicitConfig = {
+            ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+            model_reasoning_effort: "high",
+          };
+          const catalogDefaultConfig = {
+            ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+            model_reasoning_effort: "medium",
+          };
+          const exchange = (
+            id: number,
+            method: string,
+            params: unknown,
+            result: unknown,
+          ): Array<CodexReplay.CodexAppServerReplayEntry> => [
+            { type: "expect_outbound", label: method, frame: { id, method, params } },
+            { type: "emit_inbound", label: method, frame: { id, result } },
+          ];
+          const models = Effect.succeed<ReadonlyArray<ServerProviderModel>>([
+            {
+              slug: CODEX_TEST_MODEL_SELECTION.model,
+              name: CODEX_TEST_MODEL_SELECTION.model,
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "reasoningEffort",
+                    label: "Reasoning",
+                    type: "select",
+                    options: [
+                      { id: "low", label: "Low" },
+                      { id: "medium", label: "Medium", isDefault: true },
+                      { id: "high", label: "High" },
+                    ],
+                    currentValue: "medium",
+                  },
+                ],
+              },
+            },
+          ]);
+          const preamble = codexReplayPreamble({
+            nativeThreadId,
+            nativeTurnId: "effort-turn",
+            prompt: "unused",
+          })
+            .slice(0, 5)
+            .map((entry) =>
+              entry.type === "expect_outbound" && entry.label === "thread/start"
+                ? {
+                    ...entry,
+                    frame: {
+                      id: 2,
+                      method: "thread/start",
+                      params: { config: catalogDefaultConfig },
+                    },
+                  }
+                : entry,
+            );
+          const transcript = makeCodexReplayTranscript({
+            scenario: "codex-resume-fork-effort-checode",
+            entries: [
+              ...preamble,
+              ...exchange(
+                3,
+                "thread/resume",
+                {
+                  threadId: nativeThreadId,
+                  excludeTurns: true,
+                  cwd: CODEX_TEST_RUNTIME_POLICY.cwd,
+                  model: CODEX_TEST_MODEL_SELECTION.model,
+                  config: explicitConfig,
+                },
+                { thread: { id: nativeThreadId, updatedAt: 1782622450 } },
+              ),
+              ...exchange(
+                4,
+                "thread/fork",
+                {
+                  threadId: nativeThreadId,
+                  lastTurnId: "native-turn-first",
+                  excludeTurns: true,
+                  model: CODEX_TEST_MODEL_SELECTION.model,
+                  config: explicitConfig,
+                },
+                codexReplayThreadResult({
+                  nativeThreadId: "effort-fork-explicit",
+                  forkedFromId: nativeThreadId,
+                }),
+              ),
+              ...exchange(
+                5,
+                "thread/resume",
+                {
+                  threadId: nativeThreadId,
+                  excludeTurns: true,
+                  cwd: CODEX_TEST_RUNTIME_POLICY.cwd,
+                  model: CODEX_TEST_MODEL_SELECTION.model,
+                  config: catalogDefaultConfig,
+                },
+                { thread: { id: nativeThreadId, updatedAt: 1782622451 } },
+              ),
+              ...exchange(
+                6,
+                "thread/fork",
+                {
+                  threadId: nativeThreadId,
+                  lastTurnId: "native-turn-first",
+                  excludeTurns: true,
+                  model: CODEX_TEST_MODEL_SELECTION.model,
+                  config: catalogDefaultConfig,
+                },
+                codexReplayThreadResult({
+                  nativeThreadId: "effort-fork-catalog-default",
+                  forkedFromId: nativeThreadId,
+                }),
+              ),
+              ...exchange(
+                7,
+                "config/read",
+                { cwd: CODEX_TEST_RUNTIME_POLICY.cwd, includeLayers: false },
+                { config: { model_provider: "openai_token_sharing" }, origins: {} },
+              ),
+              {
+                type: "expect_outbound",
+                label: "cross-account resume with effort",
+                frame: {
+                  id: 8,
+                  method: "thread/resume",
+                  params: {
+                    threadId: nativeThreadId,
+                    modelProvider: "openai_token_sharing",
+                    excludeTurns: true,
+                    cwd: CODEX_TEST_RUNTIME_POLICY.cwd,
+                    model: CODEX_TEST_MODEL_SELECTION.model,
+                    config: explicitConfig,
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "immutable provider rejects resume",
+                frame: {
+                  id: 8,
+                  error: {
+                    code: -32600,
+                    message:
+                      "Cannot change this thread's model provider from openai to openai_token_sharing on resume.",
+                  },
+                },
+              },
+              ...exchange(
+                9,
+                "thread/fork",
+                {
+                  threadId: nativeThreadId,
+                  modelProvider: "openai_token_sharing",
+                  excludeTurns: true,
+                  cwd: CODEX_TEST_RUNTIME_POLICY.cwd,
+                  model: CODEX_TEST_MODEL_SELECTION.model,
+                  config: explicitConfig,
+                },
+                { thread: { id: "effort-account-fork", updatedAt: 1782622452 } },
+              ),
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(
+            transcript,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            models,
+          );
+          const explicitSelection = {
+            ...CODEX_TEST_MODEL_SELECTION,
+            options: [{ id: "reasoningEffort", value: "high" }],
+          } satisfies ModelSelection;
+          const firstTurn = codexReplaySourceTurn({
+            id: "provider-turn-first",
+            ordinal: 1,
+            nativeId: "native-turn-first",
+            providerThreadId: harness.providerThread.id,
+            now: yield* DateTime.now,
+          });
+
+          yield* harness.runtime.resumeThread({
+            providerThread: harness.providerThread,
+            modelSelection: explicitSelection,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          yield* harness.runtime.forkThread({
+            sourceProviderThread: harness.providerThread,
+            sourceProviderTurns: [firstTurn],
+            providerTurnId: firstTurn.id,
+            targetThreadId: ThreadId.make("thread-effort-fork-explicit"),
+            modelSelection: explicitSelection,
+          });
+          yield* harness.runtime.resumeThread({
+            providerThread: harness.providerThread,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          yield* harness.runtime.forkThread({
+            sourceProviderThread: harness.providerThread,
+            sourceProviderTurns: [firstTurn],
+            providerTurnId: firstTurn.id,
+            targetThreadId: ThreadId.make("thread-effort-fork-default"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+          });
+          const crossAccountResumed = yield* harness.runtime.resumeThread({
+            providerThread: harness.providerThread,
+            modelSelection: explicitSelection,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          assert.equal(crossAccountResumed.nativeThreadRef?.nativeId, "effort-account-fork");
+          assert.isNull(crossAccountResumed.nativeConversationHeadRef);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+  );
+
+  it.effect("preserves reasoning effort while keeping MCP isolation on native-terminal forks", () =>
+    Effect.gen(function* () {
+      const scenario = "codex-native-terminal-fork-effort";
+      const sourceId = "native-terminal-source";
+      const forkId = "native-terminal-fork";
+      const input = yield* Queue.unbounded<Uint8Array>();
+      const emit = (frame: unknown) =>
+        Queue.offer(input, new TextEncoder().encode(JSON.stringify(frame) + "\n"));
+      const preambleResult = (nativeThreadId: string, forkedFromId: string | null) => {
+        const frame = codexReplayPreamble({
+          nativeThreadId,
+          nativeTurnId: "unused",
+          prompt: "unused",
+        })[4];
+        const result =
+          frame?.type === "emit_inbound" && Predicate.isObject(frame.frame)
+            ? frame.frame["result"]
+            : undefined;
+        if (!Predicate.isObject(result) || !Predicate.isObject(result["thread"])) {
+          throw new Error("Expected codexReplayPreamble thread/start result");
+        }
+        return {
+          ...result,
+          thread: { ...result["thread"], forkedFromId },
+        };
+      };
+      const sourcePayload = preambleResult(sourceId, null);
+      const forkPayload = preambleResult(forkId, sourceId);
+      const observedMethods: Array<string> = [];
+      let capturedForkParams: Record<string, unknown> | undefined;
+
+      const client = yield* CodexClient.make(
+        Stdio.make({
+          args: Effect.succeed([]),
+          stdin: Stream.fromQueue(input),
+          stdout: () =>
+            Sink.forEach((chunk: string | Uint8Array) =>
+              Effect.gen(function* () {
+                const frame = JSON.parse(
+                  typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk),
+                ) as {
+                  readonly id?: number;
+                  readonly method: string;
+                  readonly params?: Record<string, unknown>;
+                };
+                if (frame.id === undefined) return;
+                observedMethods.push(frame.method);
+                switch (frame.method) {
+                  case "initialize":
+                    return yield* emit({
+                      id: frame.id,
+                      result: {
+                        userAgent: "CheCode/0.172.0",
+                        codexHome: "/tmp/codex-home",
+                        platformFamily: "unix",
+                        platformOs: "linux",
+                      },
+                    });
+                  case "config/read":
+                    return yield* emit({
+                      id: frame.id,
+                      result: { config: {}, origins: {} },
+                    });
+                  case "thread/start":
+                    return yield* emit({ id: frame.id, result: sourcePayload });
+                  case "thread/fork":
+                    capturedForkParams = frame.params;
+                    return yield* emit({ id: frame.id, result: forkPayload });
+                  default:
+                    return yield* emit({ id: frame.id, result: {} });
+                }
+              }),
+            ),
+          stderr: () => Sink.drain,
+        }),
+        {},
+        Effect.never,
+      );
+
+      const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+        instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+        settings: DEFAULT_CODEX_SETTINGS,
+        environment: {},
+        clientFactory: { open: () => Effect.succeed(client) },
+        digest: yield* Digest.Digest,
+        fileSystem: yield* FileSystem.FileSystem,
+        idAllocator: yield* IdAllocator.IdAllocatorV2,
+        serverConfig: yield* ProviderReplayHarness.makeReplayServerConfig(scenario).pipe(
+          Effect.orDie,
+        ),
+      });
+      const sourceThreadId = ThreadId.make(`thread-${scenario}`);
+      const runtime = yield* adapter.openSession({
+        threadId: sourceThreadId,
+        providerSessionId: ProviderSessionId.make(`session-${scenario}`),
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+      const sourceProviderThread = yield* runtime.ensureThread({
+        threadId: sourceThreadId,
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+      const firstTurn = codexReplaySourceTurn({
+        id: "provider-turn-terminal",
+        ordinal: 1,
+        nativeId: "native-turn-terminal",
+        providerThreadId: sourceProviderThread.id,
+        now: yield* DateTime.now,
+      });
+
+      observedMethods.length = 0;
+      const forked = yield* runtime.forkThread({
+        destination: "native-terminal",
+        sourceProviderThread,
+        sourceProviderTurns: [firstTurn],
+        providerTurnId: firstTurn.id,
+        targetThreadId: ThreadId.make("terminal-fork-target"),
+        modelSelection: {
+          ...CODEX_TEST_MODEL_SELECTION,
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+
+      assert.equal(forked.nativeThreadRef?.nativeId, forkId);
+      // Standalone native-terminal forks skip config/read and CheCode MCP/thread-env injection.
+      assert.deepEqual(observedMethods, ["thread/fork"]);
+      const config = capturedForkParams?.["config"] as Record<string, unknown> | undefined;
+      assert.equal(config?.["model_reasoning_effort"], "high");
+      assert.isUndefined(config?.[Che_THREAD_ENV_KEY]);
+      assert.isUndefined(config?.["mcp_servers.che-code"]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
   );
 
   // regression: #15389 archived native Codex sessions resume via thread/unarchive

@@ -271,6 +271,107 @@ describe("Antigravity model catalog", () => {
         else expect(limits).toMatchObject({ needsUsageAccess: true, windows: [] });
       }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect(
+    "coalesces post-turn quota refreshes behind a 60s cooldown and cancels deferred probes on manual refresh or sign-out",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-04T11:00:00.000Z"));
+        const calls = yield* Ref.make(0);
+        const makeReport = (usedPercent: number, checkedAt: string) => ({
+          checkedAt,
+          windows: [
+            { id: "gemini-5h", kind: "session" as const, label: "Gemini · 5h", usedPercent },
+          ],
+        });
+        const report = yield* Ref.make<NonNullable<ServerProvider["usageLimits"]>>(
+          makeReport(20, "2026-12-04T11:00:00.000Z"),
+        );
+        const h = yield* makeHarness({
+          usageAccess: Effect.succeed(true),
+          probeUsage: () => Ref.update(calls, (n) => n + 1).pipe(Effect.andThen(Ref.get(report))),
+        });
+        yield* h.initialize;
+        const first = yield* h.nextPublish((s) => s.usageLimits?.windows[0]?.usedPercent === 20);
+        yield* h.provider.onSessionStarted(started);
+        yield* first;
+        expect(yield* Ref.get(calls)).toBe(1);
+
+        // Two turns inside the 60s cooldown coalesce into one trailing refresh at T+60s.
+        yield* Ref.set(report, makeReport(35, "2026-12-04T11:01:00.000Z"));
+        yield* TestClock.adjust("20 seconds");
+        yield* h.provider.snapshot.refreshUsageAfterTurn;
+        yield* TestClock.adjust("15 seconds");
+        yield* h.provider.snapshot.refreshUsageAfterTurn;
+        expect(yield* Ref.get(calls)).toBe(1);
+
+        yield* TestClock.adjust("25 seconds");
+        yield* Effect.yieldNow;
+        expect(yield* Ref.get(calls)).toBe(2);
+        expect((yield* h.provider.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent).toBe(
+          35,
+        );
+
+        // A turn after the cooldown refreshes immediately.
+        yield* Ref.set(report, makeReport(50, "2026-12-04T11:02:30.000Z"));
+        yield* TestClock.adjust("90 seconds");
+        yield* h.provider.snapshot.refreshUsageAfterTurn;
+        expect(yield* Ref.get(calls)).toBe(3);
+        expect((yield* h.provider.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent).toBe(
+          50,
+        );
+
+        // A manual refresh inside cooldown cancels the pending trailing refresh.
+        yield* TestClock.adjust("10 seconds");
+        yield* h.provider.snapshot.refreshUsageAfterTurn;
+        yield* TestClock.adjust("10 seconds");
+        yield* Ref.set(report, makeReport(55, "2026-12-04T11:02:50.000Z"));
+        yield* h.provider.snapshot.refreshUsage;
+        expect(yield* Ref.get(calls)).toBe(4);
+        yield* TestClock.adjust("60 seconds");
+        expect(yield* Ref.get(calls)).toBe(4);
+
+        // Signing out cancels a pending trailing refresh too.
+        yield* h.provider.snapshot.refreshUsage;
+        expect(yield* Ref.get(calls)).toBe(5);
+        yield* TestClock.adjust("10 seconds");
+        yield* h.provider.snapshot.refreshUsageAfterTurn;
+        yield* h.provider.onSignedOut;
+        yield* TestClock.adjust("60 seconds");
+        expect(yield* Ref.get(calls)).toBe(5);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "skips post-turn quota refreshes when limits are unsupported or lack usage access",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-04T11:00:00.000Z"));
+        const calls = yield* Ref.make(0);
+        const h = yield* makeHarness({
+          usageAccess: Effect.succeed(true),
+          probeUsage: () =>
+            Ref.update(calls, (n) => n + 1).pipe(
+              Effect.as({
+                checkedAt: "2026-12-04T11:00:00.000Z",
+                windows: [],
+                unavailable: { reason: "unsupported" as const },
+              }),
+            ),
+        });
+        yield* h.initialize;
+        const first = yield* h.nextPublish(
+          (s) => s.usageLimits?.unavailable?.reason === "unsupported",
+        );
+        yield* h.provider.onSessionStarted(started);
+        yield* first;
+        expect(yield* Ref.get(calls)).toBe(1);
+
+        yield* TestClock.adjust("2 minutes");
+        yield* h.provider.snapshot.refreshUsageAfterTurn;
+        expect(yield* Ref.get(calls)).toBe(1);
+      }).pipe(Effect.provide(layerTest)),
+  );
   it("uses legacy session models only when model config is absent", () => {
     const fromLegacy = buildAntigravityModelsFromSession({
       models: sessionSetupResult.models,
@@ -1148,5 +1249,143 @@ it.layer(makeLayerTest(true))("Antigravity periodic health checks", (it) => {
       expect(auth.slice(auth.indexOf("unauthenticated"))).not.toContain("authenticated");
       expect(auth.at(-1)).toBe("unauthenticated");
     }),
+  );
+
+  it.effect(
+    "refreshes limits on periodic checks while recently active or after a window resets, but stays idle otherwise",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-04T11:00:00.000Z"));
+        const calls = yield* Ref.make(0);
+        const report = yield* Ref.make<NonNullable<ServerProvider["usageLimits"]>>({
+          checkedAt: "2026-12-04T11:00:00.000Z",
+          windows: [
+            {
+              id: "gemini-5h",
+              kind: "session",
+              label: "Gemini · 5h",
+              usedPercent: 90,
+              resetsAt: "2026-12-04T11:23:00.000Z",
+            },
+          ],
+        });
+        const harness = yield* makeHarness({
+          usageAccess: Effect.succeed(true),
+          probeUsage: () => Ref.update(calls, (n) => n + 1).pipe(Effect.andThen(Ref.get(report))),
+        });
+        yield* harness.initialize;
+        // Before any authenticated session, periodic checks do not launch `agy usage`.
+        yield* TestClock.adjust("5 minutes");
+        expect(yield* Ref.get(calls)).toBe(0);
+
+        const initial = yield* harness.nextPublish(
+          (s) => s.usageLimits?.windows[0]?.usedPercent === 90,
+        );
+        yield* harness.provider.onSessionStarted(started, "/workspace");
+        yield* initial;
+        expect(yield* Ref.get(calls)).toBe(1);
+
+        // At +5m (11:10), still within recent activity window (>3m since refresh), so periodic check refreshes.
+        yield* Ref.set(report, {
+          checkedAt: "2026-12-04T11:10:00.000Z",
+          windows: [
+            {
+              id: "gemini-5h",
+              kind: "session",
+              label: "Gemini · 5h",
+              usedPercent: 95,
+              resetsAt: "2026-12-04T11:23:00.000Z",
+            },
+          ],
+        });
+        yield* TestClock.adjust("5 minutes");
+        yield* Effect.yieldNow;
+        expect(yield* Ref.get(calls)).toBe(2);
+        expect(
+          (yield* harness.provider.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent,
+        ).toBe(95);
+
+        // Advance past the 15-minute activity window (to 11:20), before the 11:23 reset.
+        yield* TestClock.adjust("5 minutes"); // 11:15 (10m since activity -> refreshes once more)
+        yield* Effect.yieldNow;
+        expect(yield* Ref.get(calls)).toBe(3);
+
+        yield* TestClock.adjust("5 minutes"); // 11:20 (15m -> last active tick)
+        yield* Effect.yieldNow;
+        const callsAt1120 = yield* Ref.get(calls);
+        expect(callsAt1120).toBe(4);
+
+        // Once 11:23 reset passes (at 11:25, idle > 15m), expired window triggers a single refresh back to 0% used.
+        yield* Ref.set(report, {
+          checkedAt: "2026-12-04T11:25:00.000Z",
+          windows: [
+            {
+              id: "gemini-5h",
+              kind: "session",
+              label: "Gemini · 5h",
+              usedPercent: 0,
+            },
+          ],
+        });
+        yield* TestClock.adjust("5 minutes"); // 11:25
+        yield* Effect.yieldNow;
+        expect(yield* Ref.get(calls)).toBe(callsAt1120 + 1);
+        expect(
+          (yield* harness.provider.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent,
+        ).toBe(0);
+
+        // Subsequent idle periodic checks without expired windows do not invoke `agy usage`.
+        yield* TestClock.adjust("5 minutes"); // 11:30
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("5 minutes"); // 11:35
+        yield* Effect.yieldNow;
+        expect(yield* Ref.get(calls)).toBe(callsAt1120 + 1);
+      }),
+  );
+
+  it.effect(
+    "does not keep spawning quota probes on idle periodic checks after a probe failure",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-04T11:00:00.000Z"));
+        const calls = yield* Ref.make(0);
+        const harness = yield* makeHarness({
+          usageAccess: Effect.succeed(true),
+          probeUsage: () =>
+            Ref.update(calls, (n) => n + 1).pipe(
+              Effect.as({
+                checkedAt: "2026-12-04T11:00:00.000Z",
+                windows: [],
+                unavailable: { reason: "probeFailed" as const },
+              }),
+            ),
+        });
+        yield* harness.initialize;
+        const first = yield* harness.nextPublish(
+          (s) => s.usageLimits?.unavailable?.reason === "probeFailed",
+        );
+        yield* harness.provider.onSessionStarted(started, "/workspace");
+        yield* first;
+        expect(yield* Ref.get(calls)).toBe(1);
+
+        // Retries while recently active (5m, 10m, 15m).
+        yield* TestClock.adjust("5 minutes");
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("5 minutes");
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("5 minutes");
+        yield* Effect.yieldNow;
+        const callsAtIdleBoundary = yield* Ref.get(calls);
+        expect(callsAtIdleBoundary).toBeGreaterThan(1);
+
+        // Once idle past the recent-activity window, periodic checks must stop retrying probeFailed.
+        yield* TestClock.adjust("5 minutes");
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("5 minutes");
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("5 minutes");
+        yield* Effect.yieldNow;
+        expect(yield* Ref.get(calls)).toBe(callsAtIdleBoundary);
+      }),
   );
 });

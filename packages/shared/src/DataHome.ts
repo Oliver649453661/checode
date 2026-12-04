@@ -182,8 +182,11 @@ export function assertValidDataRoot(
   return NodePath.resolve(normalized);
 }
 
+let cachedFixedDriveLetters: readonly string[] | undefined;
+
 function queryFixedDriveLetters(platform: NodeJS.Platform): readonly string[] {
   if (platform !== "win32") return [];
+  if (cachedFixedDriveLetters !== undefined) return cachedFixedDriveLetters;
   try {
     const output = NodeChildProcess.execFileSync(
       windowsPowerShellPath(process.env),
@@ -200,10 +203,12 @@ function queryFixedDriveLetters(platform: NodeJS.Platform): readonly string[] {
         stdio: ["ignore", "pipe", "ignore"],
       },
     );
-    return output
+    const letters = output
       .split(/\r?\n/)
       .map((line) => line.trim().replace(/:$/, "").toUpperCase())
       .filter((letter) => /^[D-Z]$/.test(letter));
+    cachedFixedDriveLetters = letters;
+    return letters;
   } catch {
     return DATA_DRIVE_LETTERS;
   }

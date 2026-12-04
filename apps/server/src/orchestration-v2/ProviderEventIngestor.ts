@@ -831,16 +831,20 @@ export const layer: Layer.Layer<
             effect.pipe(
               Effect.tap((storedEvents) =>
                 Effect.gen(function* () {
-                  if (
-                    storedEvents.length === 0 ||
-                    input.event.type !== "turn.terminal" ||
-                    input.event.status !== "failed" ||
-                    input.event.failure.class !== "usage_limit"
-                  )
-                    return;
+                  if (input.event.type !== "turn.terminal") return;
+                  const isUsageLimitFailure =
+                    storedEvents.length > 0 &&
+                    input.event.status === "failed" &&
+                    input.event.failure.class === "usage_limit";
+                  const isSettledTurn =
+                    input.event.status === "completed" || input.event.status === "interrupted";
+                  if (!isUsageLimitFailure && !isSettledTurn) return;
                   const instance = yield* instances.getInstance(input.providerInstanceId);
-                  if (!instance?.snapshot.refreshUsage) return;
-                  yield* instance.snapshot.refreshUsage.pipe(
+                  const refresh = isUsageLimitFailure
+                    ? instance?.snapshot.refreshUsage
+                    : instance?.snapshot.refreshUsageAfterTurn;
+                  if (!refresh) return;
+                  yield* refresh.pipe(
                     Effect.ignoreCause({ log: true }),
                     Effect.forkIn(scope, { startImmediately: true }),
                   );

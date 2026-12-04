@@ -41,6 +41,7 @@ import { isNewerManagedVersion } from "./managedProviderUpdate.ts";
 
 const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1_000;
 const RESOLVED_ASSET_REUSE_MS = 60 * 1_000;
+const DOWNLOAD_PROGRESS_THROTTLE_MS = 200;
 
 export class ManagedRecipeInstallationError extends Schema.TaggedError<ManagedRecipeInstallationError>()(
   "ManagedRecipeInstallationError",
@@ -257,6 +258,7 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
               }
             }
             const isolatedTempEnv = applyDataHomeTempEnvironment(effectiveBaseDir, process.env);
+            let lastProgressEmitAt = 0;
             const record = await installRecipe(recipe, runtime, dirs, {
               baseUrlOverride,
               env: isolatedTempEnv,
@@ -272,6 +274,16 @@ export const makeManagedRecipeController = Effect.fn("ManagedRecipeInstallation.
               },
               onProgress: (receivedBytes, totalBytes) => {
                 if (signal.aborted) return;
+                const nowMs = runSync(Clock.currentTimeMillis);
+                const isTerminal = totalBytes !== null && receivedBytes >= totalBytes;
+                if (
+                  lastProgressEmitAt !== 0 &&
+                  !isTerminal &&
+                  nowMs - lastProgressEmitAt < DOWNLOAD_PROGRESS_THROTTLE_MS
+                ) {
+                  return;
+                }
+                lastProgressEmitAt = nowMs;
                 runSync(
                   SubscriptionRef.update(stateRef, (prev): ProviderInstallState =>
                     prev.operationId === operationId

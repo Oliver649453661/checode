@@ -352,6 +352,121 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
   }),
 );
 
+it.effect(
+  "runs refreshUsageAfterTurn on completed and interrupted turns without calling refreshUsage",
+  () =>
+    Effect.gen(function* () {
+      let afterTurnCount = 0;
+      let immediateCount = 0;
+      const secondRefresh = yield* Deferred.make<void>();
+      const adapter = yield* ProviderAdapter.ProviderAdapterV2.pipe(
+        Effect.provide(
+          Layer.mock(ProviderAdapter.ProviderAdapterV2)({
+            instanceId: ProviderInstanceId.make("antigravity-local"),
+            driver: ProviderDriverKind.make("antigravity"),
+          }),
+        ),
+      );
+      const instance: ProviderInstance = {
+        instanceId: ProviderInstanceId.make("antigravity-local"),
+        driverKind: ProviderDriverKind.make("antigravity"),
+        continuationIdentity: {
+          driverKind: ProviderDriverKind.make("antigravity"),
+          continuationKey: "local",
+        },
+        enabled: true,
+        displayName: undefined,
+        orchestrationAdapter: adapter,
+        textGeneration: {
+          generateBranchName: () => Effect.die("unused"),
+          generateCommitMessage: () => Effect.die("unused"),
+          generatePrContent: () => Effect.die("unused"),
+          generateThreadTitle: () => Effect.die("unused"),
+          generateReviewGuide: () => Effect.die("unused"),
+          generateTranscriptionPostProcessing: () => Effect.die("unused"),
+        },
+        snapshot: {
+          refreshUsage: Effect.sync(() => {
+            immediateCount += 1;
+          }),
+          refreshUsageAfterTurn: Effect.suspend(() => {
+            afterTurnCount += 1;
+            return afterTurnCount >= 2
+              ? Deferred.succeed(secondRefresh, undefined).pipe(Effect.asVoid)
+              : Effect.void;
+          }),
+          getSnapshot: Effect.succeed({
+            auth: { status: "authenticated" },
+          } as ServerProvider),
+          refresh: Effect.die("unused"),
+          resolveMaintenance: () => Effect.die("unused"),
+          applyUsageLimits: () => Effect.die("unused"),
+          streamChanges: Stream.empty,
+        },
+      };
+      const instances = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+        getInstance: (id) => Effect.succeed(id === instance.instanceId ? instance : undefined),
+      });
+      yield* Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadEvent = yield* threadCreatedEvent(now);
+        yield* eventSink.write({ events: [threadEvent] });
+        const base = {
+          providerSessionId: yield* idAllocator.allocate.providerSession({
+            providerInstanceId: instance.instanceId,
+            threadId: threadEvent.threadId,
+          }),
+          providerInstanceId: instance.instanceId,
+          threadId: threadEvent.threadId,
+        };
+        const terminalEvents = [
+          {
+            type: "turn.terminal" as const,
+            driver: instance.driverKind,
+            providerThreadId: idAllocator.derive.providerThread({
+              driver: instance.driverKind,
+              nativeThreadId: "settled",
+            }),
+            providerTurnId: idAllocator.derive.providerTurn({
+              driver: instance.driverKind,
+              nativeTurnId: "completed",
+            }),
+            runOrdinal: 1,
+            status: "completed" as const,
+            failure: null,
+            threadDisposition: "reusable" as const,
+          },
+          {
+            type: "turn.terminal" as const,
+            driver: instance.driverKind,
+            providerThreadId: idAllocator.derive.providerThread({
+              driver: instance.driverKind,
+              nativeThreadId: "settled",
+            }),
+            providerTurnId: idAllocator.derive.providerTurn({
+              driver: instance.driverKind,
+              nativeTurnId: "interrupted",
+            }),
+            runOrdinal: 1,
+            status: "interrupted" as const,
+            failure: null,
+            threadDisposition: "reusable" as const,
+          },
+        ];
+        for (const event of terminalEvents) {
+          const stored = yield* ingestor.ingestNormalized({ ...base, event });
+          assert.deepEqual(stored, []);
+        }
+        yield* Deferred.await(secondRefresh);
+        assert.equal(afterTurnCount, 2);
+        assert.equal(immediateCount, 0);
+      }).pipe(Effect.provide(makeLayerTest(layerTestEventSink, instances)));
+    }),
+);
+
 it.effect("records accepted billed turn usage once without billing the context window", () => {
   const recorded: Array<ProviderUsageAnalytics.ProviderTurnReport> = [];
   const layerAnalytics = Layer.succeed(ProviderUsageAnalytics.ProviderTurnAnalytics, {

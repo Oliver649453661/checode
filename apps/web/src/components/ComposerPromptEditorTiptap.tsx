@@ -870,21 +870,25 @@ function replaceSkillChips(
   editor.view.dispatch(transaction);
 }
 
+interface RetainedComposerSelection {
+  readonly value: string;
+  readonly cursor: number;
+  readonly expandedCursor: number;
+}
+
 export function ComposerPromptEditorTiptap(props: ComposerPromptEditorProps) {
   const restoreFocusRef = useRef(false);
   const { onChange: onPromptChange } = props;
-  const [selection, setSelection] = useState<{
-    value: string;
-    cursor: number;
-    expandedCursor: number;
-  } | null>(null);
+  // Store the exact Markdown cursor offset in a ref (read only inside useLayoutEffect on mount/draft
+  // swap) so typing never triggers an extra wrapper state update on every keystroke.
+  const selectionRef = useRef<RetainedComposerSelection | null>(null);
   const onChange: ComposerPromptEditorProps["onChange"] = (
     value,
     cursor,
     expandedCursor,
     ...rest
   ) => {
-    setSelection({ value, cursor, expandedCursor });
+    selectionRef.current = { value, cursor, expandedCursor };
     onPromptChange(value, cursor, expandedCursor, ...rest);
   };
   // Changing text mode remounts the editor; switching drafts reuses it (see the controlled-value
@@ -895,11 +899,7 @@ export function ComposerPromptEditorTiptap(props: ComposerPromptEditorProps) {
       key={props.literalText ? "literal" : props.richTextEnabled ? "rich" : "plain"}
       {...props}
       restoreFocusRef={restoreFocusRef}
-      initialExpandedCursor={
-        selection?.value === props.value && selection.cursor === props.cursor
-          ? selection.expandedCursor
-          : expandCollapsedComposerCursor(props.value, props.cursor, props.literalText)
-      }
+      retainedSelectionRef={selectionRef}
       onChange={onChange}
     />
   );
@@ -1035,7 +1035,7 @@ const PLAIN_TEXT_EXTENSIONS = createComposerExtensions(false);
 
 function ComposerPromptEditorTiptapInner(
   props: ComposerPromptEditorProps & {
-    initialExpandedCursor: number;
+    retainedSelectionRef: RefObject<RetainedComposerSelection | null>;
     restoreFocusRef: RefObject<boolean>;
   },
 ) {
@@ -1100,7 +1100,10 @@ function ComposerPromptEditorTiptapInner(
   );
 
   const initialCursor = clampEditorCursor(value, cursor);
-  const initialExpandedCursor = Math.max(0, Math.min(value.length, props.initialExpandedCursor));
+  const initialExpandedCursor = Math.max(
+    0,
+    Math.min(value.length, expandCollapsedComposerCursor(value, cursor, literalText)),
+  );
   const snapshotRef = useRef({
     value,
     cursor: initialCursor,
@@ -1487,6 +1490,8 @@ function ComposerPromptEditorTiptapInner(
             !event.altKey &&
             !event.metaKey &&
             !event.ctrlKey &&
+            !event.isComposing &&
+            event.keyCode !== 229 &&
             view.state.selection.empty
           ) {
             const { $from } = view.state.selection;
@@ -1517,6 +1522,8 @@ function ComposerPromptEditorTiptapInner(
             event.key === "Tab" &&
             !event.metaKey &&
             !event.ctrlKey &&
+            !event.isComposing &&
+            event.keyCode !== 229 &&
             selectionInOneCodeBlock(view.state)
           ) {
             event.preventDefault();
@@ -1591,6 +1598,7 @@ function ComposerPromptEditorTiptapInner(
             });
           }
           if (!handler) return false;
+          if (event.isComposing || event.keyCode === 229) return false;
           const handled = handler(event.key, event);
           if (handled) {
             event.preventDefault();
@@ -1704,6 +1712,8 @@ function ComposerPromptEditorTiptapInner(
         handleEditorChange(updated, transaction);
       },
       onSelectionUpdate: ({ editor: updated, transaction }) => {
+        // onUpdate already serialized and emitted changes for document-mutating transactions.
+        if (transaction.docChanged) return;
         handleEditorChange(updated, transaction);
       },
     },
@@ -1832,8 +1842,17 @@ function ComposerPromptEditorTiptapInner(
     ) {
       return;
     }
+    const retained = props.retainedSelectionRef.current;
     const normalizedExpandedCursor = initialSelection
-      ? initialExpandedCursor
+      ? Math.max(
+          0,
+          Math.min(
+            value.length,
+            retained?.value === value && retained.cursor === normalizedCursor
+              ? retained.expandedCursor
+              : expandCollapsedComposerCursor(value, normalizedCursor, literalText),
+          ),
+        )
       : expandEditorCursor(value, normalizedCursor);
     snapshotRef.current = {
       value,
@@ -1913,7 +1932,7 @@ function ComposerPromptEditorTiptapInner(
     draftKey,
     editor,
     expandEditorCursor,
-    initialExpandedCursor,
+    props.retainedSelectionRef,
     literalText,
     richText,
     skillLabelFor,

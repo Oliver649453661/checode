@@ -138,6 +138,41 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 const inProcessLocks = new Map<string, Promise<void>>();
 
+function normalizeLockKey(lockFilePath: string): string {
+  const normalized = pathFor(lockFilePath).normalize(lockFilePath);
+  return isWindowsStylePath(normalized) || hostPlatform() === "win32"
+    ? normalized.toLowerCase()
+    : normalized;
+}
+
+/**
+ * Removes a stale lockfile only while holding a sidecar `.reap` lock and verifying the target
+ * contents have not changed since inspection, preventing two waiters from deleting a newly
+ * acquired live lockfile.
+ */
+function tryReapStaleLock(
+  runtime: LifecycleRuntime,
+  lockFilePath: string,
+  expectedText: string,
+): boolean {
+  if (!runtime.fs.exclusiveCreateFile) return false;
+  const reapPath = `${lockFilePath}.reap`;
+  if (!runtime.fs.exclusiveCreateFile(reapPath, String(process.pid))) {
+    return false;
+  }
+  try {
+    if (runtime.fs.readTextFile(lockFilePath) === expectedText) {
+      runtime.fs.remove(lockFilePath);
+      return true;
+    }
+    return false;
+  } finally {
+    try {
+      runtime.fs.remove(reapPath);
+    } catch {}
+  }
+}
+
 /**
  * Acquires both an in-process queue and a cross-process atomic lockfile (`flag: "wx"`).
  * Never evicts a lock owned by a live PID regardless of age, and waits past a grace window
@@ -158,14 +193,15 @@ async function withProviderLock<T>(
   const checkAlive = options?.isPidAlive ?? isProcessAlive;
   const nowFn = options?.now ?? Date.now;
   const p = pathFor(lockFilePath);
-  const previous = inProcessLocks.get(lockFilePath);
+  const lockKey = normalizeLockKey(lockFilePath);
+  const previous = inProcessLocks.get(lockKey);
   if (previous && options?.onBusy) return options.onBusy();
   let releaseInProcess!: () => void;
   const currentGate = new Promise<void>((resolve) => {
     releaseInProcess = resolve;
   });
   const chained = previous ? previous.then(() => currentGate) : currentGate;
-  inProcessLocks.set(lockFilePath, chained);
+  inProcessLocks.set(lockKey, chained);
 
   await previous;
   let holdsDiskLock = false;
@@ -199,18 +235,21 @@ async function withProviderLock<T>(
               typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) ? parsed.pid : -1;
             const ageMs = typeof parsed.createdAtMs === "number" ? nowFn() - parsed.createdAtMs : 0;
             if (ownerPid > 0) {
-              if (!checkAlive(ownerPid)) {
-                runtime.fs.remove(lockFilePath);
+              if (!checkAlive(ownerPid) && tryReapStaleLock(runtime, lockFilePath, existingText)) {
                 continue;
               }
-            } else if (ageMs > LOCK_UNKNOWN_PID_STALE_MS) {
-              runtime.fs.remove(lockFilePath);
+            } else if (
+              ageMs > LOCK_UNKNOWN_PID_STALE_MS &&
+              tryReapStaleLock(runtime, lockFilePath, existingText)
+            ) {
               continue;
             }
           } catch {
             corruptSinceMs ??= nowFn();
-            if (nowFn() - corruptSinceMs >= LOCK_CORRUPT_GRACE_MS) {
-              runtime.fs.remove(lockFilePath);
+            if (
+              nowFn() - corruptSinceMs >= LOCK_CORRUPT_GRACE_MS &&
+              tryReapStaleLock(runtime, lockFilePath, existingText)
+            ) {
               corruptSinceMs = undefined;
               continue;
             }
@@ -237,8 +276,8 @@ async function withProviderLock<T>(
       } catch {}
     }
     releaseInProcess();
-    if (inProcessLocks.get(lockFilePath) === chained) {
-      inProcessLocks.delete(lockFilePath);
+    if (inProcessLocks.get(lockKey) === chained) {
+      inProcessLocks.delete(lockKey);
     }
   }
 }

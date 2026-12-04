@@ -4195,6 +4195,81 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     }),
   );
 
+  it.effect("stops committing when another client switches branches before commit", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("checode-git-manager-");
+      yield* initRepo(repoDir);
+      const startHead = (yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+      yield* runGit(repoDir, ["branch", "feature"]);
+      NodeFS.writeFileSync(NodePath.join(repoDir, "a.txt"), "file a\n");
+
+      const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+      const { manager } = yield* makeManager({
+        textGeneration: {
+          generateCommitMessage: () =>
+            runGit(repoDir, ["switch", "feature"]).pipe(
+              Effect.provideService(GitVcsDriver.GitVcsDriver, gitDriver),
+              Effect.orDie,
+              Effect.as({ subject: "Should not land on feature", body: "" }),
+            ),
+        },
+      });
+      const error = yield* runStackedAction(manager, {
+        cwd: repoDir,
+        action: "commit",
+        filePaths: ["a.txt"],
+      }).pipe(Effect.flip);
+
+      expect(error.message).toContain(`main is no longer checked out at ${repoDir}.`);
+      expect((yield* runGit(repoDir, ["rev-parse", "main"])).stdout.trim()).toBe(startHead);
+      expect((yield* runGit(repoDir, ["rev-parse", "feature"])).stdout.trim()).toBe(startHead);
+    }),
+  );
+
+  it.effect(
+    "stops feature-branch commit when another client switches branches during branch generation",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("checode-git-manager-");
+        yield* initRepo(repoDir);
+        const startHead = (yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+        yield* runGit(repoDir, ["branch", "other"]);
+        NodeFS.writeFileSync(NodePath.join(repoDir, "a.txt"), "file a\n");
+
+        const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+        const { manager } = yield* makeManager({
+          textGeneration: {
+            generateCommitMessage: () =>
+              runGit(repoDir, ["switch", "other"]).pipe(
+                Effect.provideService(GitVcsDriver.GitVcsDriver, gitDriver),
+                Effect.orDie,
+                Effect.as({
+                  subject: "Feature change",
+                  body: "",
+                  branch: "feature/should-not-exist",
+                }),
+              ),
+          },
+        });
+        const error = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit",
+          featureBranch: true,
+          filePaths: ["a.txt"],
+        }).pipe(Effect.flip);
+
+        expect(error.message).toContain(`main is no longer checked out at ${repoDir}.`);
+        expect((yield* runGit(repoDir, ["rev-parse", "main"])).stdout.trim()).toBe(startHead);
+        expect((yield* runGit(repoDir, ["rev-parse", "other"])).stdout.trim()).toBe(startHead);
+        const branches = (yield* runGit(repoDir, [
+          "branch",
+          "--list",
+          "feature/should-not-exist",
+        ])).stdout.trim();
+        expect(branches).toBe("");
+      }),
+  );
+
   it.effect("creates feature branch, commits, and pushes with featureBranch option", () =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("checode-git-manager-");

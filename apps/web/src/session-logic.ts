@@ -40,6 +40,7 @@ import type {
 } from "@cheche/client-runtime/state/thread-requests";
 import type { ThreadRunSummary, ThreadRuntimeSummary } from "@cheche/client-runtime/state/shell";
 import { threadRuntimeHasInterruptibleRun } from "@cheche/client-runtime/state/thread-execution";
+import { getProjectionArrayReplacementIndex } from "@cheche/client-runtime/state/orchestration-v2-projection";
 import { turnItemIsWorkspacePreparation } from "@cheche/client-runtime/state/turn-item-presentation";
 
 import {
@@ -1028,20 +1029,39 @@ function reuseTimelineEntries(
     OrchestrationV2ProjectedTurnItem
   >();
   const changedItems: OrchestrationV2ProjectedTurnItem[] = [];
-  for (let index = 0; index < before.visibleTurnItems.length; index += 1) {
-    const previousItem = before.visibleTurnItems[index]!;
-    const item = input.visibleTurnItems[index]!;
-    if (item === previousItem) continue;
-    // Reasoning and plan text re-derive below; only assistant text patches the message.
-    if (
-      item.item.type === "assistant_message" &&
-      isStreamingTurnItemTextUpdate(previousItem, item)
-    ) {
-      replacements.set(previousItem, item);
-      continue;
+  const replacedIndex = appended
+    ? undefined
+    : getProjectionArrayReplacementIndex(before.visibleTurnItems, input.visibleTurnItems);
+  if (replacedIndex !== undefined) {
+    const previousItem = before.visibleTurnItems[replacedIndex]!;
+    const item = input.visibleTurnItems[replacedIndex]!;
+    if (item !== previousItem) {
+      if (
+        item.item.type === "assistant_message" &&
+        isStreamingTurnItemTextUpdate(previousItem, item)
+      ) {
+        replacements.set(previousItem, item);
+      } else {
+        if (!canRederiveInPlace(input, previousItem, item)) return null;
+        changedItems.push(item);
+      }
     }
-    if (!canRederiveInPlace(input, previousItem, item)) return null;
-    changedItems.push(item);
+  } else {
+    for (let index = 0; index < before.visibleTurnItems.length; index += 1) {
+      const previousItem = before.visibleTurnItems[index]!;
+      const item = input.visibleTurnItems[index]!;
+      if (item === previousItem) continue;
+      // Reasoning and plan text re-derive below; only assistant text patches the message.
+      if (
+        item.item.type === "assistant_message" &&
+        isStreamingTurnItemTextUpdate(previousItem, item)
+      ) {
+        replacements.set(previousItem, item);
+        continue;
+      }
+      if (!canRederiveInPlace(input, previousItem, item)) return null;
+      changedItems.push(item);
+    }
   }
   // One batch keeps the attempt/node/plan lookups to a single build.
   const rederived =
@@ -1062,6 +1082,43 @@ function reuseTimelineEntries(
   const rederivedEntries = new Map(rederived.map((entry) => [entry.id, entry]));
   if (replacements.size === 0 && rederivedEntries.size === 0 && !appended) {
     return previous.entries;
+  }
+  // Fast path: single-item update (the common streaming case) scans from the tail and patches in place.
+  if (!appended && replacements.size + rederivedEntries.size === 1) {
+    const entries = previous.entries.slice();
+    if (rederivedEntries.size === 1) {
+      const firstRederived = rederivedEntries.entries().next().value;
+      if (firstRederived !== undefined) {
+        const [targetId, rederivedEntry] = firstRederived;
+        let targetIndex = entries.length - 1;
+        while (targetIndex >= 0 && entries[targetIndex]!.id !== targetId) targetIndex -= 1;
+        if (targetIndex === -1) return null;
+        entries[targetIndex] = rederivedEntry;
+        return entries;
+      }
+    }
+    const firstReplacement = replacements.entries().next().value;
+    if (firstReplacement !== undefined) {
+      const [previousRow, nextRow] = firstReplacement;
+      if (nextRow.item.type === "assistant_message") {
+        for (let targetIndex = entries.length - 1; targetIndex >= 0; targetIndex -= 1) {
+          const entry = entries[targetIndex]!;
+          if (entry.kind === "message" && entry.projectedItem === previousRow) {
+            entries[targetIndex] = {
+              ...entry,
+              projectedItem: nextRow,
+              message: {
+                ...entry.message,
+                text: nextRow.item.text,
+                updatedAt: DateTime.formatIso(nextRow.item.updatedAt),
+              },
+            };
+            return entries;
+          }
+        }
+        return previous.entries;
+      }
+    }
   }
   let rederivedCount = 0;
   const entries = previous.entries.map((entry): TimelineEntry => {

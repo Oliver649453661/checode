@@ -11,10 +11,12 @@ import {
   type ServerProviderSlashCommand,
 } from "@cheche/contracts";
 import { createModelCapabilities } from "@cheche/shared/model";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Predicate from "effect/Predicate";
@@ -52,9 +54,29 @@ import {
 const EMPTY_MODEL_CAPABILITIES = createModelCapabilities({ optionDescriptors: [] });
 const MAX_WORKSPACE_SNAPSHOTS = 32;
 const HEALTH_CHECK_TIMEOUT_MS = 90_000;
+const TURN_USAGE_REFRESH_COOLDOWN_MS = 60_000;
+const ACTIVE_USAGE_REFRESH_INTERVAL_MS = 3 * 60_000;
+const RECENT_ACTIVITY_WINDOW_MS = 15 * 60_000;
 const SIGN_IN_MESSAGE = "Sign in with Google to use Antigravity.";
 const AUTH_UNCHECKED_MESSAGE =
   "Antigravity is installed. Google account access is not checked yet.";
+
+function hasExpiredUsageWindow(
+  limits: ServerProviderUsageLimits | undefined,
+  nowMs: number,
+): boolean {
+  if (!limits || limits.unavailable) return false;
+  const checkedAtMs = Date.parse(limits.checkedAt);
+  return limits.windows.some((window) => {
+    if (!window.resetsAt) return false;
+    const resetMs = Date.parse(window.resetsAt);
+    return (
+      Number.isFinite(resetMs) &&
+      resetMs <= nowMs &&
+      (!Number.isFinite(checkedAtMs) || resetMs > checkedAtMs)
+    );
+  });
+}
 
 type SessionSetupResult = Pick<
   AcpSessionRuntime.AcpSessionRuntimeStartResult["sessionSetupResult"],
@@ -318,20 +340,47 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const scope = yield* Effect.scope;
   const usagePermit = yield* Semaphore.make(1);
   const usageRefreshQueued = yield* Ref.make<symbol | null>(null);
+  const lastUsageRefreshAtRef = yield* Ref.make<number | null>(null);
+  const lastActivityAtRef = yield* Ref.make<number | null>(null);
+  const deferredUsageRefreshRef = yield* Ref.make<{
+    readonly token: symbol;
+    fiber: Fiber.Fiber<void, never> | null;
+    cancelled: boolean;
+  } | null>(null);
   const usageAccess = options.usageAccess ?? Effect.succeed(false);
   let accountChanged = yield* Deferred.make<void>();
+  const cancelDeferredUsageRefresh = Effect.gen(function* () {
+    const pending = yield* Ref.getAndSet(deferredUsageRefreshRef, null);
+    if (pending !== null) {
+      pending.cancelled = true;
+      if (pending.fiber !== null) {
+        yield* Fiber.interrupt(pending.fiber).pipe(Effect.ignore);
+      }
+    }
+  });
   const cancelAccountReads = Effect.suspend(() => {
     const previous = accountChanged;
     accountChanged = Deferred.makeUnsafe<void>();
-    return Deferred.succeed(previous, undefined);
+    return Deferred.succeed(previous, undefined).pipe(
+      Effect.andThen(cancelDeferredUsageRefresh),
+      Effect.andThen(Ref.set(lastUsageRefreshAtRef, null)),
+      Effect.andThen(Ref.set(lastActivityAtRef, null)),
+    );
   });
+  const canAutoRefreshUsage = (draft: ServerProviderDraft): boolean =>
+    settings.enabled &&
+    options.probeUsage !== undefined &&
+    draft.installed &&
+    draft.auth.status !== "unauthenticated" &&
+    draft.usageLimits?.needsUsageAccess !== true &&
+    draft.usageLimits?.unavailable?.reason !== "unsupported";
   const refreshUsage = Effect.fn("AntigravityProvider.refreshUsage")(function* (refreshOptions?: {
     readonly onlyIfMissing?: boolean;
   }) {
     const probeUsage = options.probeUsage;
     if (!settings.enabled || !probeUsage) return;
     const account = accountChanged;
-    // Coalesce concurrent quota probes so at most one probe waits behind an active ~1 GB PyInstaller launch.
+    // Coalesce concurrent quota probes so at most one probe waits behind an active `agy usage` run.
     const claim = Symbol();
     const release = Ref.update(usageRefreshQueued, (queued) => (queued === claim ? null : queued));
     yield* Effect.uninterruptibleMask((restore) =>
@@ -353,12 +402,17 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
                             draft.usageLimits !== undefined)
                         )
                           return;
+                        yield* cancelDeferredUsageRefresh;
                         const reading = yield* Effect.raceFirst(
                           withUsageAccess(usageAccess, probeUsage(draft)).pipe(Effect.asSome),
                           Deferred.await(account).pipe(Effect.as(Option.none())),
                         );
                         if (Option.isNone(reading)) return;
                         const limits = reading.value;
+                        const completedAt = yield* Clock.currentTimeMillis;
+                        if (account === accountChanged) {
+                          yield* Ref.set(lastUsageRefreshAtRef, completedAt);
+                        }
                         yield* SubscriptionRef.updateSome(metadata, (state) =>
                           account === accountChanged &&
                           state.draft.installed &&
@@ -384,6 +438,64 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       ),
     );
   });
+  const scheduleDeferredUsageRefresh = Effect.fn(
+    "AntigravityProvider.scheduleDeferredUsageRefresh",
+  )(function* (delayMs: number) {
+    const account = accountChanged;
+    const token = Symbol();
+    const clampedDelayMs = Math.max(0, delayMs);
+    yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        if ((yield* Ref.get(deferredUsageRefreshRef)) !== null) return;
+        const entry: {
+          readonly token: symbol;
+          fiber: Fiber.Fiber<void, never> | null;
+          cancelled: boolean;
+        } = { token, fiber: null, cancelled: false };
+        yield* Ref.set(deferredUsageRefreshRef, entry);
+        const fiber = yield* restore(
+          Effect.sleep(clampedDelayMs).pipe(
+            Effect.andThen(
+              Ref.modify(deferredUsageRefreshRef, (current) =>
+                current?.token === token ? ([true, null] as const) : ([false, current] as const),
+              ),
+            ),
+            Effect.flatMap((stillOwner) =>
+              stillOwner && !entry.cancelled && account === accountChanged
+                ? refreshUsage()
+                : Effect.void,
+            ),
+          ),
+        ).pipe(
+          Effect.ensuring(
+            Ref.update(deferredUsageRefreshRef, (current) =>
+              current?.token === token ? null : current,
+            ),
+          ),
+          Effect.ignoreCause({ log: true }),
+          Effect.forkIn(scope, { startImmediately: true }),
+        );
+        entry.fiber = fiber;
+        if (entry.cancelled) {
+          yield* Fiber.interrupt(fiber).pipe(Effect.ignore);
+        }
+      }),
+    );
+  });
+  const refreshUsageAfterTurn = Effect.fn("AntigravityProvider.refreshUsageAfterTurn")(
+    function* () {
+      const { draft } = yield* SubscriptionRef.get(metadata);
+      const now = yield* Clock.currentTimeMillis;
+      yield* Ref.set(lastActivityAtRef, now);
+      if (!canAutoRefreshUsage(draft)) return;
+      const last = yield* Ref.get(lastUsageRefreshAtRef);
+      if (last === null || now - last >= TURN_USAGE_REFRESH_COOLDOWN_MS) {
+        yield* refreshUsage();
+        return;
+      }
+      yield* scheduleDeferredUsageRefresh(TURN_USAGE_REFRESH_COOLDOWN_MS - (now - last));
+    },
+  );
 
   const checkProvider = Effect.fn("checkAntigravityProvider")(function* () {
     if (!settings.enabled) return yield* getSnapshot;
@@ -463,6 +575,33 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const stored = deferFailure && state.draft.status === "ready" ? state : checked;
       return [checked, stored === state ? Option.none() : Option.some(stored)];
     });
+    if (
+      initialized !== undefined &&
+      next.draft.auth.status === "authenticated" &&
+      next.draft.usageLimits !== undefined &&
+      canAutoRefreshUsage(next.draft)
+    ) {
+      const now = yield* Clock.currentTimeMillis;
+      const last = yield* Ref.get(lastUsageRefreshAtRef);
+      const lastActivity = yield* Ref.get(lastActivityAtRef);
+      const cooldownElapsed = last === null || now - last >= TURN_USAGE_REFRESH_COOLDOWN_MS;
+      const withinRecentActivityWindow =
+        lastActivity !== null && now - lastActivity <= RECENT_ACTIVITY_WINDOW_MS;
+      const recentlyActive =
+        withinRecentActivityWindow &&
+        (last === null || now - last >= ACTIVE_USAGE_REFRESH_INTERVAL_MS);
+      const needsRefresh =
+        hasExpiredUsageWindow(next.draft.usageLimits, now) ||
+        (withinRecentActivityWindow &&
+          next.draft.usageLimits.unavailable?.reason === "probeFailed") ||
+        recentlyActive;
+      if (cooldownElapsed && needsRefresh) {
+        yield* refreshUsage().pipe(
+          Effect.ignoreCause({ log: true }),
+          Effect.forkIn(scope, { startImmediately: true }),
+        );
+      }
+    }
     return yield* options.stampIdentity(next.draft);
   });
 
@@ -554,6 +693,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       return [draft.supportedRuntimeModes, next] as const;
     });
     yield* rememberRuntimeModes(previousModes, supportedRuntimeModes);
+    yield* Ref.set(lastActivityAtRef, yield* Clock.currentTimeMillis);
     if (
       options.probeUsage &&
       (before.draft.auth.status !== "authenticated" || !before.draft.usageLimits)
@@ -686,7 +826,12 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   });
 
   return {
-    snapshot: { ...managed, getSnapshot, refreshUsage: refreshUsage() },
+    snapshot: {
+      ...managed,
+      getSnapshot,
+      refreshUsage: refreshUsage(),
+      refreshUsageAfterTurn: refreshUsageAfterTurn(),
+    },
     onSessionStarted,
     onConfigOptionsUpdated,
     onAvailableCommands,

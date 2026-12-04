@@ -373,18 +373,40 @@ export const make = Effect.gen(function* () {
         branches.delete(candidate);
       }
     }
+    if (localRefreshRequests.size > VCS_STATUS_CACHE_CAPACITY * 4) {
+      for (const candidate of localRefreshRequests.keys()) {
+        if (localRefreshRequests.size <= VCS_STATUS_CACHE_CAPACITY * 2) break;
+        if (
+          candidate === retainedCwd ||
+          cache.has(candidate) ||
+          detailedSubscribers.has(candidate) ||
+          activeRemoteReads.has(candidate) ||
+          localRefreshResults.has(candidate)
+        ) {
+          continue;
+        }
+        localRefreshRequests.delete(candidate);
+      }
+    }
     return cache;
   };
-  const trimCachedStatuses = Ref.update(cacheRef, (cache) => evictExcessStatuses(new Map(cache)));
+  // cacheRef is private to this service and never iterated asynchronously, so in-place LRU updates
+  // avoid cloning a 256-entry Map on every status read or write.
+  const trimCachedStatuses = Ref.update(cacheRef, (cache) =>
+    cache.size <= VCS_STATUS_CACHE_CAPACITY &&
+    branches.size <= VCS_STATUS_CACHE_CAPACITY * 4 &&
+    localRefreshRequests.size <= VCS_STATUS_CACHE_CAPACITY * 4
+      ? cache
+      : evictExcessStatuses(cache),
+  );
   const retainCachedStatus = (
-    cache: ReadonlyMap<string, CachedVcsStatus>,
+    cache: Map<string, CachedVcsStatus>,
     cwd: string,
     status: CachedVcsStatus,
   ) => {
-    const next = new Map(cache);
-    next.delete(cwd);
-    next.set(cwd, status);
-    return evictExcessStatuses(next, cwd);
+    cache.delete(cwd);
+    cache.set(cwd, status);
+    return evictExcessStatuses(cache, cwd);
   };
 
   const getCachedStatus = Effect.fn("VcsStatusBroadcaster.getCachedStatus")(function* (
@@ -1343,16 +1365,15 @@ export const make = Effect.gen(function* () {
         const cachedStatus = yield* getCachedStatus(cwd);
         const initialRemote = cachedStatus?.remote?.value ?? null;
         if (input.includeRemote !== false) {
-          yield* retainRemotePoller(
-            cwd,
-            input.cwd,
-            cachedStatus?.remote === null || cachedStatus?.remote === undefined,
+          yield* Effect.acquireRelease(
+            retainRemotePoller(
+              cwd,
+              input.cwd,
+              cachedStatus?.remote === null || cachedStatus?.remote === undefined,
+            ),
+            () => releaseRemotePoller(cwd, input.cwd).pipe(Effect.ignore, Effect.asVoid),
           );
         }
-        const release =
-          input.includeRemote === false
-            ? Effect.void
-            : releaseRemotePoller(cwd, input.cwd).pipe(Effect.ignore, Effect.asVoid);
 
         return Stream.concat(
           Stream.make({
@@ -1364,7 +1385,7 @@ export const make = Effect.gen(function* () {
             Stream.filter((event) => event.cwd === cwd),
             Stream.map((event) => event.event),
           ),
-        ).pipe(Stream.ensuring(release));
+        );
       }),
     );
 

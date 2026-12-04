@@ -406,11 +406,31 @@ export function makeLiveBodyDeduper(): (
   return (item) => {
     if (item.kind === "snapshot") {
       // The client now holds exactly these records; their bodies are never blanked.
+      // Only the tail up to LIVE_DEDUPE_MEMORY survives eviction anyway.
       const { messages, checkpoints, subagents: records } = item.projection;
-      for (const message of messages) remember(messageText, message.id, message.text);
-      for (const checkpoint of checkpoints)
+      for (
+        let index = Math.max(0, messages.length - LIVE_DEDUPE_MEMORY);
+        index < messages.length;
+        index++
+      ) {
+        const message = messages[index]!;
+        remember(messageText, message.id, message.text);
+      }
+      for (
+        let index = Math.max(0, checkpoints.length - LIVE_DEDUPE_MEMORY);
+        index < checkpoints.length;
+        index++
+      ) {
+        const checkpoint = checkpoints[index]!;
         remember(checkpointFiles, checkpoint.id, checkpoint.files);
-      for (const subagent of records) rememberSubagent(subagent);
+      }
+      for (
+        let index = Math.max(0, records.length - LIVE_DEDUPE_MEMORY);
+        index < records.length;
+        index++
+      ) {
+        rememberSubagent(records[index]!);
+      }
       return item;
     }
     if (item.kind !== "event") return item;

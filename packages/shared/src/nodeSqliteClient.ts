@@ -277,6 +277,7 @@ parentPort.on("message", (request) => {
       let rows = [];
       let bytes = 0;
       let pendingBatch = false;
+      let cancelled = false;
       iterator = statement.iterate(...params);
       for (const row of iterator) {
         let rowBytes = 0;
@@ -287,7 +288,13 @@ parentPort.on("message", (request) => {
         }
         if (rows.length > 0 && (rows.length >= 16384 || bytes + rowBytes > 8 * 1024 * 1024)) {
           // Build the next batch during receipt, but allow only one unacknowledged message.
-          if (pendingBatch) Atomics.wait(received, 0, 0);
+          if (pendingBatch) {
+            Atomics.wait(received, 0, 0);
+            if (Atomics.load(received, 0) === 2) {
+              cancelled = true;
+              break;
+            }
+          }
           Atomics.store(received, 0, 0);
           parentPort.postMessage({ id, rows, more: true });
           rows = [];
@@ -297,8 +304,19 @@ parentPort.on("message", (request) => {
         rows.push(row);
         bytes += rowBytes;
       }
-      if (pendingBatch) Atomics.wait(received, 0, 0);
-      parentPort.postMessage({ id, rows });
+      if (cancelled) {
+        try {
+          iterator?.return();
+        } catch {}
+        Atomics.store(received, 0, 1);
+      } else {
+        if (pendingBatch) Atomics.wait(received, 0, 0);
+        if (Atomics.load(received, 0) === 2) {
+          Atomics.store(received, 0, 1);
+        } else {
+          parentPort.postMessage({ id, rows });
+        }
+      }
     } else {
       // A discarded result is read as BigInt: see the same line in the in-process client.
       if (!raw) statement.setReadBigInts(true);
@@ -391,6 +409,9 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   let nextRequestId = 0;
   // Materialize nested savepoints with the next statement; empty jobs need no worker round trip.
   const pendingSavepoints: string[] = [];
+  // Unsent savepoints already dropped by ROLLBACK TO SAVEPOINT do not exist in SQLite when
+  // RELEASE SAVEPOINT follows immediately after.
+  const skippedSavepoints = new Set<string>();
   // A replacement writer would lose the pragmas callers set on it, such as foreign_keys.
   let writerStopped: string | undefined;
 
@@ -445,7 +466,14 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         return;
       }
       const request = pending.get(reply.id);
-      if (request === undefined) return;
+      if (request === undefined) {
+        // Wake and cancel the worker if a cancelled read is still streaming more batches.
+        if ("rows" in reply && reply.more) {
+          Atomics.store(received, 0, 2);
+          Atomics.notify(received, 0);
+        }
+        return;
+      }
       if ("rows" in reply && reply.more) {
         for (const row of reply.rows) request.rows.push(row);
         Atomics.store(received, 0, 1);
@@ -507,6 +535,12 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
           worker.postMessage(message);
           // An unsent savepoint must stay queued, or its rollback would target an older sibling's.
           pendingSavepoints.length = 0;
+          if (options.role === "writer") return undefined;
+          return Effect.sync(() => {
+            if (pending.delete(id) && pending.size === 0) {
+              worker.unref();
+            }
+          });
         });
         // A posted write runs to the end, as it did on the event loop; the caller and its lock
         // must not move on while the worker is still applying it. Reads stay cancellable.
@@ -537,13 +571,30 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
           }
           const rollback = /^ROLLBACK TO SAVEPOINT (effect_sql_\d+)$/.exec(statement);
           if (rollback !== null) {
-            const pending = pendingSavepoints.lastIndexOf(`SAVEPOINT ${rollback[1]}`);
-            if (pending !== -1) {
-              pendingSavepoints.splice(pending);
+            const pendingIndex = pendingSavepoints.lastIndexOf(`SAVEPOINT ${rollback[1]}`);
+            if (pendingIndex !== -1) {
+              for (let index = pendingIndex; index < pendingSavepoints.length; index++) {
+                skippedSavepoints.add(pendingSavepoints[index]!.slice("SAVEPOINT ".length));
+              }
+              pendingSavepoints.splice(pendingIndex);
               return Effect.succeed([]);
             }
           }
-          if (statement === "COMMIT" || statement === "ROLLBACK") pendingSavepoints.length = 0;
+          const release = /^RELEASE SAVEPOINT (effect_sql_\d+)$/.exec(statement);
+          if (release !== null) {
+            if (skippedSavepoints.delete(release[1]!)) {
+              return Effect.succeed([]);
+            }
+            const pendingIndex = pendingSavepoints.lastIndexOf(`SAVEPOINT ${release[1]}`);
+            if (pendingIndex !== -1) {
+              pendingSavepoints.splice(pendingIndex);
+              return Effect.succeed([]);
+            }
+          }
+          if (statement === "COMMIT" || statement === "ROLLBACK") {
+            pendingSavepoints.length = 0;
+            skippedSavepoints.clear();
+          }
           return request({
             sql: statement,
             params: params ?? [],
@@ -1149,6 +1200,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
     transactionAcquirer,
     // BEGIN IMMEDIATE avoids read-then-write SQLITE_BUSY_SNAPSHOT, which busy_timeout cannot resolve.
     beginTransaction: options.readonly === true ? "BEGIN" : "BEGIN IMMEDIATE",
+    releaseSavepoint: (name) => `RELEASE SAVEPOINT ${name}`,
     spanAttributes: [
       ...(options.spanAttributes ? Object.entries(options.spanAttributes) : []),
       [ATTR_DB_SYSTEM_NAME, "sqlite"],

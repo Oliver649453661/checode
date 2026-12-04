@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Windows directory junction fallback when unprivileged symlink creation fails with EPERM.
+import * as NodeFSP from "node:fs/promises";
 import {
   GitCommandError,
   isRuntimeModeAbove,
@@ -742,6 +744,26 @@ const make = Effect.gen(function* () {
    * nothing is copied, except the folders that lead to a tracked repository, which are real so a
    * worktree can sit in them.
    */
+  const createEntryLink = Effect.fnUntraced(function* (entry: string, link: string) {
+    const platform = yield* HostProcess.Platform;
+    yield* fileSystem.symlink(entry, link).pipe(
+      Effect.catch((error) => {
+        if (platform !== "win32") return Effect.fail(error);
+        return fileSystem.stat(entry).pipe(
+          Effect.flatMap((stat) =>
+            stat.type === "Directory"
+              ? Effect.tryPromise({
+                  try: () => NodeFSP.symlink(entry, link, "junction"),
+                  catch: () => error,
+                })
+              : Effect.fail(error),
+          ),
+          Effect.mapError(() => error),
+        );
+      }),
+    );
+  });
+
   const linkFolder: (
     source: string,
     target: string,
@@ -757,7 +779,7 @@ const make = Effect.gen(function* () {
         if (trackedRepositories.some((repository) => isWithinRoot(path, repository, entry))) {
           yield* linkFolder(entry, link, trackedRepositories);
         } else {
-          yield* fileSystem.symlink(entry, link);
+          yield* createEntryLink(entry, link);
         }
       }
     },
@@ -1510,7 +1532,7 @@ const make = Effect.gen(function* () {
           ? // Git may or may not have left an empty folder where the link was.
             removeEmptyDirectory(worktreePath).pipe(
               Effect.ignore,
-              Effect.andThen(fileSystem.symlink(repositoryPath, worktreePath)),
+              Effect.andThen(createEntryLink(repositoryPath, worktreePath)),
               Effect.ignoreCause({ log: true }),
             )
           : Effect.void;

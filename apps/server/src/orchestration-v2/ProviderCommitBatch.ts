@@ -19,6 +19,13 @@ const STARVATION_MILLIS = 30_000;
 // Bounds snapshots held across stream queues; a full backlog makes streams wait to read more.
 const MAX_QUEUED = 4 * MAX_EVENTS;
 const encodeQueue = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+function tryStringifyQueueSnapshot(value: unknown): string | undefined {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return undefined;
+  }
+}
 
 export const enabled = Config.Boolean("CHECODE_PROVIDER_COMMIT_BATCHING").pipe(
   Config.withDefault(true),
@@ -133,10 +140,14 @@ function coalesce(jobs: ReadonlyArray<Job>): Array<Unit> {
     if (replaced) survivor[index] = survivor[next]!;
   }
   const superseded = new Map<number, Array<Job>>();
-  jobs.forEach((job, index) => {
+  for (let index = 0; index < jobs.length; index++) {
     const kept = survivor[index]!;
-    if (kept !== index) superseded.set(kept, [...(superseded.get(kept) ?? []), job]);
-  });
+    if (kept !== index) {
+      const list = superseded.get(kept);
+      if (list === undefined) superseded.set(kept, [jobs[index]!]);
+      else list.push(jobs[index]!);
+    }
+  }
   return jobs.flatMap((job, index) =>
     survivor[index] === index ? [{ job, superseded: superseded.get(index) ?? [] }] : [],
   );
@@ -465,7 +476,9 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
               ? signal.event
               : undefined;
           if (snapshot !== undefined) {
-            const bytes = Buffer.byteLength(yield* encodeQueue(snapshot));
+            const bytes = Buffer.byteLength(
+              tryStringifyQueueSnapshot(snapshot) ?? (yield* encodeQueue(snapshot)),
+            );
             reply = yield* enqueue(
               process(snapshot).pipe(Effect.as(false)),
               stream,

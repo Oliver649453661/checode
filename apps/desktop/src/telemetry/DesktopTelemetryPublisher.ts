@@ -148,17 +148,18 @@ export const make = Effect.fn("desktop.telemetryPublisher.make")(function* () {
   const powerMonitor = yield* ElectronPowerMonitor.ElectronPowerMonitor;
   const rendererHistory = yield* DesktopRendererHistory.DesktopRendererHistory;
   const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
-  yield* electronApp.whenReady;
 
+  // Do not await electronApp.whenReady during layer construction: DesktopApp.startup must run
+  // pre-ready setPath / command-line switches before Chromium initializes.
   const initialPowerState: PowerState = {
     idle: "unknown",
     locked: "unknown",
     lockedEventPending: false,
     suspended: false,
     suspendedEventPending: false,
-    onBattery: booleanState(yield* powerMonitor.isOnBatteryPower),
+    onBattery: "unknown",
     onBatteryEventPending: false,
-    thermalState: yield* powerMonitor.getCurrentThermalState,
+    thermalState: "unknown",
     speedLimitPercent: Option.none(),
   };
   const powerState = yield* Ref.make(initialPowerState);
@@ -181,25 +182,6 @@ export const make = Effect.fn("desktop.telemetryPublisher.make")(function* () {
   const offer = (event: PowerEvent): void => {
     Queue.offerUnsafe(powerEvents, event);
   };
-  yield* Effect.all(
-    [
-      powerMonitor.onSimpleEvent("lock-screen", () => offer({ type: "locked", value: true })),
-      powerMonitor.onSimpleEvent("unlock-screen", () => offer({ type: "locked", value: false })),
-      powerMonitor.onSimpleEvent("suspend", () => offer({ type: "suspended", value: true })),
-      powerMonitor.onSimpleEvent("resume", () => offer({ type: "suspended", value: false })),
-      powerMonitor.onSimpleEvent("on-battery", () => offer({ type: "onBattery", value: true })),
-      powerMonitor.onSimpleEvent("on-ac", () => offer({ type: "onBattery", value: false })),
-      powerMonitor.onThermalStateChange((value) => offer({ type: "thermal", value })),
-      powerMonitor.onSpeedLimitChange((value) => offer({ type: "speedLimit", value })),
-    ],
-    { concurrency: "unbounded" },
-  );
-  yield* Effect.forever(
-    Queue.take(powerEvents).pipe(
-      Effect.flatMap((event) => Ref.update(powerState, (state) => updatePowerState(state, event))),
-      Effect.andThen(Queue.offer(sampleTriggers, undefined)),
-    ),
-  ).pipe(Effect.forkScoped);
 
   const sampleOnce =
     /* Periodic telemetry sampling should not generate its own tracing traffic. */
@@ -303,6 +285,37 @@ export const make = Effect.fn("desktop.telemetryPublisher.make")(function* () {
     );
 
   yield* Effect.gen(function* () {
+    yield* electronApp.whenReady;
+    const [onBattery, thermalState] = yield* Effect.all(
+      [powerMonitor.isOnBatteryPower, powerMonitor.getCurrentThermalState],
+      { concurrency: "unbounded" },
+    );
+    yield* Ref.update(powerState, (state) => ({
+      ...state,
+      onBattery: state.onBatteryEventPending ? state.onBattery : booleanState(onBattery),
+      thermalState,
+    }));
+    yield* Effect.all(
+      [
+        powerMonitor.onSimpleEvent("lock-screen", () => offer({ type: "locked", value: true })),
+        powerMonitor.onSimpleEvent("unlock-screen", () => offer({ type: "locked", value: false })),
+        powerMonitor.onSimpleEvent("suspend", () => offer({ type: "suspended", value: true })),
+        powerMonitor.onSimpleEvent("resume", () => offer({ type: "suspended", value: false })),
+        powerMonitor.onSimpleEvent("on-battery", () => offer({ type: "onBattery", value: true })),
+        powerMonitor.onSimpleEvent("on-ac", () => offer({ type: "onBattery", value: false })),
+        powerMonitor.onThermalStateChange((value) => offer({ type: "thermal", value })),
+        powerMonitor.onSpeedLimitChange((value) => offer({ type: "speedLimit", value })),
+      ],
+      { concurrency: "unbounded" },
+    );
+    yield* Effect.forever(
+      Queue.take(powerEvents).pipe(
+        Effect.flatMap((event) =>
+          Ref.update(powerState, (state) => updatePowerState(state, event)),
+        ),
+        Effect.andThen(Queue.offer(sampleTriggers, undefined)),
+      ),
+    ).pipe(Effect.forkScoped);
     yield* sampleOnce(false);
     while (true) {
       const [currentPower, demand, intervals] = yield* Effect.all([

@@ -38,6 +38,19 @@ export function getProjectionArrayReplacementIndex(
   return arrayReplacements.get(previous)?.get(next);
 }
 
+export function linkProjectionArrayReplacement<T>(
+  previous: ReadonlyArray<T>,
+  next: ReadonlyArray<T>,
+  index: number,
+): void {
+  let replacements = arrayReplacements.get(previous);
+  if (replacements === undefined) {
+    replacements = new WeakMap();
+    arrayReplacements.set(previous, replacements);
+  }
+  replacements.set(next, index);
+}
+
 function replaceProjectionArrayItem<T>(
   items: ReadonlyArray<T>,
   index: number,
@@ -45,12 +58,7 @@ function replaceProjectionArrayItem<T>(
 ): ReadonlyArray<T> {
   const next = items.slice();
   next[index] = item;
-  let replacements = arrayReplacements.get(items);
-  if (replacements === undefined) {
-    replacements = new WeakMap();
-    arrayReplacements.set(items, replacements);
-  }
-  replacements.set(next, index);
+  linkProjectionArrayReplacement(items, next, index);
   return next;
 }
 
@@ -58,11 +66,12 @@ function upsertEntity<T extends { readonly id: unknown }>(
   items: ReadonlyArray<T>,
   item: T,
 ): ReadonlyArray<T> {
-  const index = items.findIndex((candidate) => candidate.id === item.id);
+  // Live updates almost always touch the most recent entities, so search from the end.
+  let index = items.length - 1;
+  while (index >= 0 && items[index]!.id !== item.id) index -= 1;
   if (index === -1) return [...items, item];
-  const next = [...items];
-  next[index] = item;
-  return next;
+  if (items[index] === item) return items;
+  return replaceProjectionArrayItem(items, index, item);
 }
 
 // A deduped item repeats a record the stream just sent, so search newest first.
@@ -229,6 +238,19 @@ function upsertVisibleTurnItem(
     shouldDropMissingPartialTurnItem(projection, item, latestLocalTurnOrdinal)
   ) {
     return rows;
+  }
+  // Fast path: appending a new local row strictly after the current tail avoids scanning or renumbering.
+  if (index === -1) {
+    const tail = rows.length > 0 ? rows[rows.length - 1]! : undefined;
+    if (
+      tail === undefined ||
+      tail.visibility !== "local" ||
+      tail.item.ordinal < item.ordinal ||
+      (tail.item.ordinal === item.ordinal &&
+        String(tail.item.id).localeCompare(String(item.id)) <= 0)
+    ) {
+      return [...rows, { ...next, position: rows.length }];
+    }
   }
   // The item goes before the first later local row, as if its old row were
   // removed first. Inserts, reorders, and inherited-to-local changes need
@@ -428,22 +450,18 @@ export function applyOrchestrationV2ProjectionEvent(
             : base.thread,
         providerThreads: upsertEntity(base.providerThreads, event.payload),
       };
-    case "provider-turn.updated":
+    case "provider-turn.updated": {
+      const tokenUsage =
+        event.payload.tokenUsage ??
+        base.providerTurns.findLast((turn) => turn.id === event.payload.id)?.tokenUsage;
       return {
         ...base,
-        providerTurns: upsertEntity(base.providerTurns, {
-          ...event.payload,
-          ...((event.payload.tokenUsage ??
-            base.providerTurns.find((turn) => turn.id === event.payload.id)?.tokenUsage) ===
-          undefined
-            ? {}
-            : {
-                tokenUsage:
-                  event.payload.tokenUsage ??
-                  base.providerTurns.find((turn) => turn.id === event.payload.id)?.tokenUsage,
-              }),
-        }),
+        providerTurns: upsertEntity(
+          base.providerTurns,
+          tokenUsage === undefined ? event.payload : { ...event.payload, tokenUsage },
+        ),
       };
+    }
     case "runtime-request.updated":
       return { ...base, runtimeRequests: upsertEntity(base.runtimeRequests, event.payload) };
     case "message.updated":

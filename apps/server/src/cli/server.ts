@@ -31,9 +31,14 @@ const runServerCommand = Effect.fnUntraced(function* (
   },
 ) {
   // Before config resolution, which claims a port and creates directories.
-  const { runServer } = yield* Effect.promise(() => import("../server.ts"));
-  const logLevel = yield* GlobalFlag.LogLevel;
-  const selectAutomaticPort = yield* AutomaticPort.make.pipe(Effect.provide(ProcessRunner.layer));
+  const [{ runServer }, logLevel, selectAutomaticPort] = yield* Effect.all(
+    [
+      Effect.promise(() => import("../server.ts")),
+      GlobalFlag.LogLevel,
+      AutomaticPort.make.pipe(Effect.provide(ProcessRunner.layer)),
+    ],
+    { concurrency: "unbounded" },
+  );
   const config = yield* resolveServerConfig(flags, logLevel, { ...options, selectAutomaticPort });
   const run = Effect.raceFirst(
     runServer.pipe(Effect.provideService(ServerConfig.ServerConfig, config)),

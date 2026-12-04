@@ -1,9 +1,11 @@
 import { githubHeadingSlug } from "./markdownFragments";
 
 // Definitions, footnotes, raw HTML, container directives and display math can tie blocks together.
-const DOCUMENT_WIDE_SYNTAX = /^ {0,3}(?:\[[^\]\n]+\]:|<[A-Za-z!?/]|:::|\$\$)|\[\^/m;
+// Checked per-line outside code fences so JSX/HTML/regex/math inside fenced code blocks still splits cleanly.
+const DOCUMENT_WIDE_SYNTAX_LINE = /^ {0,3}(?:\[[^\]\n]+\]:|<[A-Za-z!?/]|:::|\$\$|\\\[)|\[\^/;
 // A backtick fence's info string cannot contain a backtick, so "```a``` is inline" is a code span.
 const FENCE_PATTERN = /^ {0,3}(`{3,}(?![^`\n]*`)|~{3,})/;
+const BLANK_LINE_PATTERN = /^[ \t]*$/;
 // After a blank line these still continue the previous block: a list item or indented content.
 const CONTINUATION_PATTERN = /^(?:[ \t]|(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$))/;
 // Claude insight fences render as one callout, so they stay in one block until the closing rule.
@@ -16,6 +18,56 @@ const ATX_HEADING_PATTERN =
 const SETEXT_UNDERLINE_PATTERN =
   /^(?:[ \t]*(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t])))*[ \t]*(?:=+|-+)[ \t]*$/;
 
+interface StreamingBlockCheckpoint {
+  readonly committedPrefix: string;
+  readonly committedBlocks: readonly string[];
+  readonly committedHeadingKeys: readonly string[];
+}
+
+const STREAM_CHECKPOINT_CACHE_LIMIT = 8;
+const streamCheckpoints: StreamingBlockCheckpoint[] = [];
+
+function findMatchingCheckpoint(text: string): StreamingBlockCheckpoint | undefined {
+  let best: StreamingBlockCheckpoint | undefined;
+  for (let index = streamCheckpoints.length - 1; index >= 0; index -= 1) {
+    const entry = streamCheckpoints[index]!;
+    const prefixLen = entry.committedPrefix.length;
+    if (
+      prefixLen > 0 &&
+      text.length > prefixLen &&
+      (best === undefined || prefixLen > best.committedPrefix.length) &&
+      text.charCodeAt(prefixLen - 1) === 10 &&
+      text.startsWith(entry.committedPrefix)
+    ) {
+      // Ensure the line immediately after the checkpoint is still a valid non-blank, non-continuation start.
+      const nextNewline = text.indexOf("\n", prefixLen);
+      const firstLine =
+        nextNewline === -1 ? text.slice(prefixLen) : text.slice(prefixLen, nextNewline);
+      if (!BLANK_LINE_PATTERN.test(firstLine) && !CONTINUATION_PATTERN.test(firstLine)) {
+        best = entry;
+      }
+    }
+  }
+  return best;
+}
+
+function recordCheckpoint(entry: StreamingBlockCheckpoint): void {
+  for (let index = streamCheckpoints.length - 1; index >= 0; index -= 1) {
+    const existing = streamCheckpoints[index]!;
+    if (
+      entry.committedPrefix.length >= existing.committedPrefix.length &&
+      entry.committedPrefix.startsWith(existing.committedPrefix)
+    ) {
+      streamCheckpoints.splice(index, 1);
+      break;
+    }
+  }
+  streamCheckpoints.push(entry);
+  if (streamCheckpoints.length > STREAM_CHECKPOINT_CACHE_LIMIT) {
+    streamCheckpoints.shift();
+  }
+}
+
 /**
  * Cuts Markdown at blank lines that close every open block, so each piece renders exactly as it
  * would inside the whole text. Returns null when the text uses syntax that spans blocks, such as
@@ -23,16 +75,20 @@ const SETEXT_UNDERLINE_PATTERN =
  */
 export function splitMarkdownBlocks(text: string): string[] | null {
   // remark-parse strips a leading BOM before recognizing the first heading.
-  if (text.startsWith("\ufeff") || text.includes("\r") || DOCUMENT_WIDE_SYNTAX.test(text))
-    return null;
-  const blocks: string[] = [];
-  let blockStart = 0;
-  let lineStart = 0;
+  if (text.startsWith("\ufeff") || text.includes("\r")) return null;
+
+  const checkpoint = text.length > 256 ? findMatchingCheckpoint(text) : undefined;
+  const blocks: string[] = checkpoint ? checkpoint.committedBlocks.slice() : [];
+  let blockStart = checkpoint ? checkpoint.committedPrefix.length : 0;
+  let lineStart = blockStart;
   let fence: string | null = null;
   let fenceIndent = 0;
-  let afterBlankLine = false;
+  let afterBlankLine = checkpoint !== undefined;
   let insightIndent: string | null = null;
-  const headingKeys = new Set<string>();
+  const headingKeys = new Set<string>(checkpoint?.committedHeadingKeys);
+  const headingKeyOrder: string[] = checkpoint ? checkpoint.committedHeadingKeys.slice() : [];
+  let committedHeadingKeyCount = headingKeyOrder.length;
+
   const needsWholeHeading = (headingText: string | undefined) => {
     if (headingText === undefined) return false;
     // Inline syntax and path/directive colons need the renderer before their slug is known.
@@ -41,6 +97,7 @@ export function splitMarkdownBlocks(text: string): string[] | null {
     if (!key) return false;
     if (headingKeys.has(key)) return true;
     headingKeys.add(key);
+    headingKeyOrder.push(key);
     return false;
   };
   const headingNeedsWholeDocument = (line: string, mayUnderline = true) =>
@@ -48,16 +105,27 @@ export function splitMarkdownBlocks(text: string): string[] | null {
     needsWholeHeading(ATX_HEADING_PATTERN.exec(line)?.[1]);
   // Only a line right after paragraph text can underline it; elsewhere "---" is a thematic break.
   let afterContentLine = false;
-  for (const line of text.split("\n")) {
+  const textLength = text.length;
+  while (lineStart <= textLength) {
+    const newlineIndex = text.indexOf("\n", lineStart);
+    const lineEnd = newlineIndex === -1 ? textLength : newlineIndex;
+    const line = text.slice(lineStart, lineEnd);
     const opener = FENCE_PATTERN.exec(line)?.[1];
     const mayUnderline = afterContentLine;
     afterContentLine = false;
     if (fence !== null) {
       // A line left of an indented fence may end the list item holding it, which isn't tracked.
       if (/\S/.test(line.slice(0, fenceIndent))) {
-        const rest = text.slice(lineStart).split("\n");
-        for (const restLine of rest) {
-          if (headingNeedsWholeDocument(restLine)) return null;
+        let restStart = lineStart;
+        while (restStart <= textLength) {
+          const restNl = text.indexOf("\n", restStart);
+          const restEnd = restNl === -1 ? textLength : restNl;
+          const restLine = text.slice(restStart, restEnd);
+          if (DOCUMENT_WIDE_SYNTAX_LINE.test(restLine) || headingNeedsWholeDocument(restLine)) {
+            return null;
+          }
+          if (restNl === -1) break;
+          restStart = restNl + 1;
         }
         break;
       }
@@ -65,18 +133,17 @@ export function splitMarkdownBlocks(text: string): string[] | null {
         opener &&
         opener[0] === fence[0] &&
         opener.length >= fence.length &&
-        line.trim() === opener
+        BLANK_LINE_PATTERN.test(line.slice(line.indexOf(opener) + opener.length))
       ) {
         fence = null;
       }
     } else if (insightIndent !== null && INSIGHT_CLOSE_PATTERN.exec(line)?.[1] === insightIndent) {
       insightIndent = null;
       afterBlankLine = false;
-    } else if (line.trim() === "") {
+    } else if (BLANK_LINE_PATTERN.test(line)) {
       afterBlankLine = true;
     } else {
-      if (headingNeedsWholeDocument(line, mayUnderline)) return null;
-      afterContentLine = opener === undefined;
+      if (DOCUMENT_WIDE_SYNTAX_LINE.test(line)) return null;
       if (
         afterBlankLine &&
         insightIndent === null &&
@@ -85,13 +152,24 @@ export function splitMarkdownBlocks(text: string): string[] | null {
       ) {
         blocks.push(text.slice(blockStart, lineStart));
         blockStart = lineStart;
+        committedHeadingKeyCount = headingKeyOrder.length;
       }
+      if (headingNeedsWholeDocument(line, mayUnderline)) return null;
+      afterContentLine = opener === undefined;
       afterBlankLine = false;
       if (insightIndent === null) insightIndent = INSIGHT_OPEN_PATTERN.exec(line)?.[1] ?? null;
       fence = opener ?? null;
       if (opener) fenceIndent = line.indexOf(opener);
     }
-    lineStart += line.length + 1;
+    if (newlineIndex === -1) break;
+    lineStart = newlineIndex + 1;
+  }
+  if (blockStart > 0 && blocks.length > 0) {
+    recordCheckpoint({
+      committedPrefix: text.slice(0, blockStart),
+      committedBlocks: blocks.slice(),
+      committedHeadingKeys: headingKeyOrder.slice(0, committedHeadingKeyCount),
+    });
   }
   blocks.push(text.slice(blockStart));
   return blocks;

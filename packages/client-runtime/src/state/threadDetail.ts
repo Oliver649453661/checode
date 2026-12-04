@@ -393,9 +393,17 @@ export function createEnvironmentThreadDetailAtoms<E>(
   // each streaming message reads its text through assistantMessageTextAtom.
   const timelineVisibleTurnItemsAtomFamily = Atom.family((key: string) => {
     let previous = EMPTY_VISIBLE_TURN_ITEMS;
+    let previousInput = EMPTY_VISIBLE_TURN_ITEMS;
     return Atom.make((get) => {
       const next = get(visibleTurnItemsAtomFamily(key));
-      if (!sameApartFromStreamedAssistantText(previous, next)) previous = next;
+      // Comparing the latest input first preserves O(1) single-index replacement lookups on tokens 2..N.
+      if (
+        !sameApartFromStreamedAssistantText(previousInput, next) &&
+        !sameApartFromStreamedAssistantText(previous, next)
+      ) {
+        previous = next;
+      }
+      previousInput = next;
       return previous;
     }).pipe(
       Atom.setIdleTTL(0),

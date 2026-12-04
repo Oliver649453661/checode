@@ -2830,8 +2830,14 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.label === bc.label &&
         a.active === bc.active &&
         a.title === bc.title &&
+        a.compacted === bc.compacted &&
         a.failed === bc.failed &&
-        a.failure === bc.failure
+        a.failure === bc.failure &&
+        (a.tokenCounts === bc.tokenCounts ||
+          (a.tokenCounts !== null &&
+            bc.tokenCounts !== null &&
+            a.tokenCounts.before === bc.tokenCounts.before &&
+            a.tokenCounts.after === bc.tokenCounts.after))
       );
     }
 

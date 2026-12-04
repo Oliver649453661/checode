@@ -164,7 +164,14 @@ export function composerCommandKeyHandler(input: {
     direction: "backward" | "forward",
     event: KeyboardEvent,
   ): boolean => {
-    if (event.shiftKey || event.altKey || event.metaKey || event.ctrlKey || event.isComposing) {
+    if (
+      event.shiftKey ||
+      event.altKey ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.isComposing ||
+      event.keyCode === 229
+    ) {
       return false;
     }
     if (pendingUserInputs.length > 0) return false;
@@ -207,7 +214,13 @@ export function composerCommandKeyHandler(input: {
     event: KeyboardEvent,
     listEdit: (value: string, start: number, end: number) => ComposerListEdit | null,
   ): boolean => {
-    if (!composerRichTextEnabled || isLiteralPendingAnswer || event.isComposing) return false;
+    if (
+      !composerRichTextEnabled ||
+      isLiteralPendingAnswer ||
+      event.isComposing ||
+      event.keyCode === 229
+    )
+      return false;
     const selection = composerEditorRef.current?.readSelectionRange();
     const snapshot = readComposerSnapshot();
     if (!selection || selection.start !== selection.end || snapshot.value !== promptRef.current) {
@@ -251,6 +264,8 @@ export function composerCommandKeyHandler(input: {
     if (
       menuIsActive &&
       !event.shiftKey &&
+      !event.isComposing &&
+      event.keyCode !== 229 &&
       (submissionIntent === null || submissionIntent === "foreground")
     ) {
       const currentItems = composerMenuItemsRef.current;

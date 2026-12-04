@@ -801,22 +801,23 @@ export const layer = Layer.effect(
         next.set(input.instanceId, input.advisory);
         return [true, next] as const;
       });
-      if (input.advisory?.status === "current") {
-        yield* Ref.update(maintenanceActionStatesRef, (previous) => {
-          const action = previous.get(input.instanceId);
-          if (
-            action?.targetVersion !== undefined ||
-            (action?.update?.status !== "unchanged" && action?.update?.status !== "failed")
-          ) {
-            return previous;
-          }
-          const next = new Map(previous);
-          next.delete(input.instanceId);
-          return next;
-        });
-      }
+      const clearedAction =
+        input.advisory?.status === "current"
+          ? yield* Ref.modify(maintenanceActionStatesRef, (previous) => {
+              const action = previous.get(input.instanceId);
+              if (
+                action?.targetVersion !== undefined ||
+                (action?.update?.status !== "unchanged" && action?.update?.status !== "failed")
+              ) {
+                return [false, previous] as const;
+              }
+              const next = new Map(previous);
+              next.delete(input.instanceId);
+              return [true, next] as const;
+            })
+          : false;
       const existingProviders = yield* Ref.get(providersRef);
-      if (!changed && input.advisory?.status !== "current") {
+      if (!changed && !clearedAction) {
         return existingProviders;
       }
       const matchingProvider = existingProviders.find(

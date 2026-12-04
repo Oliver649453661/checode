@@ -2236,6 +2236,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
   const readMcpSession = (threadId: ThreadId | null) =>
     threadId === null ? Effect.undefined : mcpSessions.read(threadId);
+  const readAdapterModels: Effect.Effect<ReadonlyArray<ServerProviderModel>> =
+    adapterOptions.models ?? Effect.succeed([]);
+  const resolveThreadReasoningEffort = (
+    modelSelection: ModelSelection | undefined,
+  ): Effect.Effect<string | undefined> =>
+    modelSelection === undefined
+      ? Effect.undefined
+      : readAdapterModels.pipe(
+          Effect.map((models) => codexReasoningEffort(models, modelSelection)),
+        );
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
   const continuationRequests = adapterOptions.continuationRequests;
   // Codex restarts a thread's MCP servers on each resume, and an idle thread or app-server
@@ -8283,7 +8293,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* reportStartupPhase();
             }
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
-            const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
+            const models = yield* readAdapterModels;
             const config = yield* client
               .request("config/read", { cwd: turnInput.runtimePolicy.cwd, includeLayers: false })
               .pipe(
@@ -8312,6 +8322,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   threadId: turnInput.threadId,
                   mcpSession,
                   stdioMcpServers,
+                  reasoningEffort: codexReasoningEffort(models, turnInput.modelSelection),
                 }),
               }).pipe(withAppServerDeadline("thread/resume"));
             }
@@ -8726,7 +8737,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 Effect.all([
                   mcpSessions.read(threadInput.threadId),
                   readStdioMcpServers(threadInput.runtimePolicy.cwd),
-                  adapterOptions.models ?? Effect.succeed([]),
+                  readAdapterModels,
                 ]),
               ),
               Effect.flatMap(([mcpSession, stdioMcpServers, models]) =>
@@ -8790,6 +8801,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               // Codex reports null for its built-in OpenAI provider. Older protocols may omit it.
               const modelProvider =
                 config?.model_provider === null ? "openai" : config?.model_provider;
+              const reasoningEffort = yield* resolveThreadReasoningEffort(
+                threadInput.modelSelection,
+              );
               const params = {
                 excludeTurns: true,
                 ...(modelProvider === undefined ? {} : { modelProvider }),
@@ -8799,7 +8813,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   stdioMcpServers,
                   ...(threadInput.modelSelection === undefined
                     ? {}
-                    : { modelSelection: threadInput.modelSelection }),
+                    : {
+                        modelSelection: threadInput.modelSelection,
+                        // Codex keeps a loaded thread's effort; a higher turn/start effort is ignored.
+                        reasoningEffort,
+                      }),
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),
@@ -9904,6 +9922,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const stdioMcpServers = standalone
                 ? []
                 : yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd);
+              const reasoningEffort = yield* resolveThreadReasoningEffort(
+                threadInput.modelSelection,
+              );
               const fork = client.request("thread/fork", {
                 threadId,
                 excludeTurns: true,
@@ -9916,7 +9937,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   stdioMcpServers,
                   ...(threadInput.modelSelection === undefined
                     ? {}
-                    : { modelSelection: threadInput.modelSelection }),
+                    : { modelSelection: threadInput.modelSelection, reasoningEffort }),
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),

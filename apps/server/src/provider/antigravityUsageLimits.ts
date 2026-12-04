@@ -164,19 +164,23 @@ export const readAntigravityCliUsageLimits = Effect.fn("Antigravity.readCliUsage
       const env = stripAntigravityAuthEnvironment(input.environment);
       const run = yield* spawnAndCollect(
         input.executable,
-        ChildProcess.make(input.executable, ["usage", "--json"], {
-          cwd: home,
-          extendEnv: false,
-          shell: false,
-          env: {
-            ...env,
-            HOME: home,
-            USERPROFILE: home,
-            GEMINI_HOME: gemini,
-            AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
-            AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+        ChildProcess.make(
+          input.executable,
+          ["--log-file", path.join(home, "usage.log"), "usage", "--json"],
+          {
+            cwd: home,
+            extendEnv: false,
+            shell: false,
+            env: {
+              ...env,
+              HOME: home,
+              USERPROFILE: home,
+              GEMINI_HOME: gemini,
+              AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+              AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+            },
           },
-        }),
+        ),
         { maxStdoutBytes: 256 * 1024 },
       );
       if (run.code !== 0) {

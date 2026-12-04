@@ -42,6 +42,8 @@ describe("splitMarkdownBlocks", () => {
     "- one\n- two\n\n- loose three\n\n  continued\n\nAfter the list.",
     "1. first\n\n2. second\n\nText\n\n3) restarted",
     "```ts\nconst a = 1;\n\n\nconst b = 2;\n```\n\nafter\n\n~~~\nx\n\n~~~~\n\ny\n~~~\n\nend",
+    "```\nbody\n```\u00a0\n\nafter\n```",
+    "alpha\n\u00a0\nbeta",
     "> quote\n\n> another quote\n\n> [!NOTE]\n> alert",
     "| a | b |\n| - | - |\n| 1 | 2 |\n\nAfter the table.",
     "para\n\n    indented code\n\nnext",
@@ -50,6 +52,7 @@ describe("splitMarkdownBlocks", () => {
     "- a\n\n  ```\n  x\n\ny\n\n  ```\n\nb",
     "```a``` is inline.\n\nprose\n\n```\none\n\ntwo\n```\n\nafter",
     "intro\n\n★ Insight ─────\nfirst\n\n```\n─────\n```\n\n- point\n─────\n\nafter\n\n`★ Insight ─────`\nsecond\n`─────`\n\nend",
+    "\\[\nx\n\ny\n\\]",
   ])("renders each block as the whole text renders it, at every streamed prefix: %j", (text) => {
     for (let end = 0; end <= text.length; end++) {
       const source = text.slice(0, end);
@@ -84,8 +87,44 @@ describe("splitMarkdownBlocks", () => {
     "<details>\n\nbody\n\n</details>",
     ":::note\n\ncontent\n\n:::",
     "$$\na\n\nb\n$$",
+    "\\[\na\n\nb\n\\]",
     "a\r\n\r\nb",
   ])("keeps text with document-wide syntax whole: %j", (text) => {
     expect(splitMarkdownBlocks(text)).toBeNull();
+  });
+
+  it("keeps splitting when JSX, HTML, regex, or math syntax appears inside fenced code blocks", () => {
+    const codingMessage = [
+      "## Component update\n\n",
+      "Updated the panel renderer:\n\n",
+      "```tsx\nexport function Panel() {\n  const re = /[^a-z0-9]/g;\n  const math = '$$x$$';\n  return (\n    <div>\n      <span>hello</span>\n    </div>\n  );\n}\n```\n\n",
+      "All checks passed.",
+    ].join("");
+    const blocks = splitMarkdownBlocks(codingMessage);
+    expect(blocks).toEqual([
+      "## Component update\n\n",
+      "Updated the panel renderer:\n\n",
+      "```tsx\nexport function Panel() {\n  const re = /[^a-z0-9]/g;\n  const math = '$$x$$';\n  return (\n    <div>\n      <span>hello</span>\n    </div>\n  );\n}\n```\n\n",
+      "All checks passed.",
+    ]);
+    expect(blocks!.map(html).join("")).toBe(html(codingMessage));
+  });
+
+  it("matches full re-splitting across long streamed prefixes using the incremental checkpoint", () => {
+    const longStream = Array.from(
+      { length: 20 },
+      (_, index) =>
+        `## Block ${index}\n\nParagraph ${index} with details.\n\n\`\`\`tsx\n<div data-id="${index}">{x.replace(/[^a-z]/g, "")}</div>\n\`\`\`\n\n`,
+    ).join("");
+    // Stream in increments to exercise the incremental checkpoint cache.
+    for (let len = 100; len <= longStream.length; len += 97) {
+      const prefix = longStream.slice(0, len);
+      const streamed = splitMarkdownBlocks(prefix);
+      expect(streamed).not.toBeNull();
+      expect(streamed!.join("")).toBe(prefix);
+    }
+    const finalBlocks = splitMarkdownBlocks(longStream);
+    expect(finalBlocks).toHaveLength(60);
+    expect(finalBlocks!.map(html).join("")).toBe(html(longStream));
   });
 });

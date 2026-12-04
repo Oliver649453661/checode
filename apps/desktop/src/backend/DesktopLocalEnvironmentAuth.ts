@@ -70,17 +70,14 @@ export const make = Effect.gen(function* () {
   const pool = yield* DesktopBackendPool.DesktopBackendPool;
   const httpClient = yield* HttpClient.HttpClient;
   const mac = yield* Mac.Mac;
-  const tokenRef = yield* Ref.make(Option.none<string>());
+  const tokenRef = yield* Ref.make(
+    Option.none<{ readonly backendKey: string; readonly token: string }>(),
+  );
   const mutex = yield* Semaphore.make(1);
 
   const getBearerToken = mutex
     .withPermits(1)(
       Effect.gen(function* () {
-        const cached = yield* Ref.get(tokenRef);
-        if (Option.isSome(cached)) {
-          return cached.value;
-        }
-
         const instances = yield* pool.list;
         const primary = instances.find((instance) => instance.id === PRIMARY_LOCAL_ENVIRONMENT_ID);
         if (primary === undefined || !(yield* primary.waitForReady(Duration.infinity))) {
@@ -91,8 +88,13 @@ export const make = Effect.gen(function* () {
           return yield* new DesktopLocalEnvironmentAuthBackendNotConfiguredError();
         }
         const config = configOption.value;
-        // Secret-authenticated backends accept the current window token; the launch token may be stale.
         const secret = config.bootstrap.desktopBootstrapSecret;
+        const backendKey = `${config.httpBaseUrl.href}\0${secret ?? config.bootstrap.desktopBootstrapToken ?? ""}`;
+        const cached = yield* Ref.get(tokenRef);
+        if (Option.isSome(cached) && cached.value.backendKey === backendKey) {
+          return cached.value.token;
+        }
+        // Secret-authenticated backends accept the current window token; the launch token may be stale.
         const credential =
           secret === undefined
             ? config.bootstrap.desktopBootstrapToken
@@ -130,7 +132,7 @@ export const make = Effect.gen(function* () {
               : new DesktopLocalEnvironmentAuthSessionBootstrapError({ cause }),
           ),
         );
-        yield* Ref.set(tokenRef, Option.some(session.access_token));
+        yield* Ref.set(tokenRef, Option.some({ backendKey, token: session.access_token }));
         return session.access_token;
       }),
     )

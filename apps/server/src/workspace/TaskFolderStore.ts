@@ -8,6 +8,8 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
+import * as HostProcess from "@cheche/shared/HostProcess";
+import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
 
 /**
  * The record of each task folder. Reads live here so the services that only need to know where a
@@ -83,11 +85,34 @@ const make = Effect.gen(function* () {
     `,
   });
 
+  // Fallback on Windows when drive letter or directory casing differs from the stored row.
+  const findRowsCaseInsensitive = SqlSchema.findAll({
+    Request: Schema.Array(Schema.String),
+    Result: TaskFolderRow,
+    execute: (lowerCandidates) => sql`
+      SELECT ${selectColumns} FROM task_folders
+      WHERE lower(root) IN ${sql.in(lowerCandidates)} OR lower(real_root) IN ${sql.in(lowerCandidates)}
+      ORDER BY length(root) DESC
+      LIMIT 1
+    `,
+  });
+
   const listRows = SqlSchema.findAll({
     Request: Schema.Void,
     Result: TaskFolderRow,
     execute: () => sql`SELECT ${selectColumns} FROM task_folders ORDER BY root`,
   });
+
+  // Every send looks a folder up, so lookups use a reader instead of queuing behind event commits.
+  // A lookup that finds one of our writes queued keeps the writer, so it waits to see it. Relies on
+  // this store being the only writer of task_folders, outside transactions.
+  let pendingWrites = 0;
+  const writing = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => pendingWrites++),
+      () => effect,
+      () => Effect.sync(() => pendingWrites--),
+    );
 
   const encodeRepositories = Schema.encodeEffect(
     Schema.fromJsonString(Schema.Array(TaskFolderRepository)),
@@ -101,17 +126,26 @@ const make = Effect.gen(function* () {
     const candidates = [
       ...new Set([...ancestors(named), ...ancestors(yield* realLocation(named))]),
     ];
-    const rows = yield* findRows(candidates).pipe(Effect.mapError(failed));
+    const query = findRows(candidates);
+    let rows = yield* (pendingWrites === 0 ? NodeSqliteClient.readOnly(query) : query).pipe(
+      Effect.mapError(failed),
+    );
+    if (rows.length === 0 && (yield* HostProcess.Platform) === "win32") {
+      const lowerCandidates = [...new Set(candidates.map((candidate) => candidate.toLowerCase()))];
+      const ciQuery = findRowsCaseInsensitive(lowerCandidates);
+      rows = yield* (pendingWrites === 0 ? NodeSqliteClient.readOnly(ciQuery) : ciQuery).pipe(
+        Effect.mapError(failed),
+      );
+    }
     return rows[0] ?? null;
   });
 
-  const put: TaskFolderStore["Service"]["put"] = Effect.fn("TaskFolderStore.put")(function* (
-    taskFolder,
-  ) {
-    const repositories = yield* encodeRepositories(taskFolder.repositories);
-    const realRoot = yield* realLocation(taskFolder.root);
-    const createdAt = DateTime.formatIso(yield* DateTime.now);
-    yield* sql`
+  const put: TaskFolderStore["Service"]["put"] = Effect.fn("TaskFolderStore.put")(
+    function* (taskFolder) {
+      const repositories = yield* encodeRepositories(taskFolder.repositories);
+      const realRoot = yield* realLocation(taskFolder.root);
+      const createdAt = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
         INSERT INTO task_folders (
           root, real_root, project_id, project_root, anchor, project_path,
           project_is_worktree, repositories_json, created_at
@@ -126,7 +160,10 @@ const make = Effect.gen(function* () {
           project_is_worktree = excluded.project_is_worktree,
           repositories_json = excluded.repositories_json
       `;
-  }, Effect.mapError(failed));
+    },
+    Effect.mapError(failed),
+    writing,
+  );
 
   return TaskFolderStore.of({
     findContaining,
@@ -134,7 +171,7 @@ const make = Effect.gen(function* () {
     put,
     remove: Effect.fn("TaskFolderStore.remove")(function* (root) {
       yield* sql`DELETE FROM task_folders WHERE root = ${root}`.pipe(Effect.mapError(failed));
-    }),
+    }, writing),
   });
 });
 

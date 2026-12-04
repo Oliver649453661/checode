@@ -196,6 +196,16 @@ const parseJson = (json: string) => {
     return decodeJson(json);
   }
 };
+// Same result as encodeJson; only unserializable input pays for the schema's error.
+const stringifyJson = (value: unknown) => {
+  try {
+    const encoded = JSON.stringify(value);
+    if (encoded !== undefined) return Effect.succeed(encoded);
+  } catch {
+    // Fall through to schema encoding for structured error reporting.
+  }
+  return encodeJson(value);
+};
 
 function metadataForV2Event(event: OrchestrationV2DomainEvent): Record<string, unknown> {
   return {
@@ -467,7 +477,7 @@ const makeEventStore = Effect.gen(function* () {
                 : undefined;
           const promptKey = subagent === undefined ? undefined : `${event.type}:${subagent.id}`;
           const hint = promptKey === undefined ? undefined : promptHints.get(promptKey);
-          const payloadJson = yield* encodeJson(encoded.payload);
+          const payloadJson = yield* stringifyJson(encoded.payload);
           // Deduplicate repeated progress prompts via anchor rows; pruning keeps anchors that retained rows reference.
           const storedPayload =
             hint !== undefined && subagent !== undefined
@@ -517,7 +527,7 @@ const makeEventStore = Effect.gen(function* () {
               ${input.commandId ?? null},
               ${event.rawEventId === undefined ? "server" : "provider"},
               ${storedPayload},
-              ${yield* encodeJson(metadataForV2Event(event))},
+              ${yield* stringifyJson(metadataForV2Event(event))},
               2
             )
             RETURNING sequence${
@@ -538,10 +548,15 @@ const makeEventStore = Effect.gen(function* () {
               if (oldest !== undefined) promptHints.delete(oldest);
             }
           }
-          const header = yield* decodeV2StoredEventHeader({
-            sequence: rows[0]?.sequence,
-            commandId: input.commandId ?? null,
-          });
+          const sequence = row?.sequence;
+          const commandId = input.commandId ?? null;
+          const header =
+            typeof sequence === "number" && Number.isSafeInteger(sequence) && sequence >= 0
+              ? { sequence, commandId }
+              : yield* decodeV2StoredEventHeader({
+                  sequence,
+                  commandId,
+                });
           return {
             ...header,
             event,

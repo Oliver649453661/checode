@@ -332,11 +332,17 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
             Effect.ignore,
           ),
         ),
-        Effect.map(({ installation, driver }) =>
-          installation.changes.pipe(
-            Stream.tap((state) => syncManagedDriverAdvisories(driver, state)),
-          ),
-        ),
+        Effect.map(({ installation, driver }) => {
+          let lastAdvisoryKey: string | null = null;
+          return installation.changes.pipe(
+            Stream.tap((state) => {
+              const key = `${state.source ?? ""}\0${state.installedVersion ?? ""}\0${state.version ?? ""}`;
+              if (key === lastAdvisoryKey) return Effect.void;
+              lastAdvisoryKey = key;
+              return syncManagedDriverAdvisories(driver, state);
+            }),
+          );
+        }),
       ),
     );
 

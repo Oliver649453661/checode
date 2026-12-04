@@ -46,6 +46,8 @@ import {
 import { parseThreadKey, threadKey } from "./entities.ts";
 import {
   applyOrchestrationV2ProjectionEvent,
+  getProjectionArrayReplacementIndex,
+  linkProjectionArrayReplacement,
   restoreCachedProjectionVisibility,
 } from "./orchestrationV2Projection.ts";
 import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
@@ -273,7 +275,15 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       ? undefined
       : candidate;
   const owner = {};
-  if (resumeCache) resumeCache.owner = owner;
+  if (resumeCache) {
+    resumeCache.owner = owner;
+    // Register before the persist finalizer so LIFO scope close persists first, then releases ownership for LRU eviction.
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (resumeCache.owner === owner) resumeCache.owner = undefined;
+      }),
+    );
+  }
   const loaded =
     retained === undefined
       ? yield* cache.loadThread(environmentId, threadId).pipe(
@@ -657,12 +667,79 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     const result = yield* SubscriptionRef.modify(
       state,
       (current): readonly [EventApplyResult, EnvironmentThreadState] => {
+        const initialProjection = Option.getOrUndefined(current.data);
         let result: EventApplyResult = { _tag: "noop" };
+        let visibleReplaced: number | null | undefined;
+        let turnItemsReplaced: number | null | undefined;
+        let messagesReplaced: number | null | undefined;
+        const trackSingleIndex = <T>(
+          tracked: number | null | undefined,
+          before: ReadonlyArray<T>,
+          after: ReadonlyArray<T>,
+        ): number | null | undefined => {
+          if (before === after || tracked === null) return tracked;
+          const idx = getProjectionArrayReplacementIndex(before, after);
+          if (idx === undefined) return null;
+          if (tracked === undefined || tracked === idx) return idx;
+          return null;
+        };
         for (const item of fresh) {
+          const beforeProjection = Option.getOrUndefined(current.data);
           const [applied, next] = applyEvent(current, item);
           current = next;
+          if (fresh.length > 1 && beforeProjection !== undefined && Option.isSome(next.data)) {
+            const afterProjection = next.data.value;
+            visibleReplaced = trackSingleIndex(
+              visibleReplaced,
+              beforeProjection.visibleTurnItems,
+              afterProjection.visibleTurnItems,
+            );
+            turnItemsReplaced = trackSingleIndex(
+              turnItemsReplaced,
+              beforeProjection.turnItems,
+              afterProjection.turnItems,
+            );
+            messagesReplaced = trackSingleIndex(
+              messagesReplaced,
+              beforeProjection.messages,
+              afterProjection.messages,
+            );
+          }
           if (applied._tag !== "noop") result = applied;
           if (applied._tag === "delete") break;
+        }
+        if (fresh.length > 1 && initialProjection !== undefined && Option.isSome(current.data)) {
+          const finalProjection = current.data.value;
+          if (
+            typeof visibleReplaced === "number" &&
+            initialProjection.visibleTurnItems !== finalProjection.visibleTurnItems
+          ) {
+            linkProjectionArrayReplacement(
+              initialProjection.visibleTurnItems,
+              finalProjection.visibleTurnItems,
+              visibleReplaced,
+            );
+          }
+          if (
+            typeof turnItemsReplaced === "number" &&
+            initialProjection.turnItems !== finalProjection.turnItems
+          ) {
+            linkProjectionArrayReplacement(
+              initialProjection.turnItems,
+              finalProjection.turnItems,
+              turnItemsReplaced,
+            );
+          }
+          if (
+            typeof messagesReplaced === "number" &&
+            initialProjection.messages !== finalProjection.messages
+          ) {
+            linkProjectionArrayReplacement(
+              initialProjection.messages,
+              finalProjection.messages,
+              messagesReplaced,
+            );
+          }
         }
         // A batch that changed nothing keeps its state object, so readers do not re-render.
         return [result, result._tag === "noop" ? current : { ...current, sequence }];

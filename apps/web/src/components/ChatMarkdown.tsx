@@ -833,7 +833,7 @@ function useChatMarkdownState(
   // Keyed by the file links found, not the text, so streamed text that adds none keeps the
   // renderer context, and every block reading it, unchanged.
   // A template literal marks the key as a string, so the compiler memoizes the maps on its value.
-  const fileLinksKey = `${fileLinkSourcesKey(text, cwd, imageBaseDir, isStreaming ? (streamingBlocks ?? splitMarkdownBlocks(text) ?? [text]) : null)}`;
+  const fileLinksKey = `${fileLinkSourcesKey(text, cwd, imageBaseDir, streamingBlocks ?? (isStreaming ? (splitMarkdownBlocks(text) ?? [text]) : null))}`;
   const { markdownFileLinkMetaByHref, inlineCodeFileLinkMetaByText, fileLinkParentSuffixByPath } =
     resolveFileLinkSources(fileLinksKey, cwd, imageBaseDir);
   const resolveThreadPullRequest = (
@@ -2228,10 +2228,27 @@ function ChatMarkdown({
   useEffect(() => {
     if (isStreaming && streamingId !== undefined) rememberShownStreamingId(streamingId);
   }, [isStreaming, streamingId]);
+  // Latch split-block rendering for messages that streamed so finishing a stream does not unmount
+  // prior blocks, drop user text selection, reset code-block toggles, or stall on a full re-parse.
+  const [streamSplitLatch, setStreamSplitLatch] = useState<{
+    readonly streamingId: string | undefined;
+    readonly latched: boolean;
+  }>(() => ({ streamingId, latched: props.isStreaming === true }));
+  let keepStreamSplit = streamSplitLatch.latched;
+  if (streamSplitLatch.streamingId !== streamingId) {
+    keepStreamSplit = props.isStreaming === true;
+    setStreamSplitLatch({ streamingId, latched: keepStreamSplit });
+  } else if (props.isStreaming === true && !streamSplitLatch.latched) {
+    keepStreamSplit = true;
+    setStreamSplitLatch({ streamingId, latched: true });
+  }
   // Streaming re-renders only the last block; offsets for task edits, and extensions that read
   // the whole message, need the whole text.
   const streamingBlocks =
-    props.isStreaming === true && !inline && extensions === NO_EXTENSIONS && !props.onTaskListChange
+    (props.isStreaming === true || keepStreamSplit) &&
+    !inline &&
+    extensions === NO_EXTENSIONS &&
+    !props.onTaskListChange
       ? (splitMarkdownBlocks(text) ?? [text])
       : null;
   const { componentState, handleCopy, markdownRef, localMediaPreview, closeLocalMediaPreview } =

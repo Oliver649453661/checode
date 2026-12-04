@@ -828,33 +828,40 @@ export const make = Effect.gen(function* () {
   });
 
   const sharedInputs = Effect.gen(function* () {
-    const bootstrapSecret = yield* getOrCreateBootstrapSecret;
+    const [bootstrapSecret, observabilitySettings, resolvedHostScope] = yield* Effect.all(
+      [
+        getOrCreateBootstrapSecret,
+        readBackendObservabilitySettings.pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+        ),
+        hostScope,
+      ],
+      { concurrency: "unbounded" },
+    );
     const bootstrapToken = yield* currentDesktopBootstrapToken(
       bootstrapSecret,
       yield* Clock.currentTimeMillis,
     ).pipe(Effect.provideService(Mac.Mac, mac));
-    const observabilitySettings = yield* readBackendObservabilitySettings.pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
-    );
     return {
       bootstrapToken,
       bootstrapSecret,
       observabilitySettings,
-      hostScope: yield* hostScope,
+      hostScope: resolvedHostScope,
     } satisfies SharedBootstrapInput;
   });
 
   const buildWslPrimaryConfig = Effect.gen(function* () {
-    const backendExposure = yield* serverExposure.backendConfig;
-    const persistedSettings = yield* settings.get;
-    const shared = yield* sharedInputs;
+    const [backendExposure, persistedSettings, shared, readiness] = yield* Effect.all(
+      [serverExposure.backendConfig, settings.get, sharedInputs, makeLaunchReadiness],
+      { concurrency: "unbounded" },
+    );
     yield* wslEnvironment.preWarm(persistedSettings.wslDistro);
     return yield* resolveWslStartConfig({
       ...shared,
       port: backendExposure.port,
       distro: persistedSettings.wslDistro,
-      readiness: yield* makeLaunchReadiness,
+      readiness,
     }).pipe(
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
       Effect.provideService(DesktopWslEnvironment.DesktopWslEnvironment, wslEnvironment),
@@ -864,22 +871,29 @@ export const make = Effect.gen(function* () {
   });
 
   const buildWindowsPrimaryConfig = Effect.gen(function* () {
-    const shared = yield* sharedInputs;
-    const resourceMonitorPath = yield* resolveResourceMonitorPath().pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
-    );
-    const cliPath = yield* DesktopCliShim.install.pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
-    );
-    const shellEnvironmentPrepared = yield* shellEnvironment.installIntoProcess;
+    const [shared, resourceMonitorPath, cliPath, shellEnvironmentPrepared, desktopAppUpdate] =
+      yield* Effect.all(
+        [
+          sharedInputs,
+          resolveResourceMonitorPath().pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+          ),
+          DesktopCliShim.install.pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+          ),
+          shellEnvironment.installIntoProcess,
+          Ref.get(desktopState.canInstallUpdates),
+        ],
+        { concurrency: "unbounded" },
+      );
     return yield* resolvePrimaryStartConfig({
       ...shared,
       resourceMonitorPath,
       cliPath,
       shellEnvironmentPrepared,
-      desktopAppUpdate: yield* Ref.get(desktopState.canInstallUpdates),
+      desktopAppUpdate,
     }).pipe(
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
       Effect.provideService(DesktopServerExposure.DesktopServerExposure, serverExposure),

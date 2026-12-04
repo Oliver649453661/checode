@@ -48,7 +48,14 @@ describe("agy usage --json", () => {
         Effect.gen(function* () {
           if (!ChildProcess.isStandardCommand(command))
             return yield* Effect.die("unexpected pipeline");
-          expect(command.args).toEqual(["usage", "--json"]);
+          const homeDir = command.options.env?.HOME;
+          expect(typeof homeDir).toBe("string");
+          expect(command.args).toEqual([
+            "--log-file",
+            path.join(typeof homeDir === "string" ? homeDir : "", "usage.log"),
+            "usage",
+            "--json",
+          ]);
           expect(command.options.env).toMatchObject({
             HTTPS_PROXY: "http://127.0.0.1:7897",
             AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",

@@ -706,7 +706,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     runningRunId,
     expandedRunIds: visibleExpandedRunIds,
     expandedAttemptIds: visibleExpandedAttemptIds,
-    expandedWorkGroupIds,
+    expandedWorkGroupIds: paintedExpandedWorkGroupIds,
     isWorking,
     runlessWorkActive,
     activeTurnStartedAt,
@@ -962,16 +962,45 @@ const ConversationTimeline = memo(function ConversationTimeline({
     readonly data: unknown;
     readonly threadKey: string;
     readonly position: Parameters<typeof rememberTimelinePosition>[1];
+    readonly measuredAnchor: boolean;
   } | null>(null);
   const rememberPosition = (followingEnd: boolean) => {
     const state = listRef.current?.getState?.();
     if (restoringThreadPosition || state?.data !== rows) return;
     const isAtEnd = resolveTimelineIsAtEnd(state);
+    if (isAtEnd === undefined) return isAtEnd;
+    const element = listRef.current?.getScrollableNode();
+    // While actively pinned to the live tail during streaming, avoid synchronous getBoundingClientRect
+    // reflows on every height-driven scroll tick; measure lazily if follow is released.
+    if (followingEnd && isAtEnd && element && state.data.length > 0) {
+      const tailRow = rows[rows.length - 1];
+      if (tailRow) {
+        const tailPosition = {
+          rowId: tailRow.id,
+          offsetWithinRow: 0,
+          scrollOffset: element.scrollTop,
+          atEnd: true,
+          disclosures: {
+            runs: paintedExpandedRunIds,
+            workGroups: paintedExpandedWorkGroupIds,
+            attempts: paintedExpandedAttemptIds,
+            workGroupState: workGroupViewState,
+          },
+        };
+        lastRememberedRef.current = {
+          data: rows,
+          threadKey: listIdentityKey,
+          position: tailPosition,
+          measuredAnchor: false,
+        };
+        rememberTimelinePosition(listIdentityKey, tailPosition, true);
+        return isAtEnd;
+      }
+    }
     const position = state.data.length ? resolveWorkGroupScrollAnchor(state) : undefined;
-    if (position && isAtEnd !== undefined) {
+    if (position) {
       const index = state.indexByKey(position.rowId);
       const row = index === undefined ? undefined : state.elementAtIndex(index);
-      const element = listRef.current?.getScrollableNode();
       if (row && element) {
         const measured = {
           ...position,
@@ -985,7 +1014,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
             workGroupState: workGroupViewState,
           },
         };
-        lastRememberedRef.current = { data: rows, threadKey: listIdentityKey, position: measured };
+        lastRememberedRef.current = {
+          data: rows,
+          threadKey: listIdentityKey,
+          position: measured,
+          measuredAnchor: true,
+        };
         rememberTimelinePosition(listIdentityKey, measured, followingEnd);
       }
     }
@@ -995,9 +1029,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
   // remembered as following.
   const rememberReleasedPosition = () => {
     const last = lastRememberedRef.current;
-    if (last && listRef.current?.getState().data === last.data) {
-      rememberTimelinePosition(last.threadKey, last.position, false);
+    if (!last || listRef.current?.getState().data !== last.data) return;
+    if (!last.measuredAnchor) {
+      rememberPosition(false);
+      return;
     }
+    rememberTimelinePosition(last.threadKey, last.position, false);
   };
 
   const handleScroll = () => {

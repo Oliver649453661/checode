@@ -108,32 +108,37 @@ export const layer = Layer.sync(ProviderInstallationGate, () => {
     effect: Effect.Effect<A, E, R>,
   ) {
     const instanceGates = yield* Effect.forEach(Array.from(new Set(instanceIds)).sort(), gateFor);
-    return yield* Effect.acquireUseRelease(
-      Effect.sync(() => {
-        if (instanceGates.some((gate) => gate.inFlight > 0 || gate.updating > 0)) {
-          return false;
-        }
-        for (const gate of instanceGates) gate.updating += 1;
-        return true;
-      }),
-      (claimed) => {
-        if (!claimed) return Effect.succeed(Option.none<A>());
-        const drained = instanceGates.reduceRight(
-          (inner, gate) => gate.room.withPermits(ROOM_PERMITS)(inner),
-          effect.pipe(Effect.asSome),
-        );
-        return instanceGates.reduceRight(
-          (inner, gate) => gate.turnstile.withPermits(1)(inner),
-          drained,
-        );
-      },
-      (claimed) =>
-        claimed
-          ? Effect.sync(() => {
+    const acquireRooms = (index: number): Effect.Effect<Option.Option<A>, E, R> => {
+      if (index >= instanceGates.length) {
+        return Effect.acquireUseRelease(
+          Effect.sync(() => {
+            for (const gate of instanceGates) gate.updating += 1;
+          }),
+          () => effect.pipe(Effect.asSome),
+          () =>
+            Effect.sync(() => {
               for (const gate of instanceGates) gate.updating = Math.max(0, gate.updating - 1);
-            })
-          : Effect.void,
-    );
+            }),
+        );
+      }
+      return instanceGates[index]!.room.withPermitsIfAvailable(ROOM_PERMITS)(
+        acquireRooms(index + 1),
+      ).pipe(Effect.map(Option.flatten));
+    };
+    const acquireTurnstiles = (index: number): Effect.Effect<Option.Option<A>, E, R> => {
+      if (index >= instanceGates.length) {
+        return acquireRooms(0);
+      }
+      return instanceGates[index]!.turnstile.withPermitsIfAvailable(1)(
+        acquireTurnstiles(index + 1),
+      ).pipe(Effect.map(Option.flatten));
+    };
+    return yield* Effect.suspend(() => {
+      if (instanceGates.some((gate) => gate.inFlight > 0 || gate.updating > 0)) {
+        return Effect.succeed(Option.none<A>());
+      }
+      return acquireTurnstiles(0);
+    });
   });
 
   const isIdle = (instanceIds: ReadonlyArray<ProviderInstanceId>) =>

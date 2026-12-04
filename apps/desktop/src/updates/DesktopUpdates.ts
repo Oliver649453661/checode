@@ -441,26 +441,29 @@ export const make = Effect.gen(function* () {
   // Serialize writes and publishes against subscription so snapshots cannot overlap the first change.
   const stateMutex = yield* Semaphore.make(1);
 
-  const emitState = Ref.get(updateStateRef).pipe(
-    Effect.flatMap((state) => electronWindow.sendAll(IpcChannels.UPDATE_STATE_CHANNEL, state)),
-  );
+  const emitSnapshot = (state: DesktopUpdateState) =>
+    electronWindow.sendAll(IpcChannels.UPDATE_STATE_CHANNEL, state);
+
+  const emitState = Ref.get(updateStateRef).pipe(Effect.flatMap(emitSnapshot));
 
   const setState = (state: DesktopUpdateState): Effect.Effect<void> =>
     stateMutex
       .withPermits(1)(
         Ref.set(updateStateRef, state).pipe(Effect.andThen(PubSub.publish(stateChanges, state))),
       )
-      .pipe(Effect.andThen(emitState));
+      .pipe(Effect.andThen(emitSnapshot(state)));
 
   const updateState = (
     f: (state: DesktopUpdateState) => DesktopUpdateState,
   ): Effect.Effect<DesktopUpdateState> =>
-    Ref.get(updateStateRef).pipe(
-      Effect.flatMap((state) => {
-        const nextState = f(state);
-        return setState(nextState).pipe(Effect.as(nextState));
-      }),
-    );
+    stateMutex
+      .withPermits(1)(
+        Ref.modify(updateStateRef, (state) => {
+          const nextState = f(state);
+          return [nextState, nextState] as const;
+        }).pipe(Effect.tap((nextState) => PubSub.publish(stateChanges, nextState))),
+      )
+      .pipe(Effect.tap(emitSnapshot));
 
   const readAppUpdateYml = fileSystem.readFileString(environment.appUpdateYmlPath, "utf-8").pipe(
     Effect.option,
