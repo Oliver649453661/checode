@@ -19,6 +19,12 @@ import {
 export interface ProcessRunInput {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
+  /**
+   * Run this raw command line through `command` as the shell executable instead of resolving and
+   * spawning `command` with `args`. On Windows `cmd.exe`, Node enables verbatim arguments so inner
+   * double quotes are not rewritten to `\"`.
+   */
+  readonly shellCommand?: string | undefined;
   readonly cwd?: string | undefined;
   readonly spawnCwd?: string | undefined;
   readonly timeout?: Duration.Input | undefined;
@@ -274,11 +280,18 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
   const outputMode = input.outputMode ?? "error";
   const truncatedMarker = input.truncatedMarker ?? "";
   const extendEnv = input.env !== undefined;
-  const spawnCommand = yield* resolveSpawnCommand(
-    input.command,
-    input.args,
-    input.env === undefined ? {} : { env: input.env, extendEnv },
-  );
+  const spawnCommand =
+    input.shellCommand !== undefined
+      ? {
+          command: input.shellCommand,
+          args: [] as ReadonlyArray<string>,
+          shell: input.command as boolean | string,
+        }
+      : yield* resolveSpawnCommand(
+          input.command,
+          input.args,
+          input.env === undefined ? {} : { env: input.env, extendEnv },
+        );
 
   const toSpawnError = (cause: unknown) =>
     new ProcessSpawnError({
@@ -286,9 +299,9 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
       argumentCount: input.args.length,
       cwd: input.cwd,
       spawnCwd: input.spawnCwd,
-      resolvedCommand: spawnCommand.command,
+      resolvedCommand: input.shellCommand !== undefined ? input.command : spawnCommand.command,
       resolvedArgumentCount: spawnCommand.args.length,
-      shell: spawnCommand.shell,
+      shell: Boolean(spawnCommand.shell),
       cause,
     });
 

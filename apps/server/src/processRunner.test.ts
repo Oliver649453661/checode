@@ -19,6 +19,7 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { SpawnExecutableResolution } from "@cheche/shared/shell";
+import { windowsSystem32Path } from "@cheche/shared/windowsSystem";
 
 import * as ProcessLauncher from "./process/ProcessLauncher.ts";
 import * as ProcessRunner from "./processRunner.ts";
@@ -128,6 +129,48 @@ describe("runProcess", () => {
       }),
     );
   });
+
+  it.effect(
+    "passes shellCommand verbatim to the specified shell without resolving it on PATH",
+    () => {
+      const spawner = makeSpawner((command) =>
+        Effect.sync(() => {
+          expect(command.command).toBe('echo "%VAR%" && echo "ok"');
+          expect(command.args).toEqual([]);
+          expect(command.options.shell).toBe("C:\\Windows\\System32\\cmd.exe");
+          return makeHandle({ stdout: "ok\n" });
+        }),
+      );
+
+      return runWith(spawner)({
+        command: "C:\\Windows\\System32\\cmd.exe",
+        args: [],
+        shellCommand: 'echo "%VAR%" && echo "ok"',
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.map((result) => {
+          expect(result.stdout).toBe("ok\n");
+        }),
+      );
+    },
+  );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() !== "win32")(
+    "runs Windows cmd.exe shellCommand verbatim without escaping inner double quotes",
+    () =>
+      Effect.gen(function* () {
+        const runner = yield* ProcessRunner.ProcessRunner;
+        const hostEnvironment = yield* HostProcess.Environment;
+        const result = yield* runner.run({
+          command: windowsSystem32Path(hostEnvironment, "cmd.exe"),
+          args: [],
+          shellCommand: `"${process.execPath}" -e "process.stdout.write(process.env.CHE_TEST_QUOTE)"`,
+          env: { ...hostEnvironment, CHE_TEST_QUOTE: "quoted value" },
+        });
+        expect(result.code).toBe(0);
+        expect(result.stdout).toBe("quoted value");
+      }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer)))),
+  );
 
   it.effect("types spawn failures that the platform spawner throws synchronously", () =>
     Effect.gen(function* () {

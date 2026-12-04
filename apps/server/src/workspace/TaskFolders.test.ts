@@ -33,6 +33,19 @@ import {
 
 const threadId = ThreadId.make("thread:task-folders");
 
+/** Cross-platform shell command that runs a small Node snippet under either `sh -c` or `cmd.exe`. */
+const nodeLayoutCommand = (body: string) => {
+  const source = [
+    'const fs = require("node:fs");',
+    'const path = require("node:path");',
+    'const { execFileSync } = require("node:child_process");',
+    "const env = process.env;",
+    'const git = (...args) => execFileSync("git", args, { stdio: "pipe" });',
+    body,
+  ].join("\n");
+  return `"${process.execPath}" -e "Function('require',Buffer.from('${Buffer.from(source, "utf8").toString("base64")}','base64').toString())(require)"`;
+};
+
 const layerFor = (state: TaskFoldersTestState, policy?: ManagedPolicyDocument) =>
   layerTaskFoldersWithGit(state, policy).pipe(
     Layer.provideMerge(
@@ -475,10 +488,21 @@ it.live("adopts the checkouts a project's own layout command makes, and runs its
         JSON.stringify({
           worktreeLayout: {
             // A plain project's folder is no worktree, even when the command leaves a `.git` there.
-            create: `mkdir -p "$Che_WORKTREE_PROJECT_PATH/cache" && git init -q "$Che_WORKTREE_PROJECT_PATH" && printf %s "$Che_WORKTREE_REPOSITORIES" > "$Che_WORKTREE_PROJECT_PATH/chosen" && git -C "$Che_PROJECT_ROOT/${apiName}" worktree add -q -b "$Che_WORKTREE_BRANCH" "$Che_WORKTREE_PROJECT_PATH/${apiName}" "$Che_WORKTREE_BASE"`,
+            create: nodeLayoutCommand(`
+              const projectPath = env.Che_WORKTREE_PROJECT_PATH;
+              const apiName = ${JSON.stringify(apiName)};
+              fs.mkdirSync(path.join(projectPath, "cache"), { recursive: true });
+              git("init", "-q", projectPath);
+              fs.writeFileSync(path.join(projectPath, "chosen"), env.Che_WORKTREE_REPOSITORIES);
+              git("-C", path.join(env.Che_PROJECT_ROOT, apiName), "worktree", "add", "-q", "-b", env.Che_WORKTREE_BRANCH, path.join(projectPath, apiName), env.Che_WORKTREE_BASE);
+            `),
             // Cleanup never deletes files that exist only here, so the teardown clears its own.
-            remove:
-              'touch "$Che_PROJECT_ROOT/torn-down" && rm -rf "$Che_WORKTREE_PROJECT_PATH/cache" "$Che_WORKTREE_PROJECT_PATH/chosen" "$Che_WORKTREE_PROJECT_PATH/.git"',
+            remove: nodeLayoutCommand(`
+              fs.writeFileSync(path.join(env.Che_PROJECT_ROOT, "torn-down"), "");
+              for (const entry of ["cache", "chosen", ".git"]) {
+                fs.rmSync(path.join(env.Che_WORKTREE_PROJECT_PATH, entry), { recursive: true, force: true });
+              }
+            `),
           },
         }),
       );
@@ -531,8 +555,14 @@ it.live("keeps a checkout that gained work while its folder's remove command wai
         path.join(shop, "che.json"),
         JSON.stringify({
           worktreeLayout: {
-            create: `mkdir -p "$Che_WORKTREE_PROJECT_PATH" && git -C "$Che_PROJECT_ROOT/api" worktree add -q -b "$Che_WORKTREE_BRANCH" "$Che_WORKTREE_PROJECT_PATH/api"`,
-            remove: `echo "$Che_WORKTREE_ROOT" >> "${ran}"; rm -f "$Che_WORKTREE_PROJECT_PATH/api/draft.txt"`,
+            create: nodeLayoutCommand(`
+              fs.mkdirSync(env.Che_WORKTREE_PROJECT_PATH, { recursive: true });
+              git("-C", path.join(env.Che_PROJECT_ROOT, "api"), "worktree", "add", "-q", "-b", env.Che_WORKTREE_BRANCH, path.join(env.Che_WORKTREE_PROJECT_PATH, "api"));
+            `),
+            remove: nodeLayoutCommand(`
+              fs.appendFileSync(${JSON.stringify(ran)}, env.Che_WORKTREE_ROOT + "\\n");
+              fs.rmSync(path.join(env.Che_WORKTREE_PROJECT_PATH, "api", "draft.txt"), { force: true });
+            `),
           },
         }),
       );
@@ -601,8 +631,12 @@ it.live("leaves a project's layout commands out for a request that may not run t
         path.join(shop, "che.json"),
         JSON.stringify({
           worktreeLayout: {
-            create: `echo create >> "${ran}" && mkdir -p "$Che_WORKTREE_PROJECT_PATH" && git -C "$Che_PROJECT_ROOT/api" worktree add -q -b "$Che_WORKTREE_BRANCH" "$Che_WORKTREE_PROJECT_PATH/api"`,
-            remove: `echo remove >> "${ran}"`,
+            create: nodeLayoutCommand(`
+              fs.appendFileSync(${JSON.stringify(ran)}, "create\\n");
+              fs.mkdirSync(env.Che_WORKTREE_PROJECT_PATH, { recursive: true });
+              git("-C", path.join(env.Che_PROJECT_ROOT, "api"), "worktree", "add", "-q", "-b", env.Che_WORKTREE_BRANCH, path.join(env.Che_WORKTREE_PROJECT_PATH, "api"));
+            `),
+            remove: nodeLayoutCommand(`fs.appendFileSync(${JSON.stringify(ran)}, "remove\\n");`),
           },
         }),
       );
@@ -680,26 +714,40 @@ it.live(
         });
 
         yield* attempt(
-          'mkdir -p "$Che_WORKTREE_PROJECT_PATH" && git -C "$Che_PROJECT_ROOT/api" worktree add -q -b "$Che_WORKTREE_BRANCH" "$Che_WORKTREE_PROJECT_PATH/api" && exit 1',
+          nodeLayoutCommand(`
+            fs.mkdirSync(env.Che_WORKTREE_PROJECT_PATH, { recursive: true });
+            git("-C", path.join(env.Che_PROJECT_ROOT, "api"), "worktree", "add", "-q", "-b", env.Che_WORKTREE_BRANCH, path.join(env.Che_WORKTREE_PROJECT_PATH, "api"));
+            process.exit(1);
+          `),
         );
         assert.equal(yield* worktreeCount(api), 1);
 
         // A clone has no worktree registration to remove, and no thread branch to rename.
         const refused = yield* attempt(
-          'mkdir -p "$Che_WORKTREE_PROJECT_PATH" && git clone -q "$Che_PROJECT_ROOT/api" "$Che_WORKTREE_PROJECT_PATH/api"',
+          nodeLayoutCommand(`
+            fs.mkdirSync(env.Che_WORKTREE_PROJECT_PATH, { recursive: true });
+            git("clone", "-q", path.join(env.Che_PROJECT_ROOT, "api"), path.join(env.Che_WORKTREE_PROJECT_PATH, "api"));
+          `),
         );
         assert.include(refused.detail, "is not a Git worktree of");
 
         // The refused checkout's folder is deleted, so its registration must go too.
         const wrongBranch = yield* attempt(
-          'mkdir -p "$Che_WORKTREE_PROJECT_PATH" && git -C "$Che_PROJECT_ROOT/api" worktree add -q -b other "$Che_WORKTREE_PROJECT_PATH/api"',
+          nodeLayoutCommand(`
+            fs.mkdirSync(env.Che_WORKTREE_PROJECT_PATH, { recursive: true });
+            git("-C", path.join(env.Che_PROJECT_ROOT, "api"), "worktree", "add", "-q", "-b", "other", path.join(env.Che_WORKTREE_PROJECT_PATH, "api"));
+          `),
         );
         assert.include(wrongBranch.detail, "is not on the branch feature");
         assert.equal(yield* worktreeCount(api), 1);
 
         // A branch that was there before the command checked it out outlives the rollback.
         yield* attempt(
-          'mkdir -p "$Che_WORKTREE_PROJECT_PATH" && git -C "$Che_PROJECT_ROOT/web" worktree add -q "$Che_WORKTREE_PROJECT_PATH/web" "$Che_WORKTREE_BRANCH" && exit 1',
+          nodeLayoutCommand(`
+            fs.mkdirSync(env.Che_WORKTREE_PROJECT_PATH, { recursive: true });
+            git("-C", path.join(env.Che_PROJECT_ROOT, "web"), "worktree", "add", "-q", path.join(env.Che_WORKTREE_PROJECT_PATH, "web"), env.Che_WORKTREE_BRANCH);
+            process.exit(1);
+          `),
         );
         assert.equal(yield* worktreeCount(web), 1);
         assert.deepEqual((yield* run(web, "branch", "--format=%(refname:short)")).split("\n"), [
@@ -724,8 +772,14 @@ it.live.each([{ linked: false }, { linked: true }])(
           path.join(mono, "che.json"),
           JSON.stringify({
             worktreeLayout: {
-              create:
-                '(git worktree add -q "$Che_WORKTREE_PROJECT_PATH" "$Che_WORKTREE_BRANCH" 2>/dev/null || git worktree add -q -b "$Che_WORKTREE_BRANCH" "$Che_WORKTREE_PROJECT_PATH") && touch "$Che_WORKTREE_PROJECT_PATH/prepared"',
+              create: nodeLayoutCommand(`
+                try {
+                  git("worktree", "add", "-q", env.Che_WORKTREE_PROJECT_PATH, env.Che_WORKTREE_BRANCH);
+                } catch {
+                  git("worktree", "add", "-q", "-b", env.Che_WORKTREE_BRANCH, env.Che_WORKTREE_PROJECT_PATH);
+                }
+                fs.writeFileSync(path.join(env.Che_WORKTREE_PROJECT_PATH, "prepared"), "");
+              `),
             },
           }),
         );
@@ -786,7 +840,9 @@ it.live("adopts a layout command's worktree in a reftable repository", (ctx) =>
         path.join(mono, "che.json"),
         JSON.stringify({
           worktreeLayout: {
-            create: 'git worktree add -q -b "$Che_WORKTREE_BRANCH" "$Che_WORKTREE_PROJECT_PATH"',
+            create: nodeLayoutCommand(
+              `git("worktree", "add", "-q", "-b", env.Che_WORKTREE_BRANCH, env.Che_WORKTREE_PROJECT_PATH);`,
+            ),
           },
         }),
       );
@@ -1316,8 +1372,17 @@ const layoutProject = Effect.gen(function* () {
       JSON.stringify({
         worktreeLayout: {
           // Restore runs it again, when the branch is already there.
-          create: `touch "${path.join(tmp, create)}" && (git worktree add -q "$Che_WORKTREE_PROJECT_PATH" "$Che_WORKTREE_BRANCH" 2>/dev/null || git worktree add -q -b "$Che_WORKTREE_BRANCH" "$Che_WORKTREE_PROJECT_PATH")`,
-          remove: `touch "${path.join(tmp, remove)}"`,
+          create: nodeLayoutCommand(`
+            fs.writeFileSync(${JSON.stringify(path.join(tmp, create))}, "");
+            try {
+              git("worktree", "add", "-q", env.Che_WORKTREE_PROJECT_PATH, env.Che_WORKTREE_BRANCH);
+            } catch {
+              git("worktree", "add", "-q", "-b", env.Che_WORKTREE_BRANCH, env.Che_WORKTREE_PROJECT_PATH);
+            }
+          `),
+          remove: nodeLayoutCommand(
+            `fs.writeFileSync(${JSON.stringify(path.join(tmp, remove))}, "");`,
+          ),
         },
       }),
     );
@@ -1579,7 +1644,10 @@ it.live(
           path.join(project, "che.json"),
           JSON.stringify({
             worktreeLayout: {
-              create: `[ "$Che_WORKTREE_BRANCH" = one ] && git worktree add -q -b one "$Che_WORKTREE_PROJECT_PATH"`,
+              create: nodeLayoutCommand(`
+                if (env.Che_WORKTREE_BRANCH !== "one") process.exit(1);
+                git("worktree", "add", "-q", "-b", "one", env.Che_WORKTREE_PROJECT_PATH);
+              `),
             },
           }),
         );

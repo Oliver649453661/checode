@@ -212,7 +212,15 @@ const handoffFrom = <A, E>(
           path.join(project, "che.json"),
           JSON.stringify({
             worktreeLayout: {
-              create: `touch "${marker}" && git worktree add -q -b "$Che_WORKTREE_BRANCH" "$Che_WORKTREE_PROJECT_PATH"`,
+              create: `"${process.execPath}" -e "Function('require',Buffer.from('${Buffer.from(
+                [
+                  'const fs = require("node:fs");',
+                  'const { execFileSync } = require("node:child_process");',
+                  `fs.writeFileSync(${JSON.stringify(marker)}, "");`,
+                  'execFileSync("git", ["worktree", "add", "-q", "-b", process.env.Che_WORKTREE_BRANCH, process.env.Che_WORKTREE_PROJECT_PATH], { stdio: "pipe" });',
+                ].join("\n"),
+                "utf8",
+              ).toString("base64")}','base64').toString())(require)"`,
             },
           }),
         )
