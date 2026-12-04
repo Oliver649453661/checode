@@ -5,12 +5,7 @@ const path = require("node:path");
 
 const root = path.resolve(__dirname, "../..");
 
-const INERT = [
-  /^docs\//,
-  /^\.(agents|cursor|vscode|devcontainer|macroscope|repos)\//,
-  /^[^/]+\.md$/,
-  /^LICENSE$/,
-];
+const INERT = [/^docs\//, /^\.(vscode|repos)\//, /^[^/]+\.md$/, /^LICENSE$/];
 
 // Shared test setup and vendored mobile dependencies affect every package.
 const RUNS_EVERYTHING = [
@@ -34,8 +29,6 @@ const RUST = /^native\/(resource-monitor|kde-snap-shot|hyprland-snap-shot)\//;
 
 // These tests read other packages without declaring dependencies.
 const TEST_ONLY_DEPS = {
-  // Evals import the server's source to test its real model-facing text.
-  "@cheche/evals": ["che"],
   "@cheche/provider-pi": ["@cheche/client-runtime"],
   "@cheche/scripts": [
     "@cheche/desktop",
@@ -49,7 +42,7 @@ const TEST_ONLY_DEPS = {
 const BUILD_ONLY_DEPS = { che: ["@cheche/web"] };
 
 const MOBILE_NATIVE =
-  /^apps\/mobile\/.*\.(swift|kt|kts)$|^apps\/mobile\/(\.swiftlint\.yml|detekt\.yml|\.editorconfig|Brewfile)$|^scripts\/mobile\/native-static-check\.ts$|^package\.json$|^\.github\/workflows\/ci\.yml$|^\.github\/scripts\/ci-changes\.cjs$|^\.github\/actions\/ci-changes\//;
+  /^apps\/mobile\/.*\.(swift|kt|kts)$|^apps\/mobile\/(\.swiftlint\.yml|detekt\.yml|\.editorconfig|Brewfile)$|^scripts\/mobile\/native-static-check\.ts$|^package\.json$|^scripts\/lib\/ci-changes\.cjs$/;
 
 // Startup, migration, settlement, and sidebar paths that decide whether an upgraded user's
 // threads show after launch. Build runs scripts/smoke-desktop-app.ts for them, so they do not

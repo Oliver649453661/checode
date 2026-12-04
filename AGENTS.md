@@ -28,7 +28,6 @@ CheCode (`@cheche/*`) is an independent, MIT-licensed full-stack control plane f
 - `apps/web` — React 19 + Vite UI shared by browser and Electron desktop.
 - `apps/desktop` — Electron main/preload shell, native window/tray integration, WSL bridge, and NSIS/DMG/Linux packaging (`apps/desktop/resources/installer.nsh`).
 - `apps/mobile` — Expo / React Native iOS & Android client with native modules (`che-terminal`, `che-highlights`, `che-composer-editor`, `che-native-controls`).
-- `apps/marketing` — Static Astro site (`en` and `zh-Hans`).
 - `packages/contracts` — Effect `Schema` wire contracts and RPC permission scopes.
 - `packages/shared` — Subpath-exported runtime utilities (`DataHome`, `shell`, `relayJwt`, `themePalettes`).
 - `packages/client-runtime` — Shared DPoP/Clerk/direct connection supervisor and Atom state runtime.

@@ -12,7 +12,7 @@
 //   vp run check:changed --concurrency 1  run the steps one at a time
 //
 // Uncommitted and untracked files count. Affected packages come from
-// .github/scripts/ci-changes.cjs, the same mapping CI uses to gate its jobs.
+// scripts/lib/ci-changes.cjs, the same mapping CI uses to gate its jobs.
 // The steps run side by side within a budget derived from the machine's cores
 // and available memory, and each prints its output when it finishes. A step
 // running past the timeout is killed with its process group and reported as
@@ -38,7 +38,7 @@ import * as Stream from "effect/Stream";
 import { Argument, Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
+import { decide, readWorkspace } from "./lib/ci-changes.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
 
 const GiB = 1024 ** 3;

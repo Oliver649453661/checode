@@ -1,7 +1,6 @@
 # Security
 
-Report vulnerabilities to [security@checode.dev](mailto:security@checode.dev). The
-[security policy](.github/SECURITY.md) covers disclosure and safe harbor.
+Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/Oliver649453661/checode/security/advisories/new). Please avoid disclosing unpatched vulnerabilities in public issues or pull requests.
 
 The rest of this file is for agents and maintainers auditing CheCode or triaging
 reports. It defines who is trusted with what, which boundaries a real finding

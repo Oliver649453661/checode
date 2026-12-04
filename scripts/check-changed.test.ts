@@ -25,7 +25,7 @@ import {
   splitTests,
   type Step,
 } from "./check-changed.ts";
-import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
+import { decide, readWorkspace } from "./lib/ci-changes.cjs";
 
 const GiB = 1024 ** 3;
 
@@ -379,7 +379,7 @@ function launcherFixture() {
   for (const file of [
     "scripts/check-changed.ts",
     "scripts/check-changed-command.ts",
-    ".github/scripts/ci-changes.cjs",
+    "scripts/lib/ci-changes.cjs",
   ]) {
     write(file, NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", file), "utf8"));
   }

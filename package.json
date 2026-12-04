@@ -11,12 +11,10 @@
     "dev:share": "node scripts/dev-runner.ts dev --share",
     "dev:server": "node scripts/dev-runner.ts dev:server",
     "dev:web": "node scripts/dev-runner.ts dev:web",
-    "dev:marketing": "vp run --filter @cheche/marketing dev",
     "dev:desktop": "node scripts/dev-runner.ts dev:desktop",
     "migrate-dev-db": "node apps/server/scripts/migrate-dev-db.ts",
     "start": "vp run --filter che start",
     "start:desktop": "vp run --filter @cheche/desktop start",
-    "start:marketing": "vp run --filter @cheche/marketing preview",
     "start:mock-update-server": "node scripts/mock-update-server.ts",
     "screenshots:mobile": "node scripts/mobile/showcase.ts",
     "icons:export": "node scripts/export-brand-icons.ts",
@@ -25,7 +23,6 @@
     "licenses:sync": "node scripts/sync-third-party-license-notices.ts",
     "icons:export:android": "node scripts/export-android-icons.ts",
     "build": "vp run --filter './apps/*' build",
-    "build:marketing": "vp run --filter @cheche/marketing build",
     "build:desktop": "vp run --filter @cheche/desktop --filter che build",
     "build:desktop:bundle": "vp run --filter @cheche/desktop build:bundle",
     "build:resource-monitor": "cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml",
@@ -67,7 +64,6 @@
     "audit:independence": "node scripts/audit-independence.ts"
   },
   "devDependencies": {
-    "@coderabbitai/config": "1.2.0",
     "@effect/tsgo": "0.67.1",
     "@shadcn/lint": "0.1.5",
     "@types/node": "catalog:",

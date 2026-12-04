@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
-import { readWorkspace } from "../../.github/scripts/ci-changes.cjs";
+import { readWorkspace } from "../lib/ci-changes.cjs";
 import { releasePackageFiles } from "../lib/tagged-source-version.ts";
 
 const repoRoot = NodePath.resolve(
