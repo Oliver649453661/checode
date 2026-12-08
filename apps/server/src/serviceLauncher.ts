@@ -381,6 +381,7 @@ async function serviceLogPath(
 
 const DB_FILE_SUFFIXES = ["", "-wal", "-shm"] as const;
 const RESTORE_MARKER = ".restore-pending";
+const WAL_BESIDE_LINK_MARKER = ".wal-beside-link";
 
 const databaseBackupDir = (baseDir: string, updateId: string) =>
   NodePath.join(baseDir, "runtime", "db-backup", updateId);
@@ -485,6 +486,44 @@ const CLONED_BACKUP_HEADROOM_FRACTION = 0.1;
 // While the online backup holds its snapshot, the live WAL and its copy can each reach the server's 128 MiB gate.
 const ONLINE_BACKUP_WAL_HEADROOM_BYTES = 2 * 128 * 1024 ** 2;
 
+// Windows SQLite names the WAL after the filename its writer opened, even for a file symlink.
+async function resolveDatabaseJournal(dbPath: string) {
+  const resolved = await NodeFSP.realpath(dbPath);
+  // oxlint-disable-next-line checode/no-global-process-runtime -- The launcher follows the host SQLite VFS.
+  if (process.platform !== "win32" || !(await NodeFSP.lstat(dbPath)).isSymbolicLink()) {
+    return { path: resolved, besideLink: false };
+  }
+  const walSize = (base: string) =>
+    NodeFSP.stat(base + "-wal").then(
+      (stat) => stat.size,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return -1;
+        throw error;
+      },
+    );
+  const [atLink, atTarget] = await Promise.all([walSize(dbPath), walSize(resolved)]);
+  if (atLink > 0 && atTarget > 0) {
+    throw new Error("Both database paths have a WAL. Close the writers before updating.");
+  }
+  return atTarget > 0 || (atTarget === 0 && atLink < 0)
+    ? { path: resolved, besideLink: false }
+    : { path: dbPath, besideLink: true };
+}
+
+async function publishDatabaseBackup(
+  stagingDir: string,
+  backupDir: string,
+  walBesideLink: boolean,
+) {
+  if (walBesideLink && (await pathExists(databaseBackupFile(stagingDir, "-wal")))) {
+    const marker = NodePath.join(stagingDir, WAL_BESIDE_LINK_MARKER);
+    await NodeFSP.writeFile(marker, "", { mode: 0o600 });
+    await syncFile(marker);
+  }
+  await NodeFSP.rename(stagingDir, backupDir);
+  await syncDirectory(NodePath.dirname(backupDir));
+}
+
 async function statDatabaseFiles(dbPath: string): Promise<ReadonlyArray<NodeFS.Stats>> {
   const stats: Array<NodeFS.Stats> = [];
   for (const suffix of DB_FILE_SUFFIXES) {
@@ -515,8 +554,9 @@ async function backupCanClone(dbPath: string, backupRoot: string): Promise<boole
   if (platform !== "linux") return false;
   const probe = NodePath.join(backupRoot, `.clone-probe-${NodeCrypto.randomUUID()}`);
   try {
+    const resolved = await NodeFSP.realpath(dbPath);
     for (const suffix of DB_FILE_SUFFIXES) {
-      const source = `${dbPath}${suffix}`;
+      const source = `${resolved}${suffix}`;
       if (suffix !== "" && !(await pathExists(source))) continue;
       if (!(await runCp(["--reflink=always", source, `${probe}${suffix}`]))) return false;
     }
@@ -563,7 +603,11 @@ export async function databaseBackupBlocker(
   await NodeFSP.mkdir(backupRoot, { recursive: true, mode: 0o700 });
   if (await isNoCopyOnWrite(dbPath)) await markNoCopyOnWrite(backupRoot);
   await removeAbandonedBackupCopies(backupRoot);
-  const [files, free] = await Promise.all([statDatabaseFiles(dbPath), readFreeBytes(backupRoot)]);
+  const journal = await resolveDatabaseJournal(dbPath);
+  const [files, free] = await Promise.all([
+    statDatabaseFiles(journal.path),
+    readFreeBytes(backupRoot),
+  ]);
   const size = files.reduce((total, file) => total + file.size, 0);
   const fullCopyBytes = size * 1.05 + ONLINE_BACKUP_WAL_HEADROOM_BYTES;
   if (free >= fullCopyBytes) return undefined;
@@ -612,8 +656,7 @@ async function startOnlineDatabaseBackup(
     return undefined;
   };
   let snapshot: InstanceType<typeof NodeSqlite.DatabaseSync> | undefined;
-  // SQLite keeps -wal beside the resolved file, not beside a symlink to it.
-  let dbPath = pending.dbPath;
+  let journal: Awaited<ReturnType<typeof resolveDatabaseJournal>>;
   const release = () => {
     try {
       snapshot?.close();
@@ -623,14 +666,14 @@ async function startOnlineDatabaseBackup(
   try {
     await discardStaging();
     await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
-    dbPath = await NodeFSP.realpath(pending.dbPath);
-    snapshot = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+    journal = await resolveDatabaseJournal(pending.dbPath);
+    snapshot = new NodeSqlite.DatabaseSync(journal.path, { readOnly: true });
     const mode = String(snapshot.prepare("PRAGMA journal_mode").get()?.journal_mode);
     if (mode.toLowerCase() !== "wal") throw new Error(`journal_mode is ${mode}, not wal.`);
     snapshot.exec("BEGIN");
     snapshot.prepare("SELECT count(*) FROM sqlite_schema").get();
     const mainCopy = databaseBackupFile(stagingDir, "");
-    await copyWithoutOpening(dbPath, mainCopy);
+    await copyWithoutOpening(journal.path, mainCopy);
     await syncFile(mainCopy);
   } catch (cause) {
     release();
@@ -638,15 +681,14 @@ async function startOnlineDatabaseBackup(
   }
   return async () => {
     try {
-      const wal = `${dbPath}-wal`;
+      const wal = `${journal.path}-wal`;
       if (!(await pathExists(wal)))
         throw new Error("the WAL disappeared while the snapshot was open.");
       const walCopy = databaseBackupFile(stagingDir, "-wal");
       await copyWithoutOpening(wal, walCopy);
       await syncFile(walCopy);
       release();
-      await NodeFSP.rename(stagingDir, backupDir);
-      await syncDirectory(NodePath.dirname(backupDir));
+      await publishDatabaseBackup(stagingDir, backupDir, journal.besideLink);
     } catch (cause) {
       release();
       await fallBack(cause);
@@ -667,16 +709,16 @@ async function backupDatabaseOnce(
   await NodeFSP.rm(stagingDir, { recursive: true, force: true });
   await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
   try {
+    const journal = await resolveDatabaseJournal(pending.dbPath);
     for (const suffix of DB_FILE_SUFFIXES) {
       signal.throwIfAborted();
-      const source = `${pending.dbPath}${suffix}`;
+      const source = `${journal.path}${suffix}`;
       if (suffix !== "" && !(await pathExists(source))) continue;
       const destination = databaseBackupFile(stagingDir, suffix);
       await copyDatabaseFile(source, destination, signal);
       await syncFile(destination);
     }
-    await NodeFSP.rename(stagingDir, backupDir);
-    await syncDirectory(NodePath.dirname(backupDir));
+    await publishDatabaseBackup(stagingDir, backupDir, journal.besideLink);
   } catch (cause) {
     await NodeFSP.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
     throw cause;
@@ -735,12 +777,14 @@ async function restoreDatabaseBackup(
 
   await markDatabaseRestorePending(backupDir);
   const directories = new Set([NodePath.dirname(pending.dbPath)]);
-  // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
   const mainTarget = await restoreTarget(pending.dbPath);
+  const walBesideLink = await pathExists(NodePath.join(backupDir, WAL_BESIDE_LINK_MARKER));
+  const journalBase = walBesideLink ? pending.dbPath : mainTarget;
+  const otherBase = walBesideLink ? mainTarget : pending.dbPath;
   for (const suffix of DB_FILE_SUFFIXES) {
-    const livePath = suffix === "" ? pending.dbPath : `${mainTarget}${suffix}`;
-    if (livePath !== `${pending.dbPath}${suffix}`) {
-      await NodeFSP.rm(`${pending.dbPath}${suffix}`, { force: true });
+    const livePath = suffix === "" ? pending.dbPath : journalBase + suffix;
+    if (suffix !== "" && otherBase !== journalBase) {
+      await NodeFSP.rm(otherBase + suffix, { force: true });
     }
     const source = databaseBackupFile(backupDir, suffix);
     if (await pathExists(source)) {
