@@ -1,0 +1,12 @@
+{
+  "environment": "bare",
+  "cxxNamespace": ["app", "chehighlights"],
+  "apple": {
+    "moduleName": "CheHighlights"
+  },
+  "android": {
+    "namespace": ["app", "chehighlights"],
+    "cxxLibName": "CheHighlights"
+  },
+  "ignorePaths": ["**/node_modules", "**/.build", "**/.swiftpm", "**/lexer"]
+}

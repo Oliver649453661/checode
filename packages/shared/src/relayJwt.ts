@@ -16,6 +16,7 @@ export const RELAY_HEALTH_RESPONSE_TYP = "che-env-health+jwt";
 export const RELAY_ACTIVITY_PUBLISH_TYP = "che-env-activity+jwt";
 export const RELAY_MANAGED_TUNNEL_RECOVERY_TYP = "che-env-managed-tunnel-recovery+jwt";
 export const RELAY_HOOK_DELIVERY_TYP = "che-relay-hook-delivery+jwt";
+export const RELAY_HOST_REQUEST_TYP = "che-env-host-request+jwt";
 export const RELAY_HOOK_DELIVERY_HEADER = "x-che-relay-delivery";
 
 export class RelayJwtError extends Schema.TaggedError<RelayJwtError>()("RelayJwtError", {

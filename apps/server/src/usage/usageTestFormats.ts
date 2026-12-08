@@ -1,7 +1,7 @@
 import type { UsageProviderKind } from "@cheche/contracts";
 import type { TranscriptUsageFormat } from "@cheche/provider-core/server/usage";
 import { piUsageFormat } from "@cheche/provider-pi/server/usage";
-import { grokUsageFormat } from "@cheche/provider-grok/server/usage";
+import { grokUsageFormat } from "./grokTranscriptUsage.ts";
 import { museUsageFormat } from "@cheche/provider-muse/server/usage";
 
 import { claudeUsageFormat } from "../provider/Drivers/claudeUsage.ts";

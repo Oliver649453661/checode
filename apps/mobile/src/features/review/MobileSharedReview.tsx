@@ -44,7 +44,7 @@ export function MobileSharedReview(props: Props) {
   if (!config?.environment.capabilities.reviewNoteDelivery) return null;
   return (
     <View>
-      <Action label={gt("Worktree review notes")} onPress={() => setOpen(!open)} />
+      <Action label={gt`Worktree review notes`} onPress={() => setOpen(!open)} />
       {open && <SharedNotes {...props} />}
     </View>
   );
@@ -80,9 +80,8 @@ function SharedNotes({ environmentId, threadId, draft }: Props) {
       registry.refresh(query);
     } catch (e) {
       setNotice(String(e));
-    } finally {
-      setBusy(false);
     }
+    setBusy(false);
   }
   async function update(record: ReviewCommentContextRecord, previous: string | null) {
     const answer = await save({
@@ -96,11 +95,11 @@ function SharedNotes({ environmentId, threadId, draft }: Props) {
   const captured = notes.filter((n) => selected.includes(n.record.contextId));
   return (
     <View className="gap-1 rounded-xl border border-border p-2">
-      <Action label={gt("Refresh")} onPress={() => registry.refresh(query)} />
+      <Action label={gt`Refresh`} onPress={() => registry.refresh(query)} />
       {isReviewRecord(draft) && (
         <Action
           disabled={busy}
-          label={gt("Share this comment")}
+          label={gt`Share this comment`}
           onPress={() => void run(() => update(draft, null))}
         />
       )}
@@ -123,7 +122,7 @@ function SharedNotes({ environmentId, threadId, draft }: Props) {
             </Text>
           </Pressable>
           <Action
-            label={gt("Edit")}
+            label={gt`Edit`}
             onPress={() => {
               setEditing(n);
               setText(n.record.text);
@@ -134,12 +133,12 @@ function SharedNotes({ environmentId, threadId, draft }: Props) {
       {editing && (
         <>
           <TextInput
-            accessibilityLabel={gt("Review comment")}
+            accessibilityLabel={gt`Review comment`}
             value={text}
             onChangeText={setText}
           />
           <Action
-            label={gt("Save")}
+            label={gt`Save`}
             disabled={busy || !text.trim()}
             onPress={() =>
               void run(() => update({ ...editing.record, text: text.trim() }, editing.revision))
@@ -160,7 +159,7 @@ function SharedNotes({ environmentId, threadId, draft }: Props) {
         </Pressable>
       ))}
       <Action
-        label={gt("Send selected notes")}
+        label={gt`Send selected notes`}
         disabled={busy || !captured.length || !targets.some((t) => t.id === target)}
         onPress={() =>
           void run(async () => {
@@ -170,12 +169,12 @@ function SharedNotes({ environmentId, threadId, draft }: Props) {
             });
             if (res._tag === "Failure") throw squashAtomCommandFailure(res);
             setSelected([]);
-            setNotice(gt("Review notes delivered."));
+            setNotice(gt`Review notes delivered.`);
           })
         }
       />
       {!!notice && <Text accessibilityLiveRegion="polite">{notice}</Text>}
-      {response._tag === "Failure" && <Text>{gt("Could not load review notes.")}</Text>}
+      {response._tag === "Failure" && <Text>{gt`Could not load review notes.`}</Text>}
     </View>
   );
 }

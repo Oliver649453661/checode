@@ -3,8 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import * as NodeSea from "node:sea";
-import { parseArgs } from "node:util";
+import * as NodeUtil from "node:util";
 import { pruneCompileCacheDirectory, resolveCliDataRoot } from "@cheche/shared/DataHome";
 
 function cliCacheDirectory(platform: NodeJS.Platform): string {
@@ -14,7 +13,7 @@ function cliCacheDirectory(platform: NodeJS.Platform): string {
       (platform === "linux" ? NodePath.join(NodeOS.homedir(), ".cache") : NodeOS.tmpdir());
     return NodePath.join(cache, "checode", "compile-cache");
   }
-  const { values } = parseArgs({
+  const { values } = NodeUtil.parseArgs({
     args: process.argv.slice(2),
     options: { "base-dir": { type: "string" } },
     strict: false,
@@ -32,8 +31,6 @@ function cliCacheDirectory(platform: NodeJS.Platform): string {
 
 export function enableCliCompileCache(): void {
   try {
-    // SEA has no separate modules to cache.
-    if (NodeSea.isSea()) return;
     // Packaged desktop preloads its prepared cache before entering the CLI.
     if (
       !process.env.APPIMAGE &&

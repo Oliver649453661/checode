@@ -51,7 +51,7 @@ export function RemoveCheConnectEnvironmentDialog({
       <T>Cheche Connect settings</T>
     </InlineButton>
   ) : (
-    gt("Cheche Connect settings")
+    gt`Cheche Connect settings`
   );
 
   return (
@@ -79,7 +79,7 @@ export function RemoveCheConnectEnvironmentDialog({
                   <Var>{accountPageLink}</Var> to free it.
                 </T>
               ) : shown.registration === "unregistered" ? (
-                gt("It's no longer on your Cheche Connect account.")
+                gt`It's no longer on your Cheche Connect account.`
               ) : (
                 <T>
                   This doesn't change your Cheche Connect account. To deregister it there, use{" "}

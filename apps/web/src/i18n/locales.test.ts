@@ -19,4 +19,20 @@ describe("resolveWebLocaleSelection (en + zh only, default en)", () => {
       formattingLocale: formatting,
     });
   });
+
+  it("strictly defaults unsupported system or desktop locales to English", () => {
+    const pinned = ["en-US", "fr-FR", "fr"];
+    expect(resolveWebLocaleSelection("system", pinned, ["fr-FR", "fr"])).toEqual({
+      catalogLocale: "en",
+      formattingLocale: undefined,
+    });
+    expect(resolveWebLocaleSelection("system", pinned, [])).toEqual({
+      catalogLocale: "en",
+      formattingLocale: undefined,
+    });
+    expect(resolveWebLocaleSelection("zh", pinned, ["fr-FR"])).toEqual({
+      catalogLocale: "zh",
+      formattingLocale: "zh",
+    });
+  });
 });

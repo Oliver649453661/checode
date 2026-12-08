@@ -66,7 +66,7 @@ const TIER2_BRAND_PATTERNS: ReadonlyArray<{
  * its exact relative path and documenting its upstream license/commit provenance in `README.md`.
  */
 const ALLOWED_VENDOR_TARBALLS: Readonly<Record<string, string>> = {
-  "apps/mobile/deps/react-native-enriched-markdown-1.2.0-t3.19-9a8bc858.tgz":
+  "apps/mobile/deps/react-native-enriched-markdown-1.2.0-t3.21-cc403e25.tgz":
     "apps/mobile/deps/README.md",
   "apps/mobile/deps/react-native-screens-5.0.0-t3.63.tgz": "apps/mobile/deps/README.md",
   "apps/web/deps/pierre-words-0.2.2-t3.4-7c04b7f1.tgz": "apps/web/deps/README.md",
@@ -75,6 +75,16 @@ const ALLOWED_VENDOR_TARBALLS: Readonly<Record<string, string>> = {
 const VENDOR_PROVENANCE_READMES = new Set([
   "apps/mobile/deps/README.md",
   "apps/web/deps/README.md",
+]);
+
+/**
+ * Upstream open-source native TTS runtime manifest (`github.com/pingdotgg/audio.cpp`) whose
+ * SHA-256-pinned prebuilt libraries back local Read-Aloud synthesis. Still checked by Tier 1.
+ */
+const AUDIO_CPP_RUNTIME_FILES = new Set([
+  "packages/audio-cpp/src/runtime.ts",
+  "apps/server/src/speech/LocalSpeechSynthesis.ts",
+  "apps/server/src/speech/LocalSpeechSynthesis.test.ts",
 ]);
 
 const BINARY_OR_SKIP_EXTENSIONS = new Set([
@@ -136,6 +146,7 @@ function isTier2Allowlisted(relPath: string): boolean {
     relPath.endsWith("THIRD_PARTY_NOTICES.md") ||
     relPath.endsWith("third-party-licenses.json") ||
     VENDOR_PROVENANCE_READMES.has(relPath) ||
+    AUDIO_CPP_RUNTIME_FILES.has(relPath) ||
     isTier1SkippedVendorLockOrPatch(relPath) ||
     isSelfAuditScript(relPath)
   );

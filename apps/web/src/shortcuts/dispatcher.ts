@@ -64,7 +64,7 @@ export function blockConfirmationShortcut(event: KeyboardEvent): boolean {
   return true;
 }
 
-function isInsideKeybindingCapture(target: EventTarget | null): boolean {
+export function isInsideKeybindingCapture(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest("[data-keybinding-capture]") !== null;
 }
 
@@ -74,7 +74,10 @@ function scopeCommandHandler(scope: CommandScope, event: KeyboardEvent) {
   const command = resolveShortcutCommand(
     event,
     options.keybindings?.() ?? appAtomRegistry.get(primaryServerKeybindingsAtom),
-    { context: { ...readFocusContext(event), ...options.context?.() } },
+    {
+      matchCommand: (candidate) => commands[candidate] !== undefined,
+      readContext: () => ({ ...readFocusContext(event), ...options.context?.() }),
+    },
   );
   return command === null ? undefined : commands[command];
 }

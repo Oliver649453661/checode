@@ -34,7 +34,7 @@ export function ManagedCliSetupSection(props: ManagedCliSetupSectionProps) {
       className="@container/setup divide-y divide-border/50 text-xs [&_[data-slot=settings-row]]:rounded-none"
     >
       {props.readOnly ? (
-        <SettingsRow title={props.cliLabel} description={gt("Provider setup is read-only.")} />
+        <SettingsRow title={props.cliLabel} description={gt`Provider setup is read-only.`} />
       ) : (
         <ManagedCliInstallActions {...props} />
       )}
@@ -90,60 +90,39 @@ function ManagedCliInstallActions({
     state?.version !== state?.installedVersion;
   const mirrorHint =
     driver === "kiro" || driver === "pi" || driver === "muse" || driver === "fx"
-      ? gt("Set {variable} on the environment to use a release mirror.", {
-          variable:
-            driver === "kiro"
+      ? gt`Set ${{ variable: driver === "kiro"
               ? "CHECODE_KIRO_RELEASE_BASE"
               : driver === "pi"
                 ? "CHECODE_PI_RELEASE_BASE"
                 : driver === "muse"
                   ? "CHECODE_MUSE_RELEASE_BASE"
-                  : "CHECODE_FX_RELEASE_BASE",
-        })
-      : gt(
-          "Supports custom mirrors via CHECODE_NPM_REGISTRY or NPM_CONFIG_REGISTRY for restricted networks.",
-        );
+                  : "CHECODE_FX_RELEASE_BASE" }} on the environment to use a release mirror.`
+      : gt`Supports custom mirrors via CHECODE_NPM_REGISTRY or NPM_CONFIG_REGISTRY for restricted networks.`;
 
   const status =
     query.error ??
     (state?.phase === "failed"
-      ? (state.message ?? gt("CLI download failed. Check network or mirror settings and retry."))
+      ? (state.message ?? gt`CLI download failed. Check network or mirror settings and retry.`)
       : state?.phase === "downloading"
         ? state.totalBytes
-          ? gt("Downloading {downloaded} of {total} MB…", {
-              downloaded: (state.downloadedBytes / 1_000_000).toFixed(1),
-              total: (state.totalBytes / 1_000_000).toFixed(1),
-            })
-          : gt("Downloading ({downloaded} MB)…", {
-              downloaded: (state.downloadedBytes / 1_000_000).toFixed(1),
-            })
+          ? gt`Downloading ${{ downloaded: (state.downloadedBytes / 1_000_000).toFixed(1) }} of ${{ total: (state.totalBytes / 1_000_000).toFixed(1) }} MB…`
+          : gt`Downloading (${{ downloaded: (state.downloadedBytes / 1_000_000).toFixed(1) }} MB)…`
         : state?.phase === "extracting"
-          ? gt("Extracting CLI runtime…")
+          ? gt`Extracting CLI runtime…`
           : state?.phase === "verifying"
-            ? gt("Verifying archive checksum…")
+            ? gt`Verifying archive checksum…`
             : state?.installedVersion
               ? hasManagedUpdate && state.version
-                ? gt("Managed CLI v{version} ready · v{latest} available", {
-                    version: state.installedVersion,
-                    latest: state.version,
-                  })
-                : gt("Managed CLI v{version} ready", { version: state.installedVersion })
+                ? gt`Managed CLI v${{ version: state.installedVersion }} ready · v${{ latest: state.version }} available`
+                : gt`Managed CLI v${{ version: state.installedVersion }} ready`
               : usingExistingCli
-                ? gt("Detected local CLI{version}", {
-                    version: provider?.version ? ` (v${provider.version})` : "",
-                  })
-                : gt("CLI not installed yet."));
+                ? gt`Detected local CLI${{ version: provider?.version ? ` (v${provider.version})` : "" }}`
+                : gt`CLI not installed yet.`);
 
   async function removeRuntime() {
     if (
       await ensureLocalApi().dialogs.confirm(
-        gt(
-          "Remove managed {cli} runtime from {environment}? Account profiles and sign-ins are kept.",
-          {
-            cli: cliLabel,
-            environment: environmentLabel,
-          },
-        ),
+        gt`Remove managed ${{ cli: cliLabel }} runtime from ${{ environment: environmentLabel }}? Account profiles and sign-ins are kept.`,
       )
     ) {
       await run(() => remove(target));
@@ -196,7 +175,7 @@ function ManagedCliInstallActions({
                 onClick={() => void run(() => start(target))}
               >
                 {hasManagedUpdate && state.version ? (
-                  gt("Update to v{version}", { version: state.version })
+                  gt`Update to v${{ version: state.version }}`
                 ) : (
                   <T>Check & update CLI</T>
                 )}

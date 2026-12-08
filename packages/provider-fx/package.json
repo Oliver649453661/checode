@@ -34,7 +34,6 @@
     "effect": "catalog:"
   },
   "devDependencies": {
-    "@cheche/provider-testing": "workspace:*",
     "@effect/platform-node": "catalog:",
     "@effect/vitest": "catalog:",
     "@types/node": "catalog:",

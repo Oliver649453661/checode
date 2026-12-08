@@ -1,0 +1,12 @@
+{
+  "environment": "bare",
+  "cxxNamespace": ["app", "checlerk"],
+  "apple": {
+    "moduleName": "CheClerk"
+  },
+  "android": {
+    "namespace": ["app", "checlerk"],
+    "cxxLibName": "CheClerk"
+  },
+  "ignorePaths": ["**/node_modules", "**/.build", "**/.swiftpm"]
+}

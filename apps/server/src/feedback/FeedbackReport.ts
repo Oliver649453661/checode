@@ -84,6 +84,10 @@ export const MAX_REPORTS_PER_TURN = 3;
 // Reports from no turn, such as `che feedback`, have no turn to count in.
 export const MAX_REPORTS_OUTSIDE_TURNS_PER_HOUR = 10;
 
+// One machine sends a problem (a subject and the failed call it follows) once in this long, so a
+// day's reports of a problem count machines. Repeats are kept here and not sent.
+export const REPEAT_REPORT_WINDOW_HOURS = 24;
+
 export class FeedbackLimitError extends Schema.TaggedError<FeedbackLimitError>()(
   "FeedbackLimitError",
   { scope: Schema.Literals(["turn", "hour", "cards"]) },
@@ -123,8 +127,8 @@ export class FeedbackStorageError extends Schema.TaggedError<FeedbackStorageErro
 /** The MCP client label `che feedback` signs in with, so its reports count as `cli`. */
 export const FEEDBACK_CLI_CLIENT_LABEL = "che feedback cli";
 
-/** Listed `che` command paths a report may name. A CLI test keeps this in step with binCli. */
-export const Che_CLI_COMMANDS: ReadonlyArray<string> = [
+/** Listed `che` command paths a report may name. */
+const Che_CLI_COMMANDS: ReadonlyArray<string> = [
   "che",
   "che help",
   "che serve",
@@ -144,6 +148,7 @@ export const Che_CLI_COMMANDS: ReadonlyArray<string> = [
   "che auth session list",
   "che auth session revoke",
   "che environment",
+  "che environment name",
   "che environment link",
   "che environment list",
   "che environment unlink",
@@ -203,15 +208,15 @@ export const Che_CLI_COMMANDS: ReadonlyArray<string> = [
   "che connect login",
   "che connect logout",
   "che connect publish",
+  "che connect request",
+  "che connect request status",
+  "che connect request cancel",
   "che connect status",
   "che connect unlink",
 ];
 
 export type FeedbackInput = typeof FeedbackInput.Type;
 export type FeedbackReport = typeof FeedbackReport.Type;
-
-export const FEEDBACK_SUBJECT_MESSAGE =
-  "Set subject to the exact Che tool name, the che command, or `general`.";
 
 // The shared resolver knows the presented tools; the prefix covers the rest, such as these.
 // Codex also registers `che-code-direct` for Che tools it keeps out of Code Mode.
@@ -228,9 +233,13 @@ export const resolveCheToolName = (name: string, toolNames: ReadonlyArray<string
     .toSorted((a, b) => b.length - a.length)[0];
 };
 
-/** The stored subject, or undefined when the value names no Che tool, `che` command, or `general`. */
+/**
+ * The stored subject: a Che tool, a `che` command, or `general` for anything else. An agent names
+ * what it had trouble with, such as a bundled CLI; refusing that loses the report, and storing it
+ * would send its free text.
+ */
 export const resolveFeedbackSubject = (value: string, toolNames: ReadonlyArray<string>) => {
   const subject = value.trim();
-  if (subject === "general" || Che_CLI_COMMANDS.includes(subject)) return subject;
-  return resolveCheToolName(subject, toolNames);
+  if (Che_CLI_COMMANDS.includes(subject)) return subject;
+  return resolveCheToolName(subject, toolNames) ?? "general";
 };

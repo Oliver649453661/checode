@@ -11,8 +11,6 @@ export function UsageAccessReads({ driver }: { readonly driver: ProviderDriverKi
           Anthropic for your reset credits.
         </T>
       );
-    case "grok":
-      return <T>Reads its session history, and its sign-in to ask xAI for your credits.</T>;
     case "opencode":
       return <T>Reads its usage database, and its Go key to ask OpenCode for your Go limits.</T>;
     case "antigravity":
@@ -21,7 +19,7 @@ export function UsageAccessReads({ driver }: { readonly driver: ProviderDriverKi
     case "kiro":
       return <T>Asks the signed-in CLI for its account quota.</T>;
     case "cursor":
-      return <T>Asks Cursor for your account's usage, using the API key you gave CheCode.</T>;
+      return <T>Asks Grok Build for your account's usage, using the API key you gave CheCode.</T>;
     default:
       return <T>Reads its session history.</T>;
   }

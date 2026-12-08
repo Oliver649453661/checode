@@ -36,7 +36,7 @@ If `che` reports a server is already running, connect with `che pair` or pass a 
 
 ### Intel Macs
 
-There is no standalone `che` binary for Intel Macs—use the desktop app, or build a server from source with `vp` ([development runbook](../operations/00_development.md#first-checkout)):
+There is no standalone `che` binary for Intel Macs—use the desktop app, or build a server from source with `vp` ([development runbook](https://github.com/Oliver649453661/checode/blob/main/docs/operations/00_development.md#first-checkout)):
 
 ```bash
 git clone https://github.com/Oliver649453661/checode
@@ -105,9 +105,8 @@ CHECODE_CODEX_PROBE_TIMEOUT_MS=60000 CHECODE_CLAUDE_PROBE_TIMEOUT_MS=60000 che s
 | ------------ | --------------------------------------- |
 | Codex        | `CHECODE_CODEX_PROBE_TIMEOUT_MS`        |
 | Claude       | `CHECODE_CLAUDE_PROBE_TIMEOUT_MS`       |
-| Cursor       | `CHECODE_CURSOR_PROBE_TIMEOUT_MS`       |
+| Grok Build   | `CHECODE_CURSOR_PROBE_TIMEOUT_MS`       |
 | Antigravity  | `CHECODE_ANTIGRAVITY_PROBE_TIMEOUT_MS`  |
-| Grok         | `CHECODE_GROK_PROBE_TIMEOUT_MS`         |
 | Kiro         | `CHECODE_KIRO_PROBE_TIMEOUT_MS`         |
 | fx           | `CHECODE_FX_PROBE_TIMEOUT_MS`           |
 | Pi           | `CHECODE_PI_PROBE_TIMEOUT_MS`           |

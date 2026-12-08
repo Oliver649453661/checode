@@ -3,7 +3,6 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   Che_MCP_TOOL_NAMES,
   resolveCheMcpSummaryAction,
-  resolveCheMcpToolDefinition,
   resolveCheMcpToolPresentation,
 } from "./cheMcpToolPresentation.ts";
 
@@ -31,29 +30,6 @@ describe("resolveCheMcpToolPresentation", () => {
       }
       expect(resolveCheMcpToolPresentation(`mcp__another-server__${tool}`), tool).toBeNull();
     }
-  });
-
-  it("matches OpenCode 2's per-thread server names, whose thread ids hold underscores", () => {
-    expect(
-      resolveCheMcpToolPresentation("che-code-thread_opencode2-adapter_delegate_task")?.displayName,
-    ).toBe("Delegate a child task");
-    expect(
-      resolveCheMcpToolPresentation("che-code-thread_opencode2-adapter_not_a_tool"),
-    ).toBeNull();
-  });
-});
-
-describe("resolveCheMcpToolDefinition", () => {
-  it("labels an action tool call as the action it ran", () => {
-    expect(
-      resolveCheMcpToolDefinition("mcp__che-code__preview_act", { action: "type" })?.labels,
-    ).toEqual(resolveCheMcpToolDefinition("preview_type")?.labels);
-    expect(
-      resolveCheMcpToolDefinition("che_thread_transfer", { action: "fork" })?.displayName,
-    ).toBe(resolveCheMcpToolDefinition("che_thread_fork")?.displayName);
-    expect(resolveCheMcpToolDefinition("preview_act", { action: "unknown" })?.labels[2]).toBe(
-      "Used",
-    );
   });
 });
 

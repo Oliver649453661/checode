@@ -27,8 +27,8 @@ export function makeWindowsCloseToTray(
 
   const buildMenu = () =>
     Electron.Menu.buildFromTemplate([
-      { label: m(msg("Show {appName}"), { appName: options.appName }), click: reveal },
-      { role: "quit", label: m(msg("Quit {appName}"), { appName: options.appName }) },
+      { label: m(msg`Show ${{ appName: options.appName }}`), click: reveal },
+      { role: "quit", label: m(msg`Quit ${{ appName: options.appName }}`) },
     ]);
 
   const destroyTray = () => {

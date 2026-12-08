@@ -1,0 +1,12 @@
+{
+  "environment": "bare",
+  "cxxNamespace": ["app", "cheterminal"],
+  "apple": {
+    "moduleName": "CheTerminal"
+  },
+  "android": {
+    "namespace": ["app", "cheterminal"],
+    "cxxLibName": "CheTerminal"
+  },
+  "ignorePaths": ["**/node_modules", "**/.build", "**/.swiftpm", "**/Vendor"]
+}

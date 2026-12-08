@@ -1,13 +1,13 @@
 import { type ScopedThreadRef, type ThreadChangeEntry } from "@cheche/contracts";
 import * as DateTime from "effect/DateTime";
-import { T, useGT } from "gt-react";
+import { part, plural, T, useGT } from "gt-react";
 import { FileDiffIcon } from "lucide-react";
 import { useState } from "react";
 import { useDiffPanelStore } from "../../diffPanelStore";
 import { useQuietThreadProjection } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
-import { revisionedQuery } from "../../state/revisionedQuery";
+import { revisionedQuery } from "@cheche/client-runtime/state/revisionedQuery";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ChangeBreakdownGrid } from "../pullRequest/ChangeBreakdownGrid";
@@ -65,7 +65,7 @@ export function ThreadChangesRow(props: { threadRef: ScopedThreadRef; onOpen: ()
           {data && (!data.incomplete || data.additions || data.deletions) ? (
             <>
               {data.incomplete && (
-                <span aria-label={gt("Only recorded line counts are included.")} role="img">
+                <span aria-label={gt`Only recorded line counts are included.`} role="img">
                   ≥
                 </span>
               )}
@@ -76,11 +76,15 @@ export function ThreadChangesRow(props: { threadRef: ScopedThreadRef; onOpen: ()
               />
             </>
           ) : data?.fileCount ? (
-            gt("{count, plural, one {{count} file} other {{count} files}}", {
-              count: data.fileCount,
-            })
+            gt`${plural(
+              { count: data.fileCount },
+              {
+                one: part`${{ count: data.fileCount }} file`,
+                other: part`${{ count: data.fileCount }} files`,
+              },
+            )}`
           ) : data || error ? (
-            gt("Unavailable")
+            gt`Unavailable`
           ) : (
             "…"
           )}
@@ -131,9 +135,13 @@ export function ThreadChangesList({ threadRef }: { threadRef: ScopedThreadRef })
         <>
           <div className="flex items-baseline justify-between gap-2 py-2">
             <span>
-              {gt("{count, plural, one {{count} file} other {{count} files}}", {
-                count: data.fileCount,
-              })}
+              {gt`${plural(
+                { count: data.fileCount },
+                {
+                  one: part`${{ count: data.fileCount }} file`,
+                  other: part`${{ count: data.fileCount }} files`,
+                },
+              )}`}
             </span>
             {(!data.incomplete || data.additions > 0 || data.deletions > 0) && (
               <DiffStatLabel
@@ -157,7 +165,7 @@ export function ThreadChangesList({ threadRef }: { threadRef: ScopedThreadRef })
             <div key={JSON.stringify([entry.runId, entry.path, entry.source, index])}>
               {(index === 0 || data.entries[index - 1]?.runId !== entry.runId) && (
                 <h3 className="pt-3 pb-1 font-medium text-muted-foreground">
-                  {gt("Turn {count}", { count: entry.turn })}
+                  {gt`Turn ${{ count: entry.turn }}`}
                 </h3>
               )}
               <button
@@ -173,7 +181,7 @@ export function ThreadChangesList({ threadRef }: { threadRef: ScopedThreadRef })
                     layout="inline"
                   />
                 ) : (
-                  <span className="text-muted-foreground">{gt("Line counts unavailable")}</span>
+                  <span className="text-muted-foreground">{gt`Line counts unavailable`}</span>
                 )}
               </button>
             </div>

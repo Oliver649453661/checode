@@ -841,7 +841,7 @@ export const layer: Layer.Layer<
                   if (!isUsageLimitFailure && !isSettledTurn) return;
                   const instance = yield* instances.getInstance(input.providerInstanceId);
                   const refresh = isUsageLimitFailure
-                    ? instance?.snapshot.refreshUsage
+                    ? instance?.snapshot.refreshUsage?.({ fresh: true })
                     : instance?.snapshot.refreshUsageAfterTurn;
                   if (!refresh) return;
                   yield* refresh.pipe(

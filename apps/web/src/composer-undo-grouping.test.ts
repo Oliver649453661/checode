@@ -109,13 +109,6 @@ describe("composer undo grouping", () => {
     expect(editor.undo().text()).toBe("");
   });
 
-  it("gives a store rewrite its own step, and typing after it another", () => {
-    const editor = composer("draft ").type("one").rewrite("draft one @chip ").type("then");
-    expect(editor.undo().text()).toBe("draft one @chip ");
-    expect(editor.undo().text()).toBe("draft one");
-    expect(editor.undo().text()).toBe("draft ");
-  });
-
   it("gives a paste its own step", () => {
     const editor = composer().type("see ").paste("pasted text").type(" ok");
     expect(editor.undo().text()).toBe("see pasted text");

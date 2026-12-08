@@ -32,7 +32,10 @@ import {
 } from "../threadNotifications";
 import { resolveBackgroundThreadRequest } from "./backgroundThreadAnnouncement";
 import { ThreadNotificationSeal } from "./NotificationSealIcon";
-import { resolveSidebarThreadStatus, type SidebarThreadStatus } from "./Sidebar.logic";
+import {
+  resolveThreadListStatus,
+  type ThreadListStatus,
+} from "@cheche/client-runtime/state/thread-status";
 import {
   createThreadNotificationGate,
   isSnoozedForNotification,
@@ -45,7 +48,7 @@ interface NotificationState extends ThreadNotificationObservation {
   readonly raw: OrchestrationV2ThreadShell;
   readonly subagentRequest: PendingSubagentRequest | null;
   readonly thread: EnvironmentThreadShell;
-  readonly status: SidebarThreadStatus;
+  readonly status: ThreadListStatus;
 }
 
 type ToastId = ReturnType<typeof toastManager.add>;
@@ -71,11 +74,15 @@ export function startThreadNotifications(
       environmentId: EnvironmentId;
       threadId: ThreadId;
       notification: Notification;
+      visitedAtMs: number;
       tone: NotificationBadgeTone;
     }
   >();
   const watched = new Map<EnvironmentId, WatchedEnvironment>();
+  let notificationSequence = 0;
 
+  const visitedAtMs = (thread: EnvironmentThreadShell) =>
+    thread.lastVisitedAt ? Date.parse(thread.lastVisitedAt) : Number.NEGATIVE_INFINITY;
   const pendingTone = (): NotificationBadgeTone | null =>
     pending.size === 0
       ? null
@@ -98,12 +105,28 @@ export function startThreadNotifications(
 
   const trackNotification = (
     environmentId: EnvironmentId,
-    threadId: ThreadId,
+    thread: EnvironmentThreadShell,
     notification: Notification,
     tone: NotificationBadgeTone,
   ) => {
-    pending.get(notification.tag)?.notification.close();
-    pending.set(notification.tag, { environmentId, threadId, notification, tone });
+    const tag = threadNotificationTag(environmentId, thread.id);
+    pending.get(tag)?.notification.close();
+    pending.set(tag, {
+      environmentId,
+      threadId: thread.id,
+      notification,
+      visitedAtMs: visitedAtMs(thread),
+      tone,
+    });
+    syncPendingBadge();
+  };
+  // Visits are only recorded while a window is focused, so a later visit means another client read it.
+  const closeVisitedPending = (environmentId: EnvironmentId, thread: EnvironmentThreadShell) => {
+    const tag = threadNotificationTag(environmentId, thread.id);
+    const entry = pending.get(tag);
+    if (entry === undefined || !(visitedAtMs(thread) > entry.visitedAtMs)) return;
+    entry.notification.close();
+    pending.delete(tag);
     syncPendingBadge();
   };
   // Toast ids by thread key, so hiding or opening a thread, or removing its environment, closes them.
@@ -230,17 +253,21 @@ export function startThreadNotifications(
       Notification.permission !== "granted"
     )
       return;
+    const windows = isWindowsPlatform(navigator.platform);
+    const tag = threadNotificationTag(environmentId, thread.id);
     try {
       const icon = getNotificationCardIcon(tone);
       const notification = new Notification(title, {
         body: thread.title,
-        tag: threadNotificationTag(environmentId, thread.id),
+        // Windows closes a toast that reuses a tag as soon as it shows, so its click never fires;
+        // trackNotification closes the thread's previous one instead.
+        tag: windows ? `${tag}-${(notificationSequence += 1)}` : tag,
         silent: true,
         ...(icon ? { icon } : {}),
         // Windows drops clicks after a toast moves into Notification Center.
-        requireInteraction: kind === "completion" && isWindowsPlatform(navigator.platform),
+        requireInteraction: kind === "completion" && windows,
       });
-      trackNotification(environmentId, thread.id, notification, tone);
+      trackNotification(environmentId, thread, notification, tone);
       notification.addEventListener("click", () => {
         notification.close();
         window.focus();
@@ -289,7 +316,7 @@ export function startThreadNotifications(
         continue;
       }
       const thread = presentThreadShell(environmentId, rawThread, subagentRequest);
-      let status = resolveSidebarThreadStatus(thread);
+      let status = resolveThreadListStatus(thread);
       if (status === "ready" && thread.latestRun?.status === "failed") status = "failed";
       const needsAttention =
         status === "input" ||
@@ -322,6 +349,7 @@ export function startThreadNotifications(
       };
       next.set(thread.id, state);
       changed.push([prior, state]);
+      closeVisitedPending(environmentId, thread);
     }
     entry.reconnecting = false;
     entry.previous = next;

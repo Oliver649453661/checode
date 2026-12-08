@@ -64,7 +64,7 @@ export function SharedReviewNotes({ source }: { source: ScopedThreadRef }) {
       >
         <Button size="xs" variant="ghost" onClick={() => setOpen(true)}>
           <MessageSquareShareIcon aria-hidden className="size-3.5" />
-          {gt("Share review notes")}
+          {gt`Share review notes`}
           {localCount > 0 ? (
             <Badge variant="secondary" size="sm">
               {localCount}
@@ -76,11 +76,9 @@ export function SharedReviewNotes({ source }: { source: ScopedThreadRef }) {
             <div className="flex size-9 items-center justify-center rounded-lg border border-border/70 bg-muted/60">
               <MessageSquareShareIcon aria-hidden className="size-4.5 text-muted-foreground" />
             </div>
-            <DialogTitle>{gt("Worktree review notes")}</DialogTitle>
+            <DialogTitle>{gt`Worktree review notes`}</DialogTitle>
             <DialogDescription>
-              {gt(
-                "Share draft code review comments and deliver them to another thread in this worktree.",
-              )}
+              {gt`Share draft code review comments and deliver them to another thread in this worktree.`}
             </DialogDescription>
           </DialogHeader>
           {open ? <ReviewNoteEditor source={source} busy={busy} setBusy={setBusy} /> : null}
@@ -181,7 +179,7 @@ function ReviewNoteEditor({
         store.removeReviewComment(source, comment.id);
     }
     setSelected([]);
-    setNotice({ kind: "success", message: gt("Review notes delivered.") });
+    setNotice({ kind: "success", message: gt`Review notes delivered.` });
   }
 
   return (
@@ -201,10 +199,7 @@ function ReviewNoteEditor({
                     }}
                   />
                   <span>
-                    {gt("{selected} of {total} selected", {
-                      selected: selectedInRemote.length,
-                      total: remote.length,
-                    })}
+                    {gt`${{ selected: selectedInRemote.length }} of ${{ total: remote.length }} selected`}
                   </span>
                 </label>
               ) : null}
@@ -216,7 +211,7 @@ function ReviewNoteEditor({
                   onClick={() => void act(shareLocalDrafts)}
                 >
                   <UploadIcon aria-hidden />
-                  {gt("Share local draft notes")}
+                  {gt`Share local draft notes`}
                   <Badge variant="secondary" size="sm">
                     {pendingLocal.length}
                   </Badge>
@@ -230,14 +225,14 @@ function ReviewNoteEditor({
               onClick={() => appAtomRegistry.refresh(query)}
             >
               <RefreshIcon />
-              {gt("Refresh")}
+              {gt`Refresh`}
             </Button>
           </div>
 
           {notes._tag === "Failure" && (
             <Alert variant="error">
               <CircleAlertIcon />
-              <AlertDescription>{gt("Could not load review notes.")}</AlertDescription>
+              <AlertDescription>{gt`Could not load review notes.`}</AlertDescription>
             </Alert>
           )}
 
@@ -251,7 +246,7 @@ function ReviewNoteEditor({
           {notes._tag === "Initial" && (
             <div className="flex items-center justify-center gap-2.5 py-8 text-sm text-muted-foreground">
               <Spinner size="sm" />
-              <span>{gt("Loading…")}</span>
+              <span>{gt`Loading…`}</span>
             </div>
           )}
 
@@ -262,12 +257,10 @@ function ReviewNoteEditor({
               </div>
               <div className="space-y-1">
                 <p className="text-sm font-medium text-foreground">
-                  {gt("No shared notes awaiting delivery.")}
+                  {gt`No shared notes awaiting delivery.`}
                 </p>
                 <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
-                  {gt(
-                    "Add review comments on diff lines, then share them here to send across threads in this worktree.",
-                  )}
+                  {gt`Add review comments on diff lines, then share them here to send across threads in this worktree.`}
                 </p>
               </div>
             </div>
@@ -323,7 +316,7 @@ function ReviewNoteEditor({
                               }}
                             >
                               <PencilIcon aria-hidden />
-                              {gt("Edit")}
+                              {gt`Edit`}
                             </Button>
                           )}
                         </div>
@@ -343,7 +336,7 @@ function ReviewNoteEditor({
                                 disabled={busy}
                                 onClick={() => setEditing(null)}
                               >
-                                {gt("Cancel")}
+                                {gt`Cancel`}
                               </Button>
                               <Button
                                 size="xs"
@@ -368,7 +361,7 @@ function ReviewNoteEditor({
                                   })
                                 }
                               >
-                                {gt("Save")}
+                                {gt`Save`}
                               </Button>
                             </div>
                           </div>
@@ -396,17 +389,17 @@ function ReviewNoteEditor({
                 if (next) setTarget(next);
               }}
             >
-              <SelectTrigger size="sm" aria-label={gt("Receiving thread")}>
+              <SelectTrigger size="sm" aria-label={gt`Receiving thread`}>
                 <SelectValue>
                   {selectedTarget
-                    ? selectedTarget.title || gt("Untitled thread")
-                    : gt("Receiving thread")}
+                    ? selectedTarget.title || gt`Untitled thread`
+                    : gt`Receiving thread`}
                 </SelectValue>
               </SelectTrigger>
               <SelectPopup align="start" alignItemWithTrigger={false}>
                 {targets.map((t) => (
                   <SelectItem key={t.id} value={t.id}>
-                    {t.title || gt("Untitled thread")}
+                    {t.title || gt`Untitled thread`}
                   </SelectItem>
                 ))}
               </SelectPopup>
@@ -414,7 +407,7 @@ function ReviewNoteEditor({
           </div>
         )}
         <DialogClose render={<Button variant="outline" disabled={busy} />}>
-          {gt("Close")}
+          {gt`Close`}
         </DialogClose>
         {remote.length > 0 ? (
           <DialogAction
@@ -422,12 +415,12 @@ function ReviewNoteEditor({
             onClick={() => void act(send)}
           >
             {busy ? <Spinner /> : <SendIcon aria-hidden />}
-            {gt("Send selected notes")}
+            {gt`Send selected notes`}
           </DialogAction>
         ) : pendingLocal.length > 0 ? (
           <DialogAction disabled={busy} onClick={() => void act(shareLocalDrafts)}>
             {busy ? <Spinner /> : <UploadIcon aria-hidden />}
-            {gt("Share local draft notes")}
+            {gt`Share local draft notes`}
             <Badge variant="secondary" size="sm">
               {pendingLocal.length}
             </Badge>

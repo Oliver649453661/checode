@@ -1,4 +1,4 @@
-import { msg } from "gt-react";
+import { msg, plural, part } from "gt-react";
 import { thrownErrorMessage } from "@cheche/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import {
@@ -311,10 +311,13 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                 }
               : {}),
             title: m(
-              msg(
-                "{count, plural, one {Started {count} thread in background} other {Started {count} threads in background}}",
+              msg`${plural(
                 { count: startedCount },
-              ),
+                {
+                  one: part`Started ${{ count: startedCount }} thread in background`,
+                  other: part`Started ${{ count: startedCount }} threads in background`,
+                },
+              )}`,
             ),
           }),
         );

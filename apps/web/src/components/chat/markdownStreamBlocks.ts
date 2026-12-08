@@ -1,8 +1,11 @@
 import { githubHeadingSlug } from "./markdownFragments";
 
-// Definitions, footnotes, raw HTML, container directives and display math can tie blocks together.
+// Footnotes, raw HTML, container directives and display math can tie blocks together.
 // Checked per-line outside code fences so JSX/HTML/regex/math inside fenced code blocks still splits cleanly.
-const DOCUMENT_WIDE_SYNTAX_LINE = /^ {0,3}(?:\[[^\]\n]+\]:|<[A-Za-z!?/]|:::|\$\$|\\\[)|\[\^/;
+const DOCUMENT_WIDE_SYNTAX_LINE = /^ {0,3}(?:<[A-Za-z!?/]|:::|\$\$|\\\[)|\[\^/;
+// Link definitions apply document-wide, even inside quotes or list items and with multiline labels.
+const REFERENCE_DEFINITION_PATTERN =
+  /^[ \t]*(?:(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t]))[ \t]*)*\[(?:\\[\s\S]|[^[\]\\])+\]:/m;
 // A backtick fence's info string cannot contain a backtick, so "```a``` is inline" is a code span.
 const FENCE_PATTERN = /^ {0,3}(`{3,}(?![^`\n]*`)|~{3,})/;
 const BLANK_LINE_PATTERN = /^[ \t]*$/;
@@ -75,7 +78,13 @@ function recordCheckpoint(entry: StreamingBlockCheckpoint): void {
  */
 export function splitMarkdownBlocks(text: string): string[] | null {
   // remark-parse strips a leading BOM before recognizing the first heading.
-  if (text.startsWith("\ufeff") || text.includes("\r")) return null;
+  if (
+    text.startsWith("\ufeff") ||
+    text.includes("\r") ||
+    REFERENCE_DEFINITION_PATTERN.test(text)
+  ) {
+    return null;
+  }
 
   const checkpoint = text.length > 256 ? findMatchingCheckpoint(text) : undefined;
   const blocks: string[] = checkpoint ? checkpoint.committedBlocks.slice() : [];
@@ -148,7 +157,9 @@ export function splitMarkdownBlocks(text: string): string[] | null {
         afterBlankLine &&
         insightIndent === null &&
         lineStart > blockStart &&
-        !CONTINUATION_PATTERN.test(line)
+        !CONTINUATION_PATTERN.test(line) &&
+        // A block starting with a BOM would treat it as the document's leading one.
+        !line.startsWith("\ufeff")
       ) {
         blocks.push(text.slice(blockStart, lineStart));
         blockStart = lineStart;
@@ -157,7 +168,10 @@ export function splitMarkdownBlocks(text: string): string[] | null {
       if (headingNeedsWholeDocument(line, mayUnderline)) return null;
       afterContentLine = opener === undefined;
       afterBlankLine = false;
-      if (insightIndent === null) insightIndent = INSIGHT_OPEN_PATTERN.exec(line)?.[1] ?? null;
+      const insightOpener = INSIGHT_OPEN_PATTERN.exec(line)?.[1];
+      if (insightIndent === null) insightIndent = insightOpener ?? null;
+      // The renderer skips an opener that isn't a quote's first line and may open this one instead.
+      else if (insightOpener !== undefined && insightOpener !== insightIndent) return null;
       fence = opener ?? null;
       if (opener) fenceIndent = line.indexOf(opener);
     }

@@ -76,16 +76,16 @@ export function FanoutComparison({
     <Dialog open={open} onOpenChange={setOpen}>
       <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
         <GitCompareArrowsIcon aria-hidden className="size-3.5" />
-        {gt("Compare results")}
+        {gt`Compare results`}
       </Button>
       <DialogPopup className="max-w-2xl">
         <DialogHeader>
           <div className="flex size-9 items-center justify-center rounded-lg border border-border/70 bg-muted/60">
             <GitCompareArrowsIcon aria-hidden className="size-4.5 text-muted-foreground" />
           </div>
-          <DialogTitle>{gt("Compare model results")}</DialogTitle>
+          <DialogTitle>{gt`Compare model results`}</DialogTitle>
           <DialogDescription>
-            {gt("Inspect each model's branch, file changes, and verification output side by side.")}
+            {gt`Inspect each model's branch, file changes, and verification output side by side.`}
           </DialogDescription>
         </DialogHeader>
         {open ? (
@@ -159,12 +159,12 @@ function FanoutRows({
             role="status"
           >
             <Spinner size="sm" />
-            <span>{gt("Loading…")}</span>
+            <span>{gt`Loading…`}</span>
           </div>
         ) : res._tag === "Failure" ? (
           <Alert variant="error" role="status">
             <CircleAlertIcon />
-            <AlertDescription>{gt("Could not read comparison results.")}</AlertDescription>
+            <AlertDescription>{gt`Could not read comparison results.`}</AlertDescription>
           </Alert>
         ) : !res.value ? (
           <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border/80 bg-muted/20 px-6 py-8 text-center">
@@ -172,7 +172,7 @@ function FanoutRows({
               <GitCompareArrowsIcon aria-hidden className="size-4" />
             </div>
             <p className="text-sm font-medium text-foreground">
-              {gt("No comparison group found.")}
+              {gt`No comparison group found.`}
             </p>
           </div>
         ) : (
@@ -180,7 +180,7 @@ function FanoutRows({
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant="outline">
                 <GitBranchIcon aria-hidden />
-                {gt("Base branch: {branch}", { branch: res.value.baseBranch })}
+                {gt`Base branch: ${{ branch: res.value.baseBranch }}`}
               </Badge>
             </div>
 
@@ -188,7 +188,7 @@ function FanoutRows({
               <Alert variant="warning" role="status">
                 <AlertTriangleIcon />
                 <AlertDescription>
-                  {gt("These worktrees started from different commits.")}
+                  {gt`These worktrees started from different commits.`}
                 </AlertDescription>
               </Alert>
             )}
@@ -198,7 +198,7 @@ function FanoutRows({
                 const showingEvidence = evidence?.threadId === member.threadId;
                 const commitLabel =
                   member.baseCommit?.slice(0, 12) ??
-                  (member.repositories.length ? "" : gt("Base commit unavailable"));
+                  (member.repositories.length ? "" : gt`Base commit unavailable`);
                 return (
                   <section
                     key={member.threadId}
@@ -225,7 +225,7 @@ function FanoutRows({
                         {member.repositories.map((repo) => (
                           <p className="break-all" key={repo.path}>
                             {repo.path} ·{" "}
-                            {repo.commit?.slice(0, 12) ?? gt("Base commit unavailable")}
+                            {repo.commit?.slice(0, 12) ?? gt`Base commit unavailable`}
                           </p>
                         ))}
                       </div>
@@ -235,17 +235,14 @@ function FanoutRows({
                       {member.changedFiles !== null && (
                         <Badge variant="secondary">
                           <FileDiffIcon aria-hidden />
-                          {gt("Recorded file changes: {count}", { count: member.changedFiles })}
+                          {gt`Recorded file changes: ${{ count: member.changedFiles }}`}
                         </Badge>
                       )}
                       {member.verification ? (
                         <Badge
                           variant={member.verification.exitCode === 0 ? "success" : "error"}
                           className="max-w-full"
-                          title={gt("{command} · exit {code}", {
-                            command: member.verification.command,
-                            code: member.verification.exitCode,
-                          })}
+                          title={gt`${{ command: member.verification.command }} · exit ${{ code: member.verification.exitCode }}`}
                         >
                           {member.verification.exitCode === 0 ? (
                             <CheckCircle2Icon aria-hidden />
@@ -253,26 +250,20 @@ function FanoutRows({
                             <XCircleIcon aria-hidden />
                           )}
                           <span className="truncate font-mono">
-                            {gt("{command} · exit {code}", {
-                              command: member.verification.command,
-                              code: member.verification.exitCode,
-                            })}
+                            {gt`${{ command: member.verification.command }} · exit ${{ code: member.verification.exitCode }}`}
                           </span>
                         </Badge>
                       ) : (
-                        <Badge variant="outline">{gt("No verification recorded")}</Badge>
+                        <Badge variant="outline">{gt`No verification recorded`}</Badge>
                       )}
                       {member.pendingBackground > 0 && (
                         <Badge variant="info">
                           <Spinner size="xs" />
-                          {gt("Background tasks still active: {count} ({children} subagents)", {
-                            count: member.pendingBackground,
-                            children: member.pendingSubagents,
-                          })}
+                          {gt`Background tasks still active: ${{ count: member.pendingBackground }} (${{ children: member.pendingSubagents }} subagents)`}
                         </Badge>
                       )}
                       {member.needsResponse && (
-                        <Badge variant="warning">{gt("Waiting for your response")}</Badge>
+                        <Badge variant="warning">{gt`Waiting for your response`}</Badge>
                       )}
                     </div>
 
@@ -286,8 +277,8 @@ function FanoutRows({
                       <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-background/70 p-3 font-mono text-xs leading-relaxed text-foreground select-text">
                         {detail.error ??
                           (detail.data?.item?.type === "command_execution"
-                            ? (detail.data.item.output ?? gt("No output recorded."))
-                            : gt("Loading…"))}
+                            ? (detail.data.item.output ?? gt`No output recorded.`)
+                            : gt`Loading…`)}
                       </pre>
                     )}
 
@@ -310,7 +301,7 @@ function FanoutRows({
                           }
                         >
                           <TerminalIcon aria-hidden />
-                          {gt("View verification output")}
+                          {gt`View verification output`}
                         </Button>
                       )}
                       {member.pullRequest && /^https?:\/\//i.test(member.pullRequest) && (
@@ -320,7 +311,7 @@ function FanoutRows({
                           render={<a href={member.pullRequest} target="_blank" rel="noreferrer" />}
                         >
                           <ExternalLinkIcon aria-hidden />
-                          {gt("Open pull request")}
+                          {gt`Open pull request`}
                         </Button>
                       )}
                       {member.runId && (
@@ -335,7 +326,7 @@ function FanoutRows({
                           }}
                         >
                           <FileDiffIcon aria-hidden />
-                          {gt("Open diff")}
+                          {gt`Open diff`}
                         </Button>
                       )}
                       <Button
@@ -344,7 +335,7 @@ function FanoutRows({
                         disabled={!member.available}
                         onClick={() => onOpen(member.threadId)}
                       >
-                        {gt("Open thread")}
+                        {gt`Open thread`}
                       </Button>
                     </div>
                   </section>
@@ -357,9 +348,9 @@ function FanoutRows({
       <DialogFooter>
         <Button variant="outline" onClick={() => appAtomRegistry.refresh(query)}>
           <RefreshIcon />
-          {gt("Refresh")}
+          {gt`Refresh`}
         </Button>
-        <DialogClose render={<Button variant="outline" />}>{gt("Close")}</DialogClose>
+        <DialogClose render={<Button variant="outline" />}>{gt`Close`}</DialogClose>
       </DialogFooter>
     </>
   );

@@ -135,6 +135,19 @@ import Migration0116 from "./Migrations/116_ForkHistoryMembership.ts";
 import Migration0117 from "./Migrations/117_WorkflowMailSender.ts";
 import Migration0118 from "./Migrations/118_WorkflowPools.ts";
 import Migration0119 from "./Migrations/119_WorkflowRunSubject.ts";
+import Migration0125 from "./Migrations/125_AgentFeedbackErrorCode.ts";
+import Migration0126 from "./Migrations/126_WorkflowOpenedRunReceipts.ts";
+import Migration0127 from "./Migrations/127_WorkflowRunTagIndex.ts";
+import Migration0128 from "./Migrations/128_PullRequestThreadIndex.ts";
+import Migration0129 from "./Migrations/129_WorkflowRunReferenceLookup.ts";
+import Migration0130 from "./Migrations/130_ScheduledTaskPendingOutcome.ts";
+import Migration0131 from "./Migrations/131_ScheduledRunPromptIndex.ts";
+import Migration0132 from "./Migrations/132_RunRestartContinuationIndex.ts";
+import Migration0133 from "./Migrations/133_PendingSettleScripts.ts";
+import Migration0134 from "./Migrations/134_CleanMessageSearchIndex.ts";
+import Migration0135 from "./Migrations/135_WorkflowRunResultPreviews.ts";
+import Migration0136 from "./Migrations/136_DropCommandReceiptSequenceIndex.ts";
+import Migration0137 from "./Migrations/137_StripStoredToolOutputImageBytes.ts";
 import Migration0124 from "./Migrations/124_FanoutRepositoryBases.ts";
 import Migration0123 from "./Migrations/123_TerminalForks.ts";
 import Migration0122 from "./Migrations/122_ReviewNotes.ts";
@@ -267,6 +280,19 @@ const migrationEntries = [
   [122, "ReviewNotes", Migration0122],
   [123, "TerminalForks", Migration0123],
   [124, "FanoutRepositoryBases", Migration0124],
+  [125, "AgentFeedbackErrorCode", Migration0125],
+  [126, "WorkflowOpenedRunReceipts", Migration0126],
+  [127, "WorkflowRunTagIndex", Migration0127],
+  [128, "PullRequestThreadIndex", Migration0128],
+  [129, "WorkflowRunReferenceLookup", Migration0129],
+  [130, "ScheduledTaskPendingOutcome", Migration0130],
+  [131, "ScheduledRunPromptIndex", Migration0131],
+  [132, "RunRestartContinuationIndex", Migration0132],
+  [133, "PendingSettleScripts", Migration0133],
+  [134, "CleanMessageSearchIndex", Migration0134],
+  [135, "WorkflowRunResultPreviews", Migration0135],
+  [136, "DropCommandReceiptSequenceIndex", Migration0136],
+  [137, "StripStoredToolOutputImageBytes", Migration0137],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

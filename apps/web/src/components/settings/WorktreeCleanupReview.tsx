@@ -70,7 +70,7 @@ export function WorktreeCleanupReview({
           setSelected([]);
           setResult(response.value.entries);
           if (response.value.status !== "completed")
-            setError(gt("This selection has expired. Preview the worktrees again."));
+            setError(gt`This selection has expired. Preview the worktrees again.`);
         } else if (!isAtomCommandInterrupted(response)) {
           const failure = squashAtomCommandFailure(response);
           setError(failure instanceof Error ? failure.message : String(failure));
@@ -90,13 +90,13 @@ export function WorktreeCleanupReview({
           disabled={!allowed || busy}
           onClick={() => void inspect()}
         >
-          {gt("Preview worktree cleanup on {host}", { host: label })}
+          {gt`Preview worktree cleanup on ${{ host: label }}`}
         </Button>
       </div>
       {plan && (
         <div className="space-y-2.5">
           {plan.candidates.length === 0 && (
-            <p className="text-sm text-muted-foreground">{gt("No worktrees to review.")}</p>
+            <p className="text-sm text-muted-foreground">{gt`No worktrees to review.`}</p>
           )}
           {plan.candidates.map((row) => {
             const isSelected = selected.includes(row.id);
@@ -131,7 +131,7 @@ export function WorktreeCleanupReview({
                       </Badge>
                     ) : null}
                     <Badge variant="secondary" size="sm">
-                      {row.bytes === null ? gt("Size unknown") : formatBytes(row.bytes)}
+                      {row.bytes === null ? gt`Size unknown` : formatBytes(row.bytes)}
                     </Badge>
                   </span>
                   {row.reason ? (
@@ -152,7 +152,7 @@ export function WorktreeCleanupReview({
                 onClick={() => void remove()}
               >
                 <Trash2Icon aria-hidden />
-                {gt("Delete selected worktrees ({count})", { count: selected.length })}
+                {gt`Delete selected worktrees (${{ count: selected.length }})`}
               </Button>
             </div>
           )}
@@ -176,10 +176,10 @@ export function WorktreeCleanupReview({
                 }
               >
                 {entry.outcome === "removed"
-                  ? gt("Removed")
+                  ? gt`Removed`
                   : entry.outcome === "failed"
-                    ? gt("Failed")
-                    : gt("Kept")}
+                    ? gt`Failed`
+                    : gt`Kept`}
               </Badge>
               <span className="break-all font-mono text-foreground">{entry.path}</span>
               {entry.reason ? <span className="text-muted-foreground">{entry.reason}</span> : null}

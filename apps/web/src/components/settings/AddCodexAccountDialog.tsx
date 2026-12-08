@@ -50,14 +50,14 @@ export function AddCodexAccountDialog({
   const hasInstalledCodexCli =
     providers?.some((candidate) => candidate.driver === CODEX_DRIVER_KIND && candidate.installed) ??
     false;
-  const [name, setName] = useState(() =>
-    gt("Personal", { $context: "default name for a ChatGPT account" }),
+  const [name, setName] = useState(
+    () => gt({ context: "default name for a ChatGPT account" })`Personal`,
   );
   const [selectedSetupMode, setSelectedSetupMode] = useState<CodexAccountSetupMode | null>(null);
   const setupMode: CodexAccountSetupMode =
     selectedSetupMode ?? (hasInstalledCodexCli ? "existing" : "managed");
-  const existingModeLabel = gt("Codex CLI (in-app limits)");
-  const managedModeLabel = gt("ChatGPT sharing");
+  const existingModeLabel = gt`Codex CLI (in-app limits)`;
+  const managedModeLabel = gt`ChatGPT sharing`;
   const displayName = `ChatGPT - ${name.trim()}`;
   const [instanceId, setInstanceId] = useState<ProviderInstanceId | null>(null);
   const [createdSetupMode, setCreatedSetupMode] = useState<CodexAccountSetupMode>("managed");
@@ -106,24 +106,19 @@ export function AddCodexAccountDialog({
     >
       <WizardPopup size="wide">
         <WizardHeader
-          title={instanceId ? displayName : gt("Add ChatGPT account")}
-          description={gt(
-            "Each account has its own Codex instance and sign-in. Choose the other account on the sign-in page.",
-          )}
+          title={instanceId ? displayName : gt`Add ChatGPT account`}
+          description={gt`Each account has its own Codex instance and sign-in. Choose the other account on the sign-in page.`}
         />
         <WizardPanel>
           {instanceId ? (
             provider?.setup ? (
               renderSetup(instanceId, provider, createdSetupMode)
             ) : (
-              <SettingsRow
-                title={gt("Codex runtime")}
-                description={
+              <SettingsRow title={gt`Codex runtime`} description={
                   createdSetupMode === "existing"
-                    ? gt("Preparing Codex CLI sign-in.")
-                    : gt("Preparing managed setup.")
-                }
-              />
+                    ? gt`Preparing Codex CLI sign-in.`
+                    : gt`Preparing managed setup.`
+                } />
             )
           ) : (
             <form
@@ -135,26 +130,24 @@ export function AddCodexAccountDialog({
               }}
             >
               <SettingsRow
-                title={gt("Account name")}
-                description={gt("Shown in the provider list and model picker.")}
+                title={gt`Account name`}
+                description={gt`Shown in the provider list and model picker.`}
                 control={
                   <Input
-                    aria-label={gt("Account name")}
+                    aria-label={gt`Account name`}
                     value={name}
                     disabled={pending}
                     onChange={(event) => setName(event.target.value)}
-                    placeholder={gt("e.g. Personal or Work")}
+                    placeholder={gt`e.g. Personal or Work`}
                   />
                 }
               />
               <SettingsRow
-                title={gt("Connection mode")}
+                title={gt`Connection mode`}
                 description={
                   setupMode === "existing"
-                    ? gt(
-                        "Uses Codex CLI with an isolated shadow home. Supports in-app usage limits and Fast speed.",
-                      )
-                    : gt("Managed by CheCode via ChatGPT sharing. Usage is tracked on chatgpt.com.")
+                    ? gt`Uses Codex CLI with an isolated shadow home. Supports in-app usage limits and Fast speed.`
+                    : gt`Managed by CheCode via ChatGPT sharing. Usage is tracked on chatgpt.com.`
                 }
                 control={
                   <Select
@@ -166,7 +159,7 @@ export function AddCodexAccountDialog({
                   >
                     <SelectTrigger
                       size="sm"
-                      aria-label={gt("Connection mode")}
+                      aria-label={gt`Connection mode`}
                       className="w-full sm:w-52"
                     >
                       <SelectValue>
@@ -199,7 +192,7 @@ export function AddCodexAccountDialog({
                 form="add-codex-account"
                 disabled={pending || !name.trim() || !canManageProviders}
               >
-                {pending ? gt("Adding account…") : gt("Continue")}
+                {pending ? gt`Adding account…` : gt`Continue`}
               </Button>
             </>
           )}

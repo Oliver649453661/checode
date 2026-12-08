@@ -1,0 +1,12 @@
+{
+  "environment": "bare",
+  "cxxNamespace": ["app", "cheuikit"],
+  "apple": {
+    "moduleName": "CheUIKit"
+  },
+  "android": {
+    "namespace": ["app", "cheuikit"],
+    "cxxLibName": "CheUIKit"
+  },
+  "ignorePaths": ["**/node_modules", "**/.build", "**/.swiftpm"]
+}

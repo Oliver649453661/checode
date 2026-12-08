@@ -41,13 +41,13 @@ export function TunnelUsageMeter({
     <div className={cn("flex max-w-sm flex-col gap-1.5", className)}>
       <div className="flex items-baseline justify-between gap-3 text-xs">
         <span className={cn("tabular-nums", full ? "text-warning-foreground" : "text-foreground")}>
-          {gt("{used} of {limit} tunnels in use", { used, limit })}
+          {gt`${{ used }} of ${{ limit }} tunnels in use`}
         </span>
         {action}
       </div>
       <div
         role="meter"
-        aria-label={gt("Cheche Connect tunnels in use")}
+        aria-label={gt`Cheche Connect tunnels in use`}
         aria-valuemin={0}
         aria-valuemax={limit}
         aria-valuenow={used}
@@ -92,7 +92,7 @@ export function TunnelLimitAlert({
         <T>Managed tunnel limit reached</T>
       </AlertTitle>
       <AlertDescription>
-        {gt("Switch to Tailscale or deregister an environment you no longer use (sorry!)")}
+        {gt`Switch to Tailscale or deregister an environment you no longer use (sorry!)`}
       </AlertDescription>
       {action ? <AlertAction>{action}</AlertAction> : null}
     </Alert>

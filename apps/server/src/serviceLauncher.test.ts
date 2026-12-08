@@ -36,7 +36,7 @@ import {
 } from "./serviceLauncher.ts";
 import {
   compareExactServiceVersions,
-  decodeServiceState,
+  parseServiceState,
   isExactServiceVersion,
   decodeServiceUnit,
   disabledServiceTask,
@@ -84,7 +84,12 @@ vi.mock("node:child_process", async (importOriginal) => {
         ? actual.spawn(...args)
         : actual.spawn(
             process.execPath,
-            ["--input-type=module", "-e", script, ...args[1]],
+            [
+              script.includes("import ") ? "--input-type=module" : "--input-type=commonjs",
+              "-e",
+              script,
+              ...args[1],
+            ],
             args[2],
           );
     spawnedChildren.push(child);
@@ -122,44 +127,50 @@ it("orders exact semantic versions without treating build metadata as precedence
 
 it("rejects contradictory service state", () => {
   assert.isUndefined(
-    decodeServiceState({
-      protocol: SERVICE_LAUNCHER_PROTOCOL,
-      activeVersion: "0.0.31",
-      update: {
-        id: "update-1",
-        fromVersion: "0.0.30",
-        targetVersion: "0.0.32",
-        dbPath: "/tmp/state.sqlite",
-        status: "pending",
-      },
-    }),
+    parseServiceState(
+      JSON.stringify({
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: "0.0.31",
+        update: {
+          id: "update-1",
+          fromVersion: "0.0.30",
+          targetVersion: "0.0.32",
+          dbPath: "/tmp/state.sqlite",
+          status: "pending",
+        },
+      }),
+    ),
   );
 
   assert.isUndefined(
-    decodeServiceState({
-      protocol: SERVICE_LAUNCHER_PROTOCOL,
-      activeVersion: "1.0.0",
-      update: {
-        id: "update-3",
-        fromVersion: "1.0.0",
-        targetVersion: "1.1.0",
-        status: "pending",
-      },
-    }),
+    parseServiceState(
+      JSON.stringify({
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: "1.0.0",
+        update: {
+          id: "update-3",
+          fromVersion: "1.0.0",
+          targetVersion: "1.1.0",
+          status: "pending",
+        },
+      }),
+    ),
   );
 
   assert.isUndefined(
-    decodeServiceState({
-      protocol: SERVICE_LAUNCHER_PROTOCOL,
-      activeVersion: "1.0.0",
-      update: {
-        id: "update-2",
-        fromVersion: "1.0.0",
-        targetVersion: "0.9.0",
-        dbPath: "/tmp/state.sqlite",
-        status: "pending",
-      },
-    }),
+    parseServiceState(
+      JSON.stringify({
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: "1.0.0",
+        update: {
+          id: "update-2",
+          fromVersion: "1.0.0",
+          targetVersion: "0.9.0",
+          dbPath: "/tmp/state.sqlite",
+          status: "pending",
+        },
+      }),
+    ),
   );
 });
 

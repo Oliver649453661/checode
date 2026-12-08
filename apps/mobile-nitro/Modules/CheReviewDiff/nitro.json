@@ -1,0 +1,12 @@
+{
+  "environment": "bare",
+  "cxxNamespace": ["app", "chereviewdiff"],
+  "apple": {
+    "moduleName": "CheReviewDiff"
+  },
+  "android": {
+    "namespace": ["app", "chereviewdiff"],
+    "cxxLibName": "CheReviewDiff"
+  },
+  "ignorePaths": ["**/node_modules", "**/.build", "**/.swiftpm"]
+}

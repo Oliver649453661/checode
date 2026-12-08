@@ -1,0 +1,12 @@
+{
+  "environment": "bare",
+  "cxxNamespace": ["app", "chevoice"],
+  "apple": {
+    "moduleName": "CheVoice"
+  },
+  "android": {
+    "namespace": ["app", "chevoice"],
+    "cxxLibName": "CheVoice"
+  },
+  "ignorePaths": ["**/node_modules", "**/.build", "**/.swiftpm"]
+}

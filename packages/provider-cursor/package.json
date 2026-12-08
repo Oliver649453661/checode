@@ -55,12 +55,12 @@
     "test": "vp test run --config ../../vite.config.ts --dir ."
   },
   "dependencies": {
+    "@cursor/sdk": "1.5.5",
     "@cheche/contracts": "workspace:*",
     "@cheche/provider-core": "workspace:*",
     "@cheche/shared": "workspace:*",
-    "@cursor/sdk": "1.5.2",
     "effect": "catalog:",
-    "jsonc-parser": "3.3.1",
+    "jsonc-parser": "catalog:",
     "yaml": "catalog:"
   },
   "devDependencies": {

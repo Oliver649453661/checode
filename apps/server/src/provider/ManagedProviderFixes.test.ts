@@ -207,11 +207,14 @@ describe("ManagedProviderFixes regression suite", () => {
 
           const localBinDir = NodePath.join(tmpRoot, "local-bin");
           NodeFS.mkdirSync(localBinDir, { recursive: true });
-          const localClaude = NodePath.join(localBinDir, "claude");
+          const localClaude = NodePath.join(
+            localBinDir,
+            platform === "win32" ? "claude.exe" : "claude",
+          );
           NodeFS.writeFileSync(localClaude, "#!/bin/sh\necho '2.1.100 (Claude Code)'\n", {
             mode: 0o755,
           });
-          process.env.PATH = `${localBinDir}:${origPath ?? ""}`;
+          process.env.PATH = `${localBinDir}${NodePath.delimiter}${origPath ?? ""}`;
 
           const baseDir = NodePath.join(tmpRoot, "checode-data");
           const userDataMarker = NodePath.join(baseDir, "userdata", "keep.txt");
@@ -246,7 +249,11 @@ describe("ManagedProviderFixes regression suite", () => {
           assert.isTrue(
             (finalState.executablePath ?? "").startsWith(NodePath.join(baseDir, "providers")),
           );
-          assert.isTrue(NodeFS.existsSync(NodePath.join(baseDir, "providers", "shims", "claude")));
+          assert.isTrue(
+            NodeFS.existsSync(
+              NodePath.join(baseDir, "providers", "shims", platform === "win32" ? "claude.cmd" : "claude"),
+            ),
+          );
 
           yield* controller.remove();
           const afterRemove = yield* controller.state;

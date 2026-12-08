@@ -1,4 +1,8 @@
-import type { TraceRecord, TraceSink } from "@cheche/shared/observability";
+import {
+  isDroppableRoutineOtlpRecord,
+  type TraceRecord,
+  type TraceSink,
+} from "@cheche/shared/observability";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -29,16 +33,27 @@ function isDroppableBrowserTrace(record: TraceRecord): boolean {
 }
 
 /** @public */
-export const make = (sink: TraceSink): BrowserTraceCollector["Service"] =>
+export const make = (
+  sink: TraceSink,
+  options: { readonly sampleRoutineSpans: boolean },
+): BrowserTraceCollector["Service"] =>
   BrowserTraceCollector.of({
     record: Effect.fnUntraced(function* (records) {
       yield* Effect.sync(() => {
         for (const record of records) {
           if (isDroppableBrowserTrace(record)) continue;
+          if (
+            options.sampleRoutineSpans &&
+            record.type === "otlp-span" &&
+            isDroppableRoutineOtlpRecord(record)
+          ) {
+            continue;
+          }
           sink.push(record);
         }
       });
     }),
   });
 
-export const layer = (sink: TraceSink) => Layer.succeed(BrowserTraceCollector, make(sink));
+export const layer = (sink: TraceSink, options: { readonly sampleRoutineSpans: boolean }) =>
+  Layer.succeed(BrowserTraceCollector, make(sink, options));

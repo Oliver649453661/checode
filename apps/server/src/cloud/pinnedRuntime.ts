@@ -25,6 +25,7 @@ import {
 } from "@cheche/shared/cliRelease";
 
 import * as HostProcess from "@cheche/shared/HostProcess";
+import * as HttpObservability from "@cheche/shared/httpObservability";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { windowsPowerShellPath } from "@cheche/shared/windowsSystem";
@@ -336,6 +337,8 @@ const fetchReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_release_asset")(
           cause,
         }),
     ),
+    // A mirror's query can sign the download under any name, such as a token or signature.
+    HttpObservability.redactingEveryUrlParam,
   );
 });
 

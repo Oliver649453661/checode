@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Resolves the real CLI entrypoint for subprocess tests.
 import * as NodeURL from "node:url";
 import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -71,7 +72,7 @@ it.live("loads the CLI with its cache settings only when the command needs it", 
     const normal = yield* run({});
     expect(normal.exitCode, normal.stderr).toBe(0);
     expect(normal.stderr).toContain("LOADED_CLI_MAIN");
-    const windows = process.platform === "win32";
+    const windows = (yield* HostProcess.Platform) === "win32";
     const canCache = !windows || isNonSystemWindowsDrivePath(root);
     const cacheDir = windows
       ? `${root}/home/cache/compile-cache`

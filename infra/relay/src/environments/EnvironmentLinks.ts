@@ -158,7 +158,7 @@ export class EnvironmentLinks extends Context.Service<
   }
 >()("checode-relay/environments/EnvironmentLinks") {}
 
-function agentAwarenessDeliveryUserKeyCondition(input: {
+export function agentAwarenessDeliveryUserKeyCondition(input: {
   readonly environmentId: string;
   readonly environmentPublicKey: string;
 }) {

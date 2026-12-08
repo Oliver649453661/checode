@@ -9,11 +9,13 @@ import {
 import {
   createAtomCommandScheduler,
   createRuntimeCommand,
+  runAtomCommand,
 } from "@cheche/client-runtime/state/runtime";
 import {
   DEFAULT_MANAGED_TUNNEL_LIMIT,
   type RelayClientDeviceRecord,
   type RelayClientEnvironmentRecord,
+  type RelayHostRequest,
   type RelayTunnelQuotaResponse,
 } from "@cheche/contracts/relay";
 import type { EnvironmentId } from "@cheche/contracts";
@@ -24,6 +26,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 
 import { runtime } from "../lib/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { relayEnvironmentDiscovery } from "../state/relay";
 
 const managedRelayAtomRuntime = Atom.runtime(
   Layer.effect(
@@ -34,7 +37,10 @@ const managedRelayAtomRuntime = Atom.runtime(
   ),
 );
 
-const managedRelayQueryManager = createManagedRelayQueryManager(managedRelayAtomRuntime);
+const managedRelayQueryManager = createManagedRelayQueryManager(managedRelayAtomRuntime, {
+  onHostLinked: (registry) =>
+    void runAtomCommand(registry, relayEnvironmentDiscovery.refreshAfterMutation, undefined),
+});
 
 const managedRelayMutationScheduler = createAtomCommandScheduler();
 
@@ -57,6 +63,34 @@ const EMPTY_TUNNEL_QUOTA_ATOM = Atom.make(
     defaultMaxTunnels: DEFAULT_MANAGED_TUNNEL_LIMIT,
   }),
 ).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:web:tunnel-quota:null"));
+
+export const decideManagedRelayHostRequestCommand = createRuntimeCommand(managedRelayAtomRuntime, {
+  label: "web:managed-relay:decide-host-request",
+  scheduler: managedRelayMutationScheduler,
+  concurrency: {
+    mode: "serial",
+    key: (input: { readonly accountId: string }) => input.accountId,
+  },
+  execute: (input: Parameters<typeof managedRelayQueryManager.decideHostRequest>[1], registry) =>
+    managedRelayQueryManager.decideHostRequest(registry, input),
+});
+
+const EMPTY_HOST_REQUESTS_ATOM = Atom.make(
+  AsyncResult.success<ReadonlyArray<RelayHostRequest>>([]),
+).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:web:host-requests:null"));
+
+/** Pending and approved machine requests. Polls while a component reads it. */
+export function useManagedRelayHostRequests() {
+  const accountId = useAtomValue(managedRelaySessionAtom)?.accountId ?? null;
+  const atom = accountId
+    ? managedRelayQueryManager.hostRequestsAtom(accountId)
+    : EMPTY_HOST_REQUESTS_ATOM;
+  const snapshot = readManagedRelaySnapshotState(useAtomValue(atom));
+  const refresh = () => {
+    if (accountId) managedRelayQueryManager.refreshHostRequests(appAtomRegistry, accountId);
+  };
+  return { ...snapshot, accountId, refresh };
+}
 
 function useManagedRelayTunnelQuota() {
   const session = useAtomValue(managedRelaySessionAtom);

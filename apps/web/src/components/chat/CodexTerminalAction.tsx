@@ -27,23 +27,23 @@ import { Spinner } from "../ui/spinner";
 function formatForkReason(reason: string, gt: ReturnType<typeof useGT>): string {
   switch (reason) {
     case "This thread cannot launch a native terminal.":
-      return gt("This thread cannot launch a native terminal.");
+      return gt`This thread cannot launch a native terminal.`;
     case "This Codex run has no forkable completed boundary.":
-      return gt("This Codex run has no forkable completed boundary.");
+      return gt`This Codex run has no forkable completed boundary.`;
     case "Select the original existing Codex CLI instance to continue in a terminal.":
-      return gt("Select the original existing Codex CLI instance to continue in a terminal.");
+      return gt`Select the original existing Codex CLI instance to continue in a terminal.`;
     case "The original working directory is unavailable.":
-      return gt("The original working directory is unavailable.");
+      return gt`The original working directory is unavailable.`;
     case "Finish the pending turn or approval before continuing in a terminal.":
-      return gt("Finish the pending turn or approval before continuing in a terminal.");
+      return gt`Finish the pending turn or approval before continuing in a terminal.`;
     case "Codex did not record a native turn boundary for this run.":
-      return gt("Codex did not record a native turn boundary for this run.");
+      return gt`Codex did not record a native turn boundary for this run.`;
     case "The previous fork has no confirmed result.":
-      return gt("The previous fork has no confirmed result.");
+      return gt`The previous fork has no confirmed result.`;
     case "Recheck the native session before creating a copy.":
-      return gt("Recheck the native session before creating a copy.");
+      return gt`Recheck the native session before creating a copy.`;
     case "The copy is saved. Retry to reopen its terminal.":
-      return gt("The copy is saved. Retry to reopen its terminal.");
+      return gt`The copy is saved. Retry to reopen its terminal.`;
     default:
       return reason;
   }
@@ -79,18 +79,16 @@ export function CodexTerminalAction({ source }: { source: ScopedThreadRef }) {
     >
       <Button size="sm" variant="ghost" onClick={() => setOpen(true)}>
         <TerminalIcon aria-hidden className="size-3.5" />
-        {gt("Continue in terminal")}
+        {gt`Continue in terminal`}
       </Button>
       <DialogPopup className="max-w-md" showCloseButton={!busy}>
         <DialogHeader>
           <div className="flex size-9 items-center justify-center rounded-lg border border-border/70 bg-muted/60">
             <TerminalIcon aria-hidden className="size-4.5 text-muted-foreground" />
           </div>
-          <DialogTitle>{gt("Open an independent Codex copy")}</DialogTitle>
+          <DialogTitle>{gt`Open an independent Codex copy`}</DialogTitle>
           <DialogDescription>
-            {gt(
-              "Forks this conversation at the latest completed turn and resumes it in a new terminal session.",
-            )}
+            {gt`Forks this conversation at the latest completed turn and resumes it in a new terminal session.`}
           </DialogDescription>
         </DialogHeader>
         {open ? (
@@ -173,12 +171,12 @@ function ForkDetails({
         {info._tag === "Initial" ? (
           <div className="flex items-center gap-2.5 py-1 text-sm text-muted-foreground">
             <Spinner size="sm" />
-            <span>{gt("Loading…")}</span>
+            <span>{gt`Loading…`}</span>
           </div>
         ) : info._tag === "Failure" ? (
           <Alert variant="error">
             <CircleAlertIcon />
-            <AlertTitle>{gt("Could not read the fork boundary.")}</AlertTitle>
+            <AlertTitle>{gt`Could not read the fork boundary.`}</AlertTitle>
           </Alert>
         ) : (
           <div className="space-y-3">
@@ -193,7 +191,7 @@ function ForkDetails({
                 {accountLabel && (
                   <div className="flex items-baseline justify-between gap-3">
                     <dt className="shrink-0 text-xs font-medium text-muted-foreground">
-                      {gt("Codex instance")}
+                      {gt`Codex instance`}
                     </dt>
                     <dd className="min-w-0 truncate font-medium text-foreground">{accountLabel}</dd>
                   </div>
@@ -202,7 +200,7 @@ function ForkDetails({
                   <div className="space-y-1">
                     <dt className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                       <FolderIcon aria-hidden className="size-3.5 shrink-0" />
-                      {gt("Working directory")}
+                      {gt`Working directory`}
                     </dt>
                     <dd className="break-all font-mono text-xs leading-relaxed text-foreground select-text">
                       {cwd}
@@ -222,11 +220,11 @@ function ForkDetails({
       </DialogPanel>
       <DialogFooter>
         <DialogClose render={<Button variant="outline" disabled={busy} />}>
-          {available ? gt("Cancel") : gt("Close")}
+          {available ? gt`Cancel` : gt`Close`}
         </DialogClose>
         <DialogAction disabled={busy || !available} onClick={() => void handleOpenTerminal()}>
           {busy ? <Spinner /> : <TerminalIcon aria-hidden />}
-          {gt("Open terminal copy")}
+          {gt`Open terminal copy`}
         </DialogAction>
       </DialogFooter>
     </>

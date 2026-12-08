@@ -16,14 +16,13 @@ it("removes URL credentials, query parameters, and fragments from error transpor
 
 it.each([
   ["git@github.com:Cheche/checode.git", "Cheche/checode"],
-  ["git@github.com:/Cheche/checode.git", "Cheche/checode"],
-  ["github.com:Cheche/checode.git", "Cheche/checode"],
-  ["github.com:/Cheche/checode.git", "Cheche/checode"],
   ["gitlab.com:Cheche/platform/checode", "Cheche/platform/checode"],
-  ["hg::user@host:Owner/Repo.git", null],
   ["https://github.com/Cheche/checode.git", "Cheche/checode"],
-  ["https://github.com/Cheche/checode.git?view=compact", "Cheche/checode"],
-  ["https://github.com/Cheche/checode.git#section", "Cheche/checode"],
+  ["https://dev.azure.com/Acme/My Project/_git/My Repo", "Acme/My Project/_git/My Repo"],
+  ["ssh://git@git.example.test/Team Repos/My App.git", "Team Repos/My App"],
+  ["https://dev azure.com/Acme/Repo", null],
+  ["https://dev.azure.com/Acme/My\tProject/_git/My Repo", null],
+  ["https://dev.azure.com/Acme/ /My Repo", null],
   ["C:/repos/checode", null],
   ["file:///tmp/Cheche/checode.git", null],
 ])("reads the repository path of %s", (remoteUrl, expected) => {
