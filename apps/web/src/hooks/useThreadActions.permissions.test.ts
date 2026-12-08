@@ -432,6 +432,22 @@ describe("thread action permissions", () => {
     expect(threadPanelStatePresence(target)).toEqual(panelStateCleared);
   });
 
+  it("keeps a worktree another thread acquired during deletion confirmation", async () => {
+    state.scopes
+      .get(secondary)!
+      .add(AuthOrchestrationOperateScope)
+      .add(AuthSourceControlWriteScope);
+    const original = state.threads[0]!;
+    original.worktreePath = "/worktrees/thread";
+    state.confirm.mockImplementationOnce(async () => {
+      state.threads.push({ ...original, id: ThreadId.make("new-owner") });
+      return true;
+    });
+    expect((await useThreadActions().deleteThread(target))._tag).toBe("Success");
+    expect(state.confirm).toHaveBeenCalledOnce();
+    expect(state.requests.map((request) => request.action)).toEqual(["stopSession", "delete"]);
+  });
+
   it("offers to delete the worktree that only its side chats share", async () => {
     state.scopes
       .get(secondary)!
