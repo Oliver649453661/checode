@@ -97,6 +97,10 @@ jobs:
       - name: Test
         shell: pwsh
         run: |
+          if ($env:RUNNER_TEMP -and $env:RUNNER_TEMP -notmatch '^[Cc]:') {
+            $env:TEMP = $env:RUNNER_TEMP
+            $env:TMP = $env:RUNNER_TEMP
+          }
           $package = '${{ inputs.package }}'
           $files = '${{ inputs.files }}'
           if ($package -eq '') {

@@ -23,6 +23,7 @@ describe("formatMessageTimestamp", () => {
 
   it("follows a system time zone change", () => {
     const previous = process.env.TZ;
+    const originalZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     vi.useFakeTimers({ now: 0 });
     const sameDay = "2026-11-07T04:45:43.877Z";
     const earlierInWeek = "2026-11-04T20:00:00.000Z";
@@ -46,16 +47,20 @@ describe("formatMessageTimestamp", () => {
       );
     } finally {
       vi.useRealTimers();
-      if (previous === undefined) delete process.env.TZ;
-      else process.env.TZ = previous;
+      if (previous === undefined) {
+        // On Windows, deleting TZ alone leaves Node's resolved zone stuck on the last assigned TZ.
+        process.env.TZ = originalZone;
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = previous;
+      }
     }
   });
 });
 
 describe("createMessageTimeFormatter", () => {
-  const now = new Date(2026, 0, 1, 20, 0).getTime();
-
   it("follows the system clock preference over the locale's hour cycle", () => {
+    const now = new Date(2026, 0, 1, 20, 0).getTime();
     const format24 = createMessageTimeFormatter(true, "en-US");
     expect(format24(new Date(2026, 0, 1, 15, 7).toISOString(), now)).toBe("15:07");
     expect(format24(new Date(2026, 0, 1, 0, 7).toISOString(), now)).toBe("00:07");
