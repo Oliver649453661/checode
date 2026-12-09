@@ -1055,6 +1055,40 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
+  it.effect("forwards ELECTRON_CACHE to electronDownload.cache when set", () =>
+    Effect.gen(function* () {
+      const configured = yield* createBuildConfig(
+        "win",
+        "nsis",
+        "0.8.0",
+        false,
+        false,
+        undefined,
+        undefined,
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({ env: { ELECTRON_CACHE: "D:\\electron-cache\\electron" } }),
+          ),
+        ),
+      );
+      assert.deepStrictEqual(configured.electronDownload, {
+        cache: "D:\\electron-cache\\electron",
+      });
+
+      const unconfigured = yield* createBuildConfig(
+        "win",
+        "nsis",
+        "0.8.0",
+        false,
+        false,
+        undefined,
+        undefined,
+      ).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))));
+      assert.notProperty(unconfigured, "electronDownload");
+    }),
+  );
+
   it.effect("stages the Linux CLI archive verbatim with its SHA-256 sidecar", () =>
     Effect.scoped(
       Effect.gen(function* () {

@@ -2892,6 +2892,14 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     ],
   };
   const updateChannel = resolveDesktopUpdateChannel(version);
+  // electron-builder 26 downloads Electron through @electron/get 5, which ignores ELECTRON_CACHE
+  // unless passed explicitly as electronDownload.cache.
+  const electronCache = Option.getOrUndefined(
+    yield* Config.String("ELECTRON_CACHE").pipe(Config.option),
+  )?.trim();
+  if (electronCache) {
+    buildConfig.electronDownload = { cache: electronCache };
+  }
   // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
   buildConfig.publish = null;
   if (!isDesktopPreviewVersion(version)) {
