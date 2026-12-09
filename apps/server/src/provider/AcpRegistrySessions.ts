@@ -12,6 +12,7 @@ import {
 import * as AcpRegistryRuntimeCoordinator from "@cheche/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
 import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
 import type { ProviderInstance } from "@cheche/provider-core/server/driver";
+import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -54,6 +55,11 @@ export class AcpRegistrySessions extends Context.Service<
       readonly instanceId: ProviderInstanceId;
       readonly sessionId: string;
     }) => Effect.Effect<ThreadId | null, AcpRegistryOperationError>;
+    readonly findOwners: (input: {
+      readonly driver: ProviderDriverKind;
+      readonly instanceId: ProviderInstanceId;
+      readonly sessionIds: ReadonlyArray<string>;
+    }) => Effect.Effect<ReadonlyMap<string, ThreadId>, AcpRegistryOperationError>;
     /**
      * Binds a native ACP session to a Che thread and copies its history in. Importing a
      * session whose thread still lacks its history repairs that thread instead.
@@ -87,11 +93,12 @@ const make = Effect.gen(function* () {
       JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = provider.thread_id
       WHERE provider.driver = ${input.driver}
         AND provider.provider_instance_id = ${input.instanceId}
-        AND json_extract(provider.payload_json, '$.nativeThreadRef.nativeId') = ${input.sessionId}
+        AND CASE WHEN json_valid(provider.payload_json) THEN json_extract(provider.payload_json, '$.nativeThreadRef.nativeId') END = ${input.sessionId}
         AND thread.deleted_at IS NULL
       ORDER BY thread.updated_at DESC
       LIMIT 1
     `.pipe(
+      NodeSqliteClient.readOnly,
       Effect.mapError(
         (cause) =>
           new AcpRegistryOperationError({
@@ -102,6 +109,47 @@ const make = Effect.gen(function* () {
       ),
     );
     return rows[0] ? ThreadId.make(rows[0].thread_id) : null;
+  });
+
+  const findOwners = Effect.fn("AcpRegistrySessions.findOwners")(function* (input: {
+    readonly driver: ProviderDriverKind;
+    readonly instanceId: ProviderInstanceId;
+    readonly sessionIds: ReadonlyArray<string>;
+  }) {
+    const uniqueSessionIds = [...new Set(input.sessionIds)];
+    if (uniqueSessionIds.length === 0) return new Map<string, ThreadId>();
+    const rows = yield* sql<{
+      readonly session_id: string;
+      readonly thread_id: string;
+    }>`
+      SELECT
+        CASE WHEN json_valid(provider.payload_json) THEN json_extract(provider.payload_json, '$.nativeThreadRef.nativeId') END AS session_id,
+        provider.thread_id
+      FROM orchestration_v2_projection_provider_threads AS provider
+      JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = provider.thread_id
+      WHERE provider.driver = ${input.driver}
+        AND provider.provider_instance_id = ${input.instanceId}
+        AND CASE WHEN json_valid(provider.payload_json) THEN json_extract(provider.payload_json, '$.nativeThreadRef.nativeId') END IN ${sql.in(uniqueSessionIds)}
+        AND thread.deleted_at IS NULL
+      ORDER BY thread.updated_at DESC
+    `.pipe(
+      NodeSqliteClient.readOnly,
+      Effect.mapError(
+        (cause) =>
+          new AcpRegistryOperationError({
+            reason: "session_import_failed",
+            message: "Could not inspect ACP session ownership.",
+            cause,
+          }),
+      ),
+    );
+    const owners = new Map<string, ThreadId>();
+    for (const row of rows) {
+      if (!owners.has(row.session_id)) {
+        owners.set(row.session_id, ThreadId.make(row.thread_id));
+      }
+    }
+    return owners;
   });
 
   const project = Effect.fn("AcpRegistrySessions.project")(function* (projectId: ProjectId) {
@@ -270,7 +318,7 @@ const make = Effect.gen(function* () {
     return { threadId: launchedThreadId, imported: true } as const;
   }, coordinator.withSessionMutation);
 
-  return AcpRegistrySessions.of({ project, sessionManager, findOwner, importSession });
+  return AcpRegistrySessions.of({ project, sessionManager, findOwner, findOwners, importSession });
 });
 
 export const layer = Layer.effect(AcpRegistrySessions, make);

@@ -435,7 +435,7 @@ export function createEnvironmentThreadDetailAtoms<E>(
 
   const queueWorkflowAtomFamily = Atom.family((key: string) => {
     let previous: Pick<
-      OrchestrationV2ThreadProjection,
+      ThreadStructure,
       "thread" | "runs" | "messages" | "providerThreads" | "providerSessions" | "providerTurns"
     > | null = null;
     let previousStopRequested = false;
@@ -443,9 +443,10 @@ export function createEnvironmentThreadDetailAtoms<E>(
     let stopRequested = false;
     let value: ThreadQueueWorkflowState | null = null;
     return Atom.make((get) => {
-      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
-      // The structure holds through streamed text, so Stop is checked without a scan per chunk.
+      // Queue workflow only reads user messages, runs, and provider state, so subscribe to the
+      // quiet structure atom instead of re-evaluating on every streamed assistant text delta.
       const structure = get(quietThreadAtomFamily(key));
+      const projection = structure?.projection ?? null;
       if (structure !== previousStructure) {
         previousStructure = structure;
         stopRequested =
@@ -502,10 +503,10 @@ export function createEnvironmentThreadDetailAtoms<E>(
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-run-stop:${key}`));
   });
   const queuedCountAtomFamily = Atom.family((key: string) => {
-    let previous: Pick<OrchestrationV2ThreadProjection, "runs" | "messages"> | null = null;
+    let previous: Pick<ThreadStructure, "runs" | "messages"> | null = null;
     let count = 0;
     return Atom.make((get) => {
-      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+      const projection = get(quietThreadAtomFamily(key))?.projection ?? null;
       if (projection === null) {
         previous = null;
         count = 0;

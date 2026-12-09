@@ -317,6 +317,11 @@ parentPort.on("message", (request) => {
           parentPort.postMessage({ id, rows });
         }
       }
+    } else if (!raw && /^\\s*PRAGMA\\s+incremental_vacuum\\b/i.test(sql)) {
+      // PRAGMA incremental_vacuum reports 0 columns, so statement.run() only steps once (1 page).
+      // Stepping to completion with statement.all() frees all requested pages in one call.
+      statement.all(...params);
+      parentPort.postMessage({ id, rows: [] });
     } else {
       // A discarded result is read as BigInt: see the same line in the in-process client.
       if (!raw) statement.setReadBigInts(true);
@@ -889,6 +894,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
       }).pipe(Effect.orDie),
     );
     const statementReaderCache = new WeakMap<NodeSqlite.StatementSync, boolean>();
+    const statementIncrementalVacuumCache = new WeakMap<NodeSqlite.StatementSync, boolean>();
     const hasRows = (statement: NodeSqlite.StatementSync): boolean => {
       const cached = statementReaderCache.get(statement);
       if (cached !== undefined) {
@@ -901,7 +907,13 @@ const make = Effect.fn("makeWithDatabase")(function* (
 
     const prepare = (sql: string) =>
       Effect.try({
-        try: () => db.prepare(sql),
+        try: () => {
+          const statement = db.prepare(sql);
+          if (/^\s*PRAGMA\s+incremental_vacuum\b/i.test(sql)) {
+            statementIncrementalVacuumCache.set(statement, true);
+          }
+          return statement;
+        },
         catch: (cause) =>
           new SqlError({
             reason: classifyError(cause, "Failed to prepare statement", "prepare"),
@@ -931,6 +943,9 @@ const make = Effect.fn("makeWithDatabase")(function* (
             arrays = mode === "values";
             if (arrays) statement.setReturnArrays(true);
             result = Exit.succeed(statement.all(...(params as any)));
+          } else if (mode !== "raw" && statementIncrementalVacuumCache.get(statement) === true) {
+            statement.all(...(params as any));
+            result = Exit.succeed([]);
           } else {
             // `run` reports the connection's last insert rowid even for BEGIN. One above 2^53
             // throws on conversion after the statement already took effect, so a discarded

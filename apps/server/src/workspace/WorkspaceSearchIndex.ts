@@ -1478,7 +1478,12 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           doFullScan = true;
           break;
         }
-        dirtyDirs.add(parentPathOf(rel) ?? "");
+        const parentDir = parentPathOf(rel) ?? "";
+        if (!scannedByDirectory.has(parentDir)) {
+          doFullScan = true;
+          break;
+        }
+        dirtyDirs.add(parentDir);
       }
       if (!doFullScan && dirtyDirs.size > 0) {
         const updated = yield* Effect.forEach(
@@ -1562,21 +1567,55 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     if (full) fullSymlinkRescanNeeded = true;
     symlinkScanStale = true;
   };
-  const isKnownLink = (absolutePath: string) =>
-    [cwd, root].some((base) =>
-      knownLinkPaths.has(toPosixPath(path.relative(base, absolutePath), hostIsWindows)),
-    );
-  const onWatchBatch = (events: ReadonlyArray<WatchEvent>) => {
-    // fff answers an ignore-file edit by rescanning the folder, reported as one `rescan` event.
-    if (events.some((event) => event.kind === "rescan" || IGNORE_FILE_PATH.test(event.path))) {
-      ignoreFilesGeneration += 1;
+  const relativeWatchPath = (absolutePath: string): string | undefined => {
+    for (const base of [cwd, root]) {
+      const rel = toPosixPath(path.relative(base, absolutePath), hostIsWindows);
+      if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+        return rel;
+      }
     }
-    // fff reports a link replaced in place as `modified`, so edits to known links count too.
-    const editsOnly = events.every(
-      (event) =>
-        event.kind === "modified" && !IGNORE_FILE_PATH.test(event.path) && !isKnownLink(event.path),
+    return undefined;
+  };
+  const isKnownLink = (absolutePath: string) => {
+    if (knownLinkPaths.size === 0) return false;
+    return (
+      knownLinkPaths.has(toPosixPath(path.relative(cwd, absolutePath), hostIsWindows)) ||
+      (root !== cwd &&
+        knownLinkPaths.has(toPosixPath(path.relative(root, absolutePath), hostIsWindows)))
     );
-    if (!editsOnly) invalidateSymlinkScan();
+  };
+  const MAX_INCREMENTAL_SYMLINK_EVENTS = 256;
+  const onWatchBatch = (events: ReadonlyArray<WatchEvent>) => {
+    let needsFullScan = false;
+    let hasSymlinkImpact = false;
+    // fff answers an ignore-file edit by rescanning the folder, reported as one `rescan` event.
+    for (const event of events) {
+      const isRescanOrIgnore = event.kind === "rescan" || IGNORE_FILE_PATH.test(event.path);
+      if (isRescanOrIgnore) {
+        ignoreFilesGeneration += 1;
+        needsFullScan = true;
+        hasSymlinkImpact = true;
+        continue;
+      }
+      // fff reports a link replaced in place as `modified`, so edits to known links count too.
+      if (event.kind === "modified" && !isKnownLink(event.path)) {
+        continue;
+      }
+      hasSymlinkImpact = true;
+      if (needsFullScan || dirtySymlinkEventPaths.size >= MAX_INCREMENTAL_SYMLINK_EVENTS) {
+        needsFullScan = true;
+        continue;
+      }
+      const rel = relativeWatchPath(event.path);
+      if (rel === undefined) {
+        needsFullScan = true;
+      } else {
+        dirtySymlinkEventPaths.add(rel);
+      }
+    }
+    if (hasSymlinkImpact) {
+      invalidateSymlinkScan(needsFullScan);
+    }
   };
   // fff refuses subscriptions until its watcher is up, which can trail the initial scan, so
   // each read retries until one is in place. Subscribing waits on fff's picker lock, which its

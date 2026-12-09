@@ -364,6 +364,115 @@ function bundledDevStableNamesPlugin(): Plugin {
   };
 }
 
+// @betteroffice/xlsx bundles both a full WASM and a "lean" WASM (5.49 MB). Our spreadsheet
+// worker always calls `initWasm()` with the default `full = true`, so the lean branch is dead.
+const XLSX_LEAN_WASM_URL =
+  /new URL\((["'])\.\/generated\/xlsx_wasm_lean_bg\.wasm\1,\s*import\.meta\.url\)/g;
+function fullXlsxWasmOnlyPlugin(): Plugin {
+  return {
+    name: "checode:full-xlsx-wasm-only",
+    transform(code, id) {
+      if (!/[/\\]@betteroffice[/\\]xlsx[/\\]dist[/\\]/.test(id)) return;
+      if (!code.includes("xlsx_wasm_lean_bg.wasm")) return;
+      const rewritten = code.replace(
+        XLSX_LEAN_WASM_URL,
+        'new URL("./generated/xlsx_wasm_bg.wasm", import.meta.url)',
+      );
+      return rewritten === code ? undefined : { code: rewritten, map: null };
+    },
+  };
+}
+
+// CheCode strictly uses the self-contained @pierre/highlights WASM tokenizer everywhere in
+// production (see PREFERRED_HIGHLIGHTER = "highlights"). Stubbing @pierre/diffs' unused Shiki
+// backend in production builds omits ~15 MB of dead TextMate grammars & duplicate Shiki WASM
+// while keeping dev/test runs untouched for backend-matrix tests.
+const DIFFS_SHIKI_BACKEND =
+  /[/\\]@pierre[/\\]diffs[/\\]dist[/\\](?:highlighter[/\\]backends[/\\]shiki|worker[/\\]shiki-[^/\\]+)\.js$/;
+function highlightsOnlyPlugin(): Plugin {
+  return {
+    name: "checode:highlights-only",
+    apply: "build",
+    load(id) {
+      if (!DIFFS_SHIKI_BACKEND.test(id)) return;
+      return [
+        "export class ShikiHighlighter {",
+        '  static create() { throw new Error("Shiki backend is omitted; CheCode uses highlights."); }',
+        "}",
+      ].join("\n");
+    },
+  };
+}
+
+// Because index.html boots via src/bootstrap.ts (for ChunkReloadGuard) which dynamically imports
+// src/main.tsx, Vite only emits modulepreload tags for bootstrap.ts. Inject main.tsx's static JS
+// dependencies and stylesheet into index.html so the browser preload scanner fetches them on byte 0
+// instead of waiting for a full serial RTT waterfall.
+function bootstrapMainPreloadPlugin(): Plugin {
+  return {
+    name: "checode:bootstrap-main-preload",
+    apply: "build",
+    transformIndexHtml: {
+      order: "post",
+      handler(html, ctx) {
+        if (!ctx.bundle || !ctx.filename.endsWith("index.html")) return html;
+        const mainChunk = Object.values(ctx.bundle).find(
+          (entry) =>
+            entry.type === "chunk" &&
+            typeof entry.facadeModuleId === "string" &&
+            /[/\\]src[/\\]main\.tsx$/.test(entry.facadeModuleId),
+        );
+        if (!mainChunk || mainChunk.type !== "chunk") return html;
+
+        const visited = new Set<string>();
+        const jsHrefs: Array<string> = [];
+        const cssHrefs = new Set<string>();
+        const walk = (fileName: string) => {
+          if (visited.has(fileName)) return;
+          visited.add(fileName);
+          const item = ctx.bundle?.[fileName];
+          if (!item || item.type !== "chunk") return;
+          jsHrefs.push(fileName);
+          const importedCss = (item as unknown as { viteMetadata?: { importedCss?: Set<string> } })
+            .viteMetadata?.importedCss;
+          if (importedCss) {
+            for (const cssFile of importedCss) cssHrefs.add(cssFile);
+          }
+          for (const dep of item.imports) walk(dep);
+        };
+        walk(mainChunk.fileName);
+
+        const tags: Array<{
+          tag: "link";
+          attrs: Record<string, string | boolean>;
+          injectTo: "head";
+        }> = [];
+        for (const cssFile of cssHrefs) {
+          const href = `/${cssFile}`;
+          if (!html.includes(`href="${href}"`)) {
+            tags.push({
+              tag: "link",
+              attrs: { rel: "stylesheet", crossorigin: true, href },
+              injectTo: "head",
+            });
+          }
+        }
+        for (const jsFile of jsHrefs) {
+          const href = `/${jsFile}`;
+          if (!html.includes(`href="${href}"`)) {
+            tags.push({
+              tag: "link",
+              attrs: { rel: "modulepreload", crossorigin: true, href },
+              injectTo: "head",
+            });
+          }
+        }
+        return tags;
+      },
+    },
+  };
+}
+
 // Stamps index.html's title with the name branding.ts resolves once the app
 // loads, so a tab opens on the right channel instead of flashing another's.
 // Desktop swaps in its injected branding from an inline script in index.html.
@@ -414,10 +523,13 @@ export default defineConfig(({ command, mode }) => {
     assetsInclude: ["**/*.wasm"],
     plugins: [
       bootstrapTitlePlugin(),
+      bootstrapMainPreloadPlugin(),
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
       dropUnreferencedAssetsPlugin(),
       wholeCjkFontsOnlyPlugin(),
+      fullXlsxWasmOnlyPlugin(),
+      highlightsOnlyPlugin(),
       builtDev
         ? undefined
         : thirdPartyLicensesPlugin({
@@ -529,6 +641,10 @@ export default defineConfig(({ command, mode }) => {
       outDir: "dist",
       emptyOutDir: true,
       manifest: true,
+      // Match Electron Chromium & modern browser baselines already required by src/index.css
+      // (native light-dark(), color-mix(in oklab), :has(), @starting-style) to avoid bulky CSS fallbacks.
+      target: ["chrome130", "safari17.5", "firefox128"],
+      cssTarget: ["chrome130", "safari17.5", "firefox128"],
       sourcemap: buildSourcemap,
       ...(builtDev ? { watch: { exclude: rolldownWatchExclude } } : {}),
       rolldownOptions: {
@@ -542,7 +658,15 @@ export default defineConfig(({ command, mode }) => {
         },
       },
     },
-    worker: { format: "es", plugins: () => [wholeCjkFontsOnlyPlugin()] },
+    worker: {
+      format: "es",
+      plugins: () => [
+        wholeCjkFontsOnlyPlugin(),
+        fullXlsxWasmOnlyPlugin(),
+        highlightsOnlyPlugin(),
+        dropUnreferencedAssetsPlugin(),
+      ],
+    },
     test: {
       projects: [
         ...(namesUnitTest === false ? [] : [defineProject(unitTestProject)]),

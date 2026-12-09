@@ -31,7 +31,7 @@ import {
   type AttachmentUploadState,
 } from "../../lib/attachmentUploadState";
 import { useAttachmentUploadProgress } from "../../hooks/useAttachmentUploadProgress";
-import { isHeicImageFile } from "../../lib/imageCompression";
+import { isHeicImageFile } from "../../lib/heicFile";
 import {
   type PendingSnapShotAnimation,
   scheduleSnapShotAnimationDestination,

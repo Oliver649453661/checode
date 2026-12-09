@@ -218,12 +218,12 @@ const startLocalBackend = Effect.gen(function* () {
   });
   yield* installDesktopIpcHandlers();
   yield* logBootstrapInfo("bootstrap ipc handlers registered");
-  // Before any window: the preload merges these items before the app reads storage.
-  yield* (yield* DesktopLegacyLocalStorage.DesktopLegacyLocalStorage).load(
-    yield* (yield* DesktopAppIdentity.DesktopAppIdentity).resolveUserDataPath,
-  );
+  const legacyLocalStorage = yield* DesktopLegacyLocalStorage.DesktopLegacyLocalStorage;
+  const userDataPath = yield* (yield* DesktopAppIdentity.DesktopAppIdentity).resolveUserDataPath;
 
   if (!settings.localEnvironmentEnabled) {
+    // Before any window: the preload merges these items before the app reads storage.
+    yield* legacyLocalStorage.load(userDataPath);
     yield* logBootstrapInfo("bootstrap skipping local environment (disabled in settings)");
     return false;
   }
@@ -235,12 +235,24 @@ const startLocalBackend = Effect.gen(function* () {
     return yield* new DesktopDevelopmentBackendPortRequiredError();
   }
 
-  yield* DesktopBackendPool.recoverLocalBackend;
+  // Overlap legacy local-storage read, backend recovery/ownership check, and backend port scan.
+  const [, ownershipAvailable, backendPortSelection] = yield* Effect.all(
+    [
+      legacyLocalStorage.load(userDataPath),
+      DesktopBackendPool.recoverLocalBackend.pipe(
+        Effect.andThen(
+          settings.wslOnly && settings.wslBackendEnabled
+            ? Effect.succeed(true)
+            : DesktopHomeOwner.awaitHomeOwnershipRelease(),
+        ),
+      ),
+      resolveDesktopBackendPort(environment.configuredBackendPort),
+    ],
+    { concurrency: "unbounded" },
+  );
+
   // A backend started while another server holds this home's lock can only exit with code 78.
-  if (
-    !(settings.wslOnly && settings.wslBackendEnabled) &&
-    !(yield* DesktopHomeOwner.awaitHomeOwnershipRelease())
-  ) {
+  if (!ownershipAvailable) {
     const owner = yield* DesktopHomeOwner.readLiveHomeOwner();
     yield* logBootstrapWarning("bootstrap found another server owning the Che home", {
       owner: Option.getOrNull(owner),
@@ -253,7 +265,6 @@ const startLocalBackend = Effect.gen(function* () {
     return false;
   }
 
-  const backendPortSelection = yield* resolveDesktopBackendPort(environment.configuredBackendPort);
   const backendPort = backendPortSelection.port;
   yield* logBootstrapInfo(
     backendPortSelection.selectedByScan
@@ -460,7 +471,8 @@ const startup = Effect.gen(function* () {
   );
   yield* watchLocalEnvironmentBootstraps().pipe(Effect.forkScoped);
   yield* previewPasskeys.configure;
-  yield* applicationMenu.configure;
+  // Build native application menu concurrently so it does not gate main window creation / first paint.
+  yield* applicationMenu.configure.pipe(Effect.forkScoped);
   // Portal identity is prepared pre-ready; MIME helpers must not gate the backend or window.
   yield* linuxUrlHandler.register.pipe(Effect.forkScoped);
   yield* bootstrap(backendStarted).pipe(

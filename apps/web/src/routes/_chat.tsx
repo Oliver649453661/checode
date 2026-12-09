@@ -1,6 +1,6 @@
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
+import { lazy, Suspense } from "react";
 
-import { ThreadRouteView } from "../components/ThreadRouteView";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
 import { SidebarInset } from "../components/ui/sidebar";
@@ -8,6 +8,12 @@ import { resolveThreadRouteTarget } from "../threadRoutes";
 import { retainThreadFindForRoute } from "../components/chat/threadFindStore";
 import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
+
+const loadThreadRouteView = () =>
+  import("../components/ThreadRouteView").then((module) => ({
+    default: module.ThreadRouteView,
+  }));
+const LazyThreadRouteView = lazy(loadThreadRouteView);
 
 function ChatRouteLayout() {
   // Render both routes here so draft promotion keeps the same ChatView mounted.
@@ -18,7 +24,9 @@ function ChatRouteLayout() {
         <ThreadLinkPrompt threadRef={shownTarget.threadRef} />
       ) : null}
       {shownTarget ? (
-        <ThreadRouteView target={shownTarget} background={modalOpen} />
+        <Suspense fallback={<SidebarInset className="h-dvh" />}>
+          <LazyThreadRouteView target={shownTarget} background={modalOpen} />
+        </Suspense>
       ) : modalOpen ? (
         <SidebarInset className="h-dvh" />
       ) : (
@@ -31,12 +39,15 @@ function ChatRouteLayout() {
 }
 
 export const Route = createFileRoute("/_chat")({
-  beforeLoad: async ({ context, location }) => {
+  beforeLoad: async ({ context, location, params }) => {
     if (
       context.authGateState.status !== "authenticated" &&
       context.authGateState.status !== "hosted-static"
     ) {
       throw redirect({ to: "/pair", replace: true });
+    }
+    if (resolveThreadRouteTarget(params) !== null) {
+      void loadThreadRouteView();
     }
     return { appModalPage: isAppModalPage(location.pathname) };
   },

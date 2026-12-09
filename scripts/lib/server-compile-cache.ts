@@ -53,11 +53,32 @@ export function seedPreparedCache(prepared: string, active: string, runtime: str
         active,
         cacheKey(active, NodePath.join(NodePath.dirname(prepared), entry.module)),
       );
-      try {
-        // Node replaces cache files atomically. A directory link would instead allow writes into signed resources.
-        if (process.platform === "win32") NodeFS.linkSync(source, destination);
-        else NodeFS.symlinkSync(source, destination);
-      } catch {}
+      if (!NodeFS.existsSync(destination)) {
+        try {
+          // Node replaces cache files atomically. A directory link would instead allow writes into signed resources.
+          if (process.platform === "win32") {
+            try {
+              NodeFS.linkSync(source, destination);
+            } catch (error) {
+              // Hard links fail with EXDEV when the app is installed on another volume (e.g. D:/E:)
+              // from the compile cache root (e.g. C:\Users\...\Temp). Copy atomically into the persistent cache instead.
+              if ((error as NodeJS.ErrnoException | null)?.code === "EXDEV") {
+                const tempDestination = `${destination}.${process.pid}.tmp`;
+                try {
+                  NodeFS.copyFileSync(source, tempDestination);
+                  NodeFS.renameSync(tempDestination, destination);
+                } catch {
+                  try {
+                    NodeFS.rmSync(tempDestination, { force: true });
+                  } catch {}
+                }
+              }
+            }
+          } else {
+            NodeFS.symlinkSync(source, destination);
+          }
+        } catch {}
+      }
       if (!NodeFS.existsSync(destination)) return false;
     }
     return true;

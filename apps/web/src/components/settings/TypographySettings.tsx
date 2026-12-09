@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   DEFAULT_UNIFIED_SETTINGS,
   MAX_CODE_FONT_SIZE,
@@ -28,8 +28,17 @@ import {
   TYPOGRAPHY_ADVANCED_STORAGE_KEY,
 } from "../../appearanceFonts";
 import { AdvancedSettings } from "./AdvancedSettings";
-import { CodeFontPreview, PromptFontPreview, TerminalFontPreview } from "./SettingsFontPreviews";
 import { discoverInstalledFonts, FontFamilyPicker, useFontEnumeration } from "./FontFamilyPicker";
+
+const LazyPromptFontPreview = lazy(() =>
+  import("./SettingsFontPreviews").then((module) => ({ default: module.PromptFontPreview })),
+);
+const LazyCodeFontPreview = lazy(() =>
+  import("./SettingsFontPreviews").then((module) => ({ default: module.CodeFontPreview })),
+);
+const LazyTerminalFontPreview = lazy(() =>
+  import("./SettingsFontPreviews").then((module) => ({ default: module.TerminalFontPreview })),
+);
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import {
@@ -131,7 +140,11 @@ function PromptFontRow() {
         defaultValue: DEFAULT_UNIFIED_SETTINGS.fontSizePrompt,
         onChange: (fontSizePrompt) => updateSettings({ fontSizePrompt }),
       }}
-      preview={<PromptFontPreview />}
+      preview={
+        <Suspense fallback={null}>
+          <LazyPromptFontPreview />
+        </Suspense>
+      }
     />
   );
 }
@@ -177,7 +190,13 @@ function CodeFontRow({
         defaultValue: DEFAULT_UNIFIED_SETTINGS.fontSizeCode,
         onChange: (fontSizeCode) => updateSettings({ fontSizeCode }),
       }}
-      preview={preview ?? <CodeFontPreview />}
+      preview={
+        preview ?? (
+          <Suspense fallback={null}>
+            <LazyCodeFontPreview />
+          </Suspense>
+        )
+      }
     />
   );
 }
@@ -213,14 +232,16 @@ function TerminalFontRow() {
         onChange: (fontSizeTerminal) => updateSettings({ fontSizeTerminal }),
       }}
       preview={
-        <TerminalFontPreview
-          family={resolveTerminalFontPreference({
-            advanced: true,
-            code: settings.fontFamilyCode,
-            terminal: settings.fontFamilyTerminal,
-          })}
-          size={settings.fontSizeTerminal}
-        />
+        <Suspense fallback={null}>
+          <LazyTerminalFontPreview
+            family={resolveTerminalFontPreference({
+              advanced: true,
+              code: settings.fontFamilyCode,
+              terminal: settings.fontFamilyTerminal,
+            })}
+            size={settings.fontSizeTerminal}
+          />
+        </Suspense>
       }
     />
   );
@@ -325,15 +346,21 @@ function SimpleFontRows() {
   const settings = useScopedSettings();
   return (
     <>
-      <InterfaceFontRow preview={<PromptFontPreview />} />
+      <InterfaceFontRow
+        preview={
+          <Suspense fallback={null}>
+            <LazyPromptFontPreview />
+          </Suspense>
+        }
+      />
       <CodeFontRow
         title={gt`Monospace font`}
         resetLabel={gt`Reset monospace font to default`}
         description={gt`Code blocks, diffs, file previews, and the terminal.`}
         preview={
-          <>
-            <CodeFontPreview />
-            <TerminalFontPreview
+          <Suspense fallback={null}>
+            <LazyCodeFontPreview />
+            <LazyTerminalFontPreview
               family={resolveTerminalFontPreference({
                 advanced: false,
                 code: settings.fontFamilyCode,
@@ -345,7 +372,7 @@ function SimpleFontRows() {
                 terminal: settings.fontSizeTerminal,
               })}
             />
-          </>
+          </Suspense>
         }
       />
     </>

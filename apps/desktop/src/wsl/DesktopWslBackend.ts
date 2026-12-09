@@ -157,9 +157,13 @@ export const layer = Layer.effect(
     const reconcileBody = Effect.gen(function* () {
       const settings = yield* appSettings.get;
       if (!settings.localEnvironmentEnabled) return;
-      const available = yield* wslEnvironment.isAvailable;
       const existing = yield* findExistingWslInstance;
       const existingId = Option.map(existing, (instance) => instance.id);
+      if ((!settings.wslBackendEnabled || settings.wslOnly) && Option.isNone(existingId)) {
+        return;
+      }
+      const available =
+        settings.wslBackendEnabled && !settings.wslOnly ? yield* wslEnvironment.isAvailable : false;
 
       // In wsl-only mode WSL is already primary; do not start a second backend on the same distro.
       const shouldRun = settings.wslBackendEnabled && available && !settings.wslOnly;

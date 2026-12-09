@@ -737,6 +737,24 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               break;
             }
             current = next;
+            if (fresh.length > 1 && beforeProjection !== undefined && Option.isSome(next.data)) {
+              const afterProjection = next.data.value;
+              visibleReplaced = trackSingleIndex(
+                visibleReplaced,
+                beforeProjection.visibleTurnItems,
+                afterProjection.visibleTurnItems,
+              );
+              turnItemsReplaced = trackSingleIndex(
+                turnItemsReplaced,
+                beforeProjection.turnItems,
+                afterProjection.turnItems,
+              );
+              messagesReplaced = trackSingleIndex(
+                messagesReplaced,
+                beforeProjection.messages,
+                afterProjection.messages,
+              );
+            }
             committedSequence = item.sequence;
             applied = true;
             continue;

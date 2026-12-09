@@ -1422,11 +1422,11 @@ const CHAT_MARKDOWN_COMPONENTS = {
     } = use(ChatMarkdownRendererContext);
     const text = use(ChatMarkdownTextContext);
     const citation = href ? parseAssistantCitationHref(href) : null;
-    const before = node?.position?.start.offset;
-    const after = node?.position?.end.offset;
-    const leading = before !== undefined && CITATION_LEADS_BLOCK.test(text.slice(0, before));
-    const trailing = after !== undefined && CITATION_ENDS_BLOCK.test(text.slice(after));
     if (citation) {
+      const before = node?.position?.start.offset;
+      const after = node?.position?.end.offset;
+      const leading = before !== undefined && CITATION_LEADS_BLOCK.test(text.slice(0, before));
+      const trailing = after !== undefined && CITATION_ENDS_BLOCK.test(text.slice(after));
       return <AssistantCitationEmbed citation={citation} leading={leading} trailing={trailing} />;
     }
     const threadLink = href ? parseThreadLinkHref(href) : null;
@@ -1448,11 +1448,14 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const contextReference = href ? parseComposerContextHref(href) : null;
     if (contextReference) {
       const label = hastPlainTextDeep(node) || contextReference.contextId;
-      return renderContextReference ? (
-        renderContextReference({ ...contextReference, label, leading, trailing })
-      ) : (
-        <span>{label}</span>
-      );
+      if (!renderContextReference) {
+        return <span>{label}</span>;
+      }
+      const before = node?.position?.start.offset;
+      const after = node?.position?.end.offset;
+      const leading = before !== undefined && CITATION_LEADS_BLOCK.test(text.slice(0, before));
+      const trailing = after !== undefined && CITATION_ENDS_BLOCK.test(text.slice(after));
+      return renderContextReference({ ...contextReference, label, leading, trailing });
     }
     const normalizedHref = href ? normalizeMarkdownLinkHrefKey(href) : "";
     const fileLinkMeta = normalizedHref
@@ -1992,9 +1995,11 @@ const CHAT_MARKDOWN_COMPONENTS = {
 
     const language = extractFenceLanguage(codeBlock.className);
     const fenceTitle = extractFenceTitle(extractPreCodeMeta(node));
+    const fenceClosed = isClosedCodeFence(node, text, codeBlock.code);
+    const codeBlockStreaming = isStreaming && !fenceClosed;
     const highlightedCode = (
       <RenderErrorBoundary
-        resetKeys={[codeBlock.code, language, diffThemeName, isStreaming]}
+        resetKeys={[codeBlock.code, language, diffThemeName, codeBlockStreaming]}
         fallback={<pre {...props}>{children}</pre>}
       >
         <Suspense
@@ -2008,7 +2013,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
             className={codeBlock.className}
             code={codeBlock.code}
             themeName={diffThemeName}
-            isStreaming={isStreaming}
+            isStreaming={codeBlockStreaming}
           />
         </Suspense>
       </RenderErrorBoundary>
@@ -2019,7 +2024,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
           code={codeBlock.code}
           fenceTitle={fenceTitle}
           theme={resolvedTheme}
-          isStreaming={isStreaming && !isClosedCodeFence(node, text, codeBlock.code)}
+          isStreaming={codeBlockStreaming}
           onExpand={(src) =>
             expandMedia({
               images: [{ src, name: gt`Mermaid diagram`, mimeType: "image/svg+xml" }],
@@ -2037,7 +2042,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
           code={codeBlock.code}
           language={language}
           fenceTitle={fenceTitle}
-          isStreaming={isStreaming}
+          isStreaming={codeBlockStreaming}
         >
           {highlightedCode}
         </PreviewableMarkdownFence>
@@ -2050,11 +2055,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
         fenceTitle={fenceTitle}
         theme={resolvedTheme}
         onRunShellCommand={
-          onRunShellCommand && !isStreaming && isClosedCodeFence(node, text, codeBlock.code)
-            ? onRunShellCommand
-            : undefined
+          onRunShellCommand && !isStreaming && fenceClosed ? onRunShellCommand : undefined
         }
-        isStreaming={isStreaming}
+        isStreaming={codeBlockStreaming}
       >
         {highlightedCode}
       </MarkdownCodeBlock>

@@ -2,11 +2,14 @@ import { initializeGT } from "gt-react";
 
 import { DEFAULT_LOCALE, SUPPORTED_LOCALES } from "./locales";
 
-// English is the source text, so it never loads a chunk.
+// English is the source text, so it never loads (or emits) a chunk.
 async function loadTranslations(locale: string): Promise<unknown> {
-  if (locale === DEFAULT_LOCALE) return {};
-  const module: { default: unknown } = await import(`./translations/${locale}.json`);
-  return module.default;
+  switch (locale) {
+    case "zh":
+      return (await import("./translations/zh.json")).default;
+    default:
+      return {};
+  }
 }
 
 /** Sets up GT's singletons. `<I18nProvider>` names the locale and GT loads its catalog. */

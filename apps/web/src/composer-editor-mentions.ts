@@ -210,6 +210,22 @@ export function selectionTouchesMentionBoundary(
   });
 }
 
+const SPLIT_COMPOSER_SEGMENTS_CACHE_LIMIT = 8;
+const splitComposerSegmentsCache = new Map<string, ReadonlyArray<ComposerPromptSegment>>();
+
 export function splitPromptIntoComposerSegments(prompt: string): ComposerPromptSegment[] {
-  return splitPromptTextIntoComposerSegments(prompt);
+  if (!prompt) return [];
+  const cached = splitComposerSegmentsCache.get(prompt);
+  if (cached !== undefined) {
+    splitComposerSegmentsCache.delete(prompt);
+    splitComposerSegmentsCache.set(prompt, cached);
+    return cached.slice();
+  }
+  const segments = splitPromptTextIntoComposerSegments(prompt);
+  if (splitComposerSegmentsCache.size >= SPLIT_COMPOSER_SEGMENTS_CACHE_LIMIT) {
+    const oldest = splitComposerSegmentsCache.keys().next().value;
+    if (oldest !== undefined) splitComposerSegmentsCache.delete(oldest);
+  }
+  splitComposerSegmentsCache.set(prompt, segments);
+  return segments.slice();
 }

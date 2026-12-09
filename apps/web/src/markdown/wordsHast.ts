@@ -1531,9 +1531,18 @@ export function markdownTree(
   });
 }
 
+const MARKDOWN_MATH_RANGES_CACHE_LIMIT = 16;
+const markdownMathRangesCache = new Map<string, ReadonlyArray<{ start: number; end: number }>>();
+
 /** The formulas Words reads in `text`, as source offsets, for editors that keep math as source. */
 export function markdownMathRanges(text: string): Array<{ start: number; end: number }> {
   if (!/[$\\]|(?:`{3,}|~{3,})[ \t]*math\b/.test(text)) return [];
+  const cached = markdownMathRangesCache.get(text);
+  if (cached !== undefined) {
+    markdownMathRangesCache.delete(text);
+    markdownMathRangesCache.set(text, cached);
+    return cached.slice();
+  }
   const ranges: Array<{ start: number; end: number }> = [];
   const visit = (node: Root | Element) => {
     for (const child of node.children) {
@@ -1548,7 +1557,12 @@ export function markdownMathRanges(text: string): Array<{ start: number; end: nu
     }
   };
   visit(parse(text, { math: true, texDelimiters: true }));
-  return ranges;
+  if (markdownMathRangesCache.size >= MARKDOWN_MATH_RANGES_CACHE_LIMIT) {
+    const oldest = markdownMathRangesCache.keys().next().value;
+    if (oldest !== undefined) markdownMathRangesCache.delete(oldest);
+  }
+  markdownMathRangesCache.set(text, ranges);
+  return ranges.slice();
 }
 
 // Backslashes before a `*` are doubled too, or `\\*` would leave the `*` unescaped.

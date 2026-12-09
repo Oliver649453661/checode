@@ -41,7 +41,7 @@ import {
   TerminalIcon,
 } from "lucide-react";
 import { msg, T, useGT, useLocale, useMessages, Var, plural, part } from "gt-react";
-import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 
 import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
 import { MOBILE_APP_URL } from "../../branding";
@@ -108,8 +108,11 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { getProviderSummary } from "../settings/providerStatus";
 import { AddProviderInstanceDialog } from "../settings/AddProviderInstanceDialog";
 import { useDesktopCliCommand } from "../settings/CliCommandSettingsRow";
-import { TerminalViewport } from "../ThreadTerminalDrawer";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+
+const LazyTerminalViewport = lazy(() =>
+  import("../ThreadTerminalDrawer").then((module) => ({ default: module.TerminalViewport })),
+);
 import {
   AgentRowLayout,
   ReadyMark,
@@ -1570,19 +1573,21 @@ function AgentInstallTerminal({
       </div>
       <div className="h-64">
         {terminalReady ? (
-          <TerminalViewport
-            threadRef={threadRef}
-            threadId={AGENT_ONBOARDING_THREAD_ID}
-            terminalId={terminalId}
-            terminalLabel={gt`Set up ${{ agent }}`}
-            cwd={cwd}
-            providerInstanceId={providerInstanceId}
-            advancedTypography={advancedTypography}
-            onSessionExited={onClose}
-            autoFocus
-            visible
-            keybindings={keybindings}
-          />
+          <Suspense fallback={null}>
+            <LazyTerminalViewport
+              threadRef={threadRef}
+              threadId={AGENT_ONBOARDING_THREAD_ID}
+              terminalId={terminalId}
+              terminalLabel={gt`Set up ${{ agent }}`}
+              cwd={cwd}
+              providerInstanceId={providerInstanceId}
+              advancedTypography={advancedTypography}
+              onSessionExited={onClose}
+              autoFocus
+              visible
+              keybindings={keybindings}
+            />
+          </Suspense>
         ) : null}
       </div>
     </div>

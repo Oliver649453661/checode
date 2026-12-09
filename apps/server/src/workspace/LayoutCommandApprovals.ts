@@ -1,4 +1,5 @@
 import { ProjectId, TaskFolderError, type WorktreeLayoutCommandKind } from "@cheche/contracts";
+import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -53,7 +54,10 @@ const make = Effect.gen(function* () {
 
   return LayoutCommandApprovals.of({
     isApproved: Effect.fn("LayoutCommandApprovals.isApproved")(function* (input) {
-      const approved = yield* findHash(input).pipe(Effect.mapError(failed));
+      const approved = yield* findHash(input).pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError(failed),
+      );
       if (approved._tag === "None") return false;
       return approved.value.commandHash === (yield* commandHash(digest, input.command));
     }),

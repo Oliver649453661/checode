@@ -20,7 +20,7 @@ import {
 import { resolveExternalWebLinkHost } from "./externalLinkContextMenu";
 import type { MediaActionSource } from "../media/MediaActions";
 import { resolveProtocolRelativeMediaUrl } from "../media/mediaContent";
-import { isHeicImageFile } from "../../lib/imageCompression";
+import { isHeicImageFile } from "../../lib/heicFile";
 import type { EditedImage, ImageAnnotationTarget } from "./ImageAnnotationOverlay";
 
 export interface ExpandedImageItem {

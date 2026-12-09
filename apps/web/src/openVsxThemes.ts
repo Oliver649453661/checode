@@ -1,5 +1,5 @@
 import { sha256 } from "@noble/hashes/sha2";
-import JSZip from "jszip";
+import type JSZip from "jszip";
 import { parse, type ParseError } from "jsonc-parser";
 import { msg } from "gt-react";
 
@@ -778,7 +778,8 @@ export async function importOpenVsxThemeExtension(
   let zip: JSZip;
   try {
     const inspectedPackageBytes = inspectZipDirectory(packageBytes);
-    zip = await JSZip.loadAsync(inspectedPackageBytes);
+    const { default: JSZipRuntime } = await import("jszip");
+    zip = await JSZipRuntime.loadAsync(inspectedPackageBytes);
     signal?.throwIfAborted();
     inspectZip(zip);
   } catch (cause) {

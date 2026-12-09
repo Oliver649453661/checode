@@ -21,6 +21,14 @@ export class LayoutCommandApprovalWrites extends Context.Service<
       readonly kind: WorktreeLayoutCommandKind;
       readonly command: string | null;
     }) => Effect.Effect<void, TaskFolderError>;
+    /** Atomically records or withdraws a batch of approvals in a single SQLite transaction. */
+    readonly setMany: (input: {
+      readonly projectId: ProjectId;
+      readonly approvals: ReadonlyArray<{
+        readonly kind: WorktreeLayoutCommandKind;
+        readonly command: string | null;
+      }>;
+    }) => Effect.Effect<void, TaskFolderError>;
   }
 >()("che/workspace/LayoutCommandApprovalWrites") {}
 
@@ -28,23 +36,51 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const digest = yield* Digest.Digest;
 
+  const applyOne = Effect.fn("LayoutCommandApprovalWrites.applyOne")(function* ({
+    projectId,
+    kind,
+    command,
+  }: {
+    readonly projectId: ProjectId;
+    readonly kind: WorktreeLayoutCommandKind;
+    readonly command: string | null;
+  }) {
+    if (command === null) {
+      yield* sql`
+        DELETE FROM layout_command_approvals WHERE project_id = ${projectId} AND kind = ${kind}
+      `.pipe(Effect.mapError(failed));
+      return;
+    }
+    const hash = yield* commandHash(digest, command);
+    const approvedAt = DateTime.formatIso(yield* DateTime.now);
+    yield* sql`
+      INSERT INTO layout_command_approvals (project_id, kind, command_hash, approved_at)
+      VALUES (${projectId}, ${kind}, ${hash}, ${approvedAt})
+      ON CONFLICT (project_id, kind) DO UPDATE SET
+        command_hash = excluded.command_hash,
+        approved_at = excluded.approved_at
+    `.pipe(Effect.mapError(failed));
+  });
+
   return LayoutCommandApprovalWrites.of({
-    set: Effect.fn("LayoutCommandApprovalWrites.set")(function* ({ projectId, kind, command }) {
-      if (command === null) {
-        yield* sql`
-          DELETE FROM layout_command_approvals WHERE project_id = ${projectId} AND kind = ${kind}
-        `.pipe(Effect.mapError(failed));
+    set: Effect.fn("LayoutCommandApprovalWrites.set")(function* (input) {
+      yield* applyOne(input);
+    }),
+    setMany: Effect.fn("LayoutCommandApprovalWrites.setMany")(function* ({ projectId, approvals }) {
+      if (approvals.length === 0) return;
+      if (approvals.length === 1) {
+        yield* applyOne({ projectId, ...approvals[0]! });
         return;
       }
-      const hash = yield* commandHash(digest, command);
-      const approvedAt = DateTime.formatIso(yield* DateTime.now);
-      yield* sql`
-        INSERT INTO layout_command_approvals (project_id, kind, command_hash, approved_at)
-        VALUES (${projectId}, ${kind}, ${hash}, ${approvedAt})
-        ON CONFLICT (project_id, kind) DO UPDATE SET
-          command_hash = excluded.command_hash,
-          approved_at = excluded.approved_at
-      `.pipe(Effect.mapError(failed));
+      yield* sql
+        .withTransaction(
+          Effect.forEach(approvals, (approval) => applyOne({ projectId, ...approval }), {
+            discard: true,
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) => (cause._tag === "TaskFolderError" ? cause : failed(cause))),
+        );
     }),
   });
 });

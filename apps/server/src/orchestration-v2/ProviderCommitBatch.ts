@@ -20,12 +20,42 @@ const MAX_HOLD_NANOS = 100_000_000n;
 const STARVATION_MILLIS = 30_000;
 // Bounds snapshots held across stream queues; a full backlog makes streams wait to read more.
 const MAX_QUEUED = 4 * MAX_EVENTS;
-const encodeQueue = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-function tryStringifyQueueSnapshot(value: unknown): string | undefined {
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return undefined;
+// Zero-allocation conservative UTF-8 JSON byte estimator for the 1 MiB batch budget.
+// Strings use `Buffer.byteLength` for large payloads (>1 KiB) and exact/upper-bound length
+// for small strings, avoiding O(K * M) full JSON.stringify allocations on every streaming delta.
+function estimateJsonBytes(value: unknown, depth = 0): number {
+  if (depth > 32) return 256;
+  if (value === null || value === undefined) return 4;
+  switch (typeof value) {
+    case "string":
+      return value.length > 1024 ? Buffer.byteLength(value) + 2 : value.length * 3 + 2;
+    case "number":
+      return 16;
+    case "boolean":
+      return 5;
+    case "bigint":
+      return 24;
+    case "object": {
+      if (Array.isArray(value)) {
+        let total = 2;
+        for (let i = 0; i < value.length; i += 1) {
+          total += estimateJsonBytes(value[i], depth + 1) + 1;
+        }
+        return total;
+      }
+      if (value instanceof Date) return 26;
+      if (ArrayBuffer.isView(value)) return value.byteLength;
+      let total = 2;
+      for (const key in value as Record<string, unknown>) {
+        if (!Object.hasOwn(value, key)) continue;
+        const field = (value as Record<string, unknown>)[key];
+        if (field === undefined) continue;
+        total += key.length + 4 + estimateJsonBytes(field, depth + 1);
+      }
+      return total;
+    }
+    default:
+      return 8;
   }
 }
 
@@ -482,9 +512,7 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
               ? signal.event
               : undefined;
           if (snapshot !== undefined) {
-            const bytes = Buffer.byteLength(
-              tryStringifyQueueSnapshot(snapshot) ?? (yield* encodeQueue(snapshot)),
-            );
+            const bytes = estimateJsonBytes(snapshot);
             reply = yield* enqueue(
               process(snapshot).pipe(Effect.as(false)),
               stream,

@@ -167,7 +167,12 @@ const make = Effect.gen(function* () {
 
   return TaskFolderStore.of({
     findContaining,
-    list: listRows(undefined).pipe(Effect.mapError(failed)),
+    list: Effect.suspend(() => {
+      const query = listRows(undefined);
+      return (pendingWrites === 0 ? NodeSqliteClient.readOnly(query) : query).pipe(
+        Effect.mapError(failed),
+      );
+    }),
     put,
     remove: Effect.fn("TaskFolderStore.remove")(function* (root) {
       yield* sql`DELETE FROM task_folders WHERE root = ${root}`.pipe(Effect.mapError(failed));

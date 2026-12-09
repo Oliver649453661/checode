@@ -11,7 +11,7 @@ import { msg } from "gt-react";
 
 import type { ComposerFileAttachment, ComposerImageAttachment } from "../../composerDraftStore";
 import { m, type MessageResolver } from "../../i18n/messages";
-import { isHeicImageFile } from "../../lib/imageCompression";
+import { isHeicImageFile } from "../../lib/heicFile";
 import { isVideoAttachment, videoMimeType } from "../../types";
 import { isSvgAttachment } from "@cheche/shared/image";
 import { isWorkspaceImagePreviewPath } from "@cheche/shared/mediaPreview";

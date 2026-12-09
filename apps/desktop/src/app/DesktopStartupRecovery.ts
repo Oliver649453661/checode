@@ -182,9 +182,12 @@ export const listen: Effect.Effect<
     environment.stateDir,
     LAST_STARTED_VERSION_FILE,
   );
-  const lastStartedVersion = yield* fileSystem.readFileString(lastStartedVersionPath).pipe(
-    Effect.map((text) => text.trim() || null),
-    Effect.orElseSucceed(() => null),
+  // Read lazily on first recovery offer or post-Ready version recording so startup does not block on disk I/O.
+  const readLastStartedVersion = yield* Effect.cached(
+    fileSystem.readFileString(lastStartedVersionPath).pipe(
+      Effect.map((text) => text.trim() || null),
+      Effect.orElseSucceed(() => null),
+    ),
   );
 
   const windowRef = yield* Ref.make(Option.none<Electron.BrowserWindow>());
@@ -196,8 +199,12 @@ export const listen: Effect.Effect<
   const { latest, changes: updateChanges } = yield* updates.subscribe;
   const updateStateRef = yield* Ref.make(latest);
 
-  const offer = Effect.all([Ref.get(updateStateRef), Ref.get(failureRef)]).pipe(
-    Effect.map(([state, failure]) =>
+  const offer = Effect.all([
+    Ref.get(updateStateRef),
+    Ref.get(failureRef),
+    readLastStartedVersion,
+  ]).pipe(
+    Effect.map(([state, failure, lastStartedVersion]) =>
       resolveStartupRecoveryOffer(
         state,
         lastStartedVersion,
@@ -352,6 +359,7 @@ export const listen: Effect.Effect<
   );
 
   const rememberStartedVersion = Effect.gen(function* () {
+    const lastStartedVersion = yield* readLastStartedVersion;
     if (lastStartedVersion === environment.appVersion) return;
     yield* fileSystem.writeFileString(lastStartedVersionPath, environment.appVersion);
   }).pipe(

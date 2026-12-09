@@ -78,17 +78,20 @@ function recordCheckpoint(entry: StreamingBlockCheckpoint): void {
  */
 export function splitMarkdownBlocks(text: string): string[] | null {
   // remark-parse strips a leading BOM before recognizing the first heading.
-  if (
-    text.startsWith("\ufeff") ||
-    text.includes("\r") ||
-    REFERENCE_DEFINITION_PATTERN.test(text)
-  ) {
+  if (text.startsWith("\ufeff")) {
     return null;
   }
 
   const checkpoint = text.length > 256 ? findMatchingCheckpoint(text) : undefined;
+  const initialBlockStart = checkpoint ? checkpoint.committedPrefix.length : 0;
+  // The committed checkpoint prefix was already validated free of CR and reference definitions.
+  const tailToValidate = initialBlockStart === 0 ? text : text.slice(initialBlockStart);
+  if (tailToValidate.includes("\r") || REFERENCE_DEFINITION_PATTERN.test(tailToValidate)) {
+    return null;
+  }
+
   const blocks: string[] = checkpoint ? checkpoint.committedBlocks.slice() : [];
-  let blockStart = checkpoint ? checkpoint.committedPrefix.length : 0;
+  let blockStart = initialBlockStart;
   let lineStart = blockStart;
   let fence: string | null = null;
   let fenceIndent = 0;
@@ -98,11 +101,37 @@ export function splitMarkdownBlocks(text: string): string[] | null {
   const headingKeyOrder: string[] = checkpoint ? checkpoint.committedHeadingKeys.slice() : [];
   let committedHeadingKeyCount = headingKeyOrder.length;
 
+  // Strip unambiguous single-backtick code spans and matched bold/strikethrough delimiters so
+  // typical coding-agent headings (e.g. "## Fix `foo_bar` & `baz`") keep incremental block
+  // splitting instead of degrading to O(N^2) full-message re-parses per token.
+  const normalizeSafeHeadingForSlug = (headingText: string): string | null => {
+    // Bail on syntax that can change plain-text extraction unpredictably (HTML, links, escapes,
+    // entities, math, directives/autolinks, or unmatched emphasis/backticks).
+    if (/[[\]<\\!$]|&[#A-Za-z0-9]+;|:(?!\s|$)/.test(headingText)) return null;
+    if (headingText.includes("``")) return null;
+    let normalized = headingText;
+    if (normalized.includes("`")) {
+      // Require balanced single-backtick spans.
+      let backticks = 0;
+      for (let i = 0; i < normalized.length; i += 1) {
+        if (normalized.charCodeAt(i) === 96) backticks += 1;
+      }
+      if (backticks % 2 !== 0) return null;
+      normalized = normalized.replace(/`([^`]+)`/g, "$1");
+    }
+    // Strip matched **bold** and ~~del~~; bail on remaining *, ~, or non-intraword _.
+    normalized = normalized.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/~~([^~]+)~~/g, "$1");
+    if (/[*~]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/.test(normalized)) return null;
+    return normalized;
+  };
+
   const needsWholeHeading = (headingText: string | undefined) => {
     if (headingText === undefined) return false;
-    // Inline syntax and path/directive colons need the renderer before their slug is known.
-    if (/[`*_~[\]<&\\!$]|:(?!\s|$)/.test(headingText)) return true;
-    const key = githubHeadingSlug(headingText);
+    const slugSource = /[`*_~[\]<&\\!$]|:(?!\s|$)/.test(headingText)
+      ? normalizeSafeHeadingForSlug(headingText)
+      : headingText;
+    if (slugSource === null) return true;
+    const key = githubHeadingSlug(slugSource);
     if (!key) return false;
     if (headingKeys.has(key)) return true;
     headingKeys.add(key);
@@ -178,7 +207,7 @@ export function splitMarkdownBlocks(text: string): string[] | null {
     if (newlineIndex === -1) break;
     lineStart = newlineIndex + 1;
   }
-  if (blockStart > 0 && blocks.length > 0) {
+  if (blockStart > initialBlockStart && blocks.length > 0) {
     recordCheckpoint({
       committedPrefix: text.slice(0, blockStart),
       committedBlocks: blocks.slice(),

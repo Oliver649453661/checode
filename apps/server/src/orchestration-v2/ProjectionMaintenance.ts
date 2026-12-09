@@ -298,15 +298,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           yield* sql`DELETE FROM orchestration_command_receipts WHERE command_id IN ${sql.in(obsolete)}`;
           deletedReceiptCount += obsolete.length;
           yield* Effect.yieldNow;
-          if (obsolete.length > 0) {
-            yield* sql`DELETE FROM orchestration_command_receipts WHERE command_id IN ${sql.in(obsolete)}`;
-            deletedReceiptCount += obsolete.length;
-            yield* Effect.yieldNow;
-          }
-          yield* betweenPages;
-          if (rows.length < PAGE_SIZE) break;
-          cursor = rows.at(-1)?.row_id ?? cursor;
         }
+        yield* betweenPages;
+        if (rows.length < PAGE_SIZE) break;
+        cursor = rows.at(-1)?.row_id ?? cursor;
       }
       return { deletedEventCount, deletedReceiptCount, legacyReceiptsThrough };
     });

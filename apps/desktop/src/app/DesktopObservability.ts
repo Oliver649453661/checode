@@ -133,14 +133,6 @@ const encodeDesktopBackendChildLogRecord = Schema.encodeEffect(
   Schema.fromJsonString(DesktopBackendChildLogRecord),
 );
 
-const DesktopBackendOutputLogNoop: DesktopBackendOutputLogShape = {
-  beginSession: () => Effect.void,
-  writeOutputChunk: () => Effect.void,
-  persistFailureSnapshot: () => Effect.void,
-  persistFailure: () => Effect.void,
-  discardSession: Effect.void,
-};
-
 interface BufferedBackendOutputChunk {
   readonly streamName: "stdout" | "stderr";
   readonly chunk: Uint8Array;
@@ -488,110 +480,109 @@ const makeBackendOutputSinkForInstance = (
     filePath: backendLogFilePathForInstance(environment, id),
   }).pipe(Effect.option);
 
-const makeBackendOutputLogShape = (
+// The enclosing factory operation owns the span for creating an instance output log.
+const makeBackendOutputLogShape = Effect.fnUntraced(function* (
   environment: DesktopEnvironment.DesktopEnvironment["Service"],
   id: string,
-  sink: Option.Option<RotatingLogFileWriter>,
-): Effect.Effect<DesktopBackendOutputLogShape> =>
-  Option.match(sink, {
-    onNone: () => Effect.succeed(DesktopBackendOutputLogNoop),
-    // The enclosing operation owns the span for this inline handler.
-    onSome: Effect.fnUntraced(function* (logFile) {
-      const sessionRef = yield* Ref.make(Option.none<BackendOutputSession>());
-      const writeFailure = Effect.fn("desktop.observability.backendOutput.writeFailure")(function* (
-        session: BackendOutputSession,
-        details: string,
-        terminal: boolean,
-      ) {
-        yield* writeBackendChildLogRecord(logFile, {
-          message: "backend child process failure output start",
-          level: "ERROR",
-          annotations: {
-            component: "desktop-backend-child",
-            runId: session.runId,
-            instanceId: id,
-            phase: "START",
-            details: session.startDetails,
-          },
-        });
-        // Pipe reads can split a UTF-8 character, so each stream decodes across its chunks.
-        // A snapshot leaves a trailing partial character for the next read to complete.
-        const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
-        const lastIndex = {
-          stdout: session.chunks.findLastIndex((output) => output.streamName === "stdout"),
-          stderr: session.chunks.findLastIndex((output) => output.streamName === "stderr"),
-        };
-        for (const [index, output] of session.chunks.entries()) {
-          yield* writeBackendChildLogRecord(logFile, {
-            message: "backend child process output",
-            level: output.streamName === "stderr" ? "ERROR" : "INFO",
-            annotations: {
-              component: "desktop-backend-child",
-              runId: session.runId,
-              instanceId: id,
-              stream: output.streamName,
-              text: decoders[output.streamName].decode(output.chunk.subarray(output.offset), {
-                stream: !terminal || index !== lastIndex[output.streamName],
-              }),
-            },
-          });
-        }
-        yield* writeBackendChildLogRecord(logFile, {
-          message: "backend child process failure output end",
-          level: "ERROR",
-          annotations: {
-            component: "desktop-backend-child",
-            runId: session.runId,
-            instanceId: id,
-            phase: "END",
-            details: sanitizeLogValue(details),
-          },
-        });
+  ensureSink: Effect.Effect<Option.Option<RotatingLogFileWriter>>,
+) {
+  const sessionRef = yield* Ref.make(Option.none<BackendOutputSession>());
+  const writeFailure = Effect.fn("desktop.observability.backendOutput.writeFailure")(function* (
+    session: BackendOutputSession,
+    details: string,
+    terminal: boolean,
+  ) {
+    const sink = yield* ensureSink;
+    if (Option.isNone(sink)) return;
+    const logFile = sink.value;
+    yield* writeBackendChildLogRecord(logFile, {
+      message: "backend child process failure output start",
+      level: "ERROR",
+      annotations: {
+        component: "desktop-backend-child",
+        runId: session.runId,
+        instanceId: id,
+        phase: "START",
+        details: session.startDetails,
+      },
+    });
+    // Pipe reads can split a UTF-8 character, so each stream decodes across its chunks.
+    // A snapshot leaves a trailing partial character for the next read to complete.
+    const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
+    const lastIndex = {
+      stdout: session.chunks.findLastIndex((output) => output.streamName === "stdout"),
+      stderr: session.chunks.findLastIndex((output) => output.streamName === "stderr"),
+    };
+    for (const [index, output] of session.chunks.entries()) {
+      yield* writeBackendChildLogRecord(logFile, {
+        message: "backend child process output",
+        level: output.streamName === "stderr" ? "ERROR" : "INFO",
+        annotations: {
+          component: "desktop-backend-child",
+          runId: session.runId,
+          instanceId: id,
+          stream: output.streamName,
+          text: decoders[output.streamName].decode(output.chunk.subarray(output.offset), {
+            stream: !terminal || index !== lastIndex[output.streamName],
+          }),
+        },
       });
-      return {
-        beginSession: Effect.fn("desktop.observability.backendOutput.beginSession")(function* ({
-          details,
-        }) {
-          const runId = yield* currentDesktopRunId;
-          yield* Ref.set(
-            sessionRef,
-            Option.some({
-              runId,
-              startDetails: sanitizeLogValue(details),
-              chunks: [],
-              byteLength: 0,
-              orphanBytes: { stdout: 0, stderr: 0 },
-            }),
-          );
-        }),
-        writeOutputChunk: Effect.fnUntraced(function* (streamName, chunk) {
-          if (environment.isDevelopment) {
-            yield* writeDevelopmentConsoleOutput(streamName, chunk);
-          }
-          yield* Ref.update(
-            sessionRef,
-            Option.map((session) => appendBoundedOutputChunk(session, streamName, chunk)),
-          );
-        }),
-        persistFailureSnapshot: Effect.fn(
-          "desktop.observability.backendOutput.persistFailureSnapshot",
-        )(function* ({ details }) {
-          const session = yield* Ref.get(sessionRef);
-          if (Option.isSome(session)) {
-            yield* writeFailure(session.value, details, false);
-          }
-        }),
-        persistFailure: Effect.fn("desktop.observability.backendOutput.persistFailure")(function* ({
-          details,
-        }) {
-          const session = yield* Ref.modify(sessionRef, (current) => [current, Option.none()]);
-          if (Option.isNone(session)) return;
-          yield* writeFailure(session.value, details, true);
-        }),
-        discardSession: Ref.set(sessionRef, Option.none()),
-      } satisfies DesktopBackendOutputLogShape;
-    }),
+    }
+    yield* writeBackendChildLogRecord(logFile, {
+      message: "backend child process failure output end",
+      level: "ERROR",
+      annotations: {
+        component: "desktop-backend-child",
+        runId: session.runId,
+        instanceId: id,
+        phase: "END",
+        details: sanitizeLogValue(details),
+      },
+    });
   });
+  return {
+    beginSession: Effect.fn("desktop.observability.backendOutput.beginSession")(function* ({
+      details,
+    }) {
+      const runId = yield* currentDesktopRunId;
+      yield* Ref.set(
+        sessionRef,
+        Option.some({
+          runId,
+          startDetails: sanitizeLogValue(details),
+          chunks: [],
+          byteLength: 0,
+          orphanBytes: { stdout: 0, stderr: 0 },
+        }),
+      );
+    }),
+    writeOutputChunk: Effect.fnUntraced(function* (streamName, chunk) {
+      if (environment.isDevelopment) {
+        yield* writeDevelopmentConsoleOutput(streamName, chunk);
+      }
+      yield* Ref.update(
+        sessionRef,
+        Option.map((session) => appendBoundedOutputChunk(session, streamName, chunk)),
+      );
+    }),
+    persistFailureSnapshot: Effect.fn("desktop.observability.backendOutput.persistFailureSnapshot")(
+      function* ({ details }) {
+        const session = yield* Ref.get(sessionRef);
+        if (Option.isSome(session)) {
+          yield* writeFailure(session.value, details, false);
+        }
+      },
+    ),
+    persistFailure: Effect.fn("desktop.observability.backendOutput.persistFailure")(function* ({
+      details,
+    }) {
+      const session = yield* Ref.modify(sessionRef, (current) => [current, Option.none()]);
+      if (Option.isNone(session)) return;
+      yield* writeFailure(session.value, details, true);
+    }),
+    discardSession: Ref.set(sessionRef, Option.none()),
+  } satisfies DesktopBackendOutputLogShape;
+});
 
 const layerBackendOutputLogFactory = Layer.effect(
   DesktopBackendOutputLogFactory,
@@ -604,14 +595,12 @@ const layerBackendOutputLogFactory = Layer.effect(
       ReadonlyMap<string, Option.Option<RotatingLogFileWriter>>
     >(new Map());
 
-    const makeForId = (id: string): Effect.Effect<DesktopBackendOutputLogShape> =>
+    const ensureSinkForId = (id: string): Effect.Effect<Option.Option<RotatingLogFileWriter>> =>
       SynchronizedRef.modifyEffect(cacheRef, (cache) => {
         const cacheKey = backendLogFilePathForInstance(environment, id);
         const cached = cache.get(cacheKey);
         if (cached !== undefined) {
-          return makeBackendOutputLogShape(environment, id, cached).pipe(
-            Effect.map((outputLog) => [outputLog, cache] as const),
-          );
+          return Effect.succeed([cached, cache] as const);
         }
         return makeBackendOutputSinkForInstance(environment, id).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -620,21 +609,17 @@ const layerBackendOutputLogFactory = Layer.effect(
           Effect.map((sink) => {
             const next = new Map(cache);
             next.set(cacheKey, sink);
-            return { sink, next };
+            return [
+              sink,
+              next as ReadonlyMap<string, Option.Option<RotatingLogFileWriter>>,
+            ] as const;
           }),
-          Effect.flatMap(({ sink, next }) =>
-            makeBackendOutputLogShape(environment, id, sink).pipe(
-              Effect.map(
-                (outputLog) =>
-                  [
-                    outputLog,
-                    next as ReadonlyMap<string, Option.Option<RotatingLogFileWriter>>,
-                  ] as const,
-              ),
-            ),
-          ),
         );
       });
+
+    // Defer rotating log file creation (mkdir/stat/readdir) until a backend failure actually needs to write.
+    const makeForId = (id: string): Effect.Effect<DesktopBackendOutputLogShape> =>
+      makeBackendOutputLogShape(environment, id, ensureSinkForId(id));
 
     return DesktopBackendOutputLogFactory.of({
       forInstance: Effect.fn("DesktopBackendOutputLogFactory.forInstance")(function (id) {

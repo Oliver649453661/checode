@@ -192,6 +192,16 @@ export const make = Effect.gen(function* () {
   // Refreshing goes through `get`, which restarts the map's idle timer, so idleness is measured
   // from the last search, not the last refresh.
   const lastSearchedAt = new Map<string, number>();
+  const nestedWorktreeCache = new Map<
+    string,
+    {
+      readonly expiresAt: number;
+      readonly realCwd: string;
+      readonly roots: ReadonlyArray<string>;
+    }
+  >();
+  const NESTED_WORKTREE_CACHE_TTL_MS = 10_000;
+  const NESTED_WORKTREE_CACHE_MAX_ENTRIES = 128;
   const indexIdleMillis = Duration.toMillis(WorkspaceSearchIndex.WORKSPACE_INDEX_IDLE_TTL);
   const markSearched = (indexKey: string, now: number) => {
     // A record older than the timeout counts the same as none, so it can go.
@@ -206,6 +216,7 @@ export const make = Effect.gen(function* () {
       const normalizedCwd = yield* normalizeWorkspaceRoot(cwd).pipe(
         Effect.orElseSucceed(() => cwd),
       );
+      nestedWorktreeCache.delete(normalizedCwd);
       for (const variant of WorkspaceSearchIndex.WORKSPACE_SEARCH_INDEX_VARIANTS) {
         const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, variant);
         if (!(yield* RcMap.has(workspaceSearchIndexes.rcMap, indexKey))) {
@@ -368,39 +379,85 @@ export const make = Effect.gen(function* () {
     ) {
       return [];
     }
-    const listWorktrees = (args: ReadonlyArray<string>) =>
-      vcsProcess
-        .run({
-          operation: "WorkspaceEntries.listWorktrees",
-          command: "git",
-          args: ["worktree", "list", "--porcelain", ...args],
-          cwd,
-          allowNonZeroExit: true,
-          timeoutMs: 5_000,
-        })
-        .pipe(
-          Effect.map((result) => (result.exitCode === 0 ? result.stdout : undefined)),
-          Effect.orElseSucceed(() => undefined),
-        );
-    // Only NUL framing keeps a newline in a worktree path. Pre-2.36 Git rejects `-z`.
-    const listed =
-      (yield* listWorktrees(["-z"])) ?? (yield* listWorktrees([]))?.replaceAll("\n", "\0");
-    if (listed === undefined) return [];
-    const realCwd = yield* Effect.promise(() => NodeFSP.realpath(cwd).catch(() => cwd));
-    const worktreeRoots = listed.split("\0\0").flatMap((record) => {
-      const fields = record.split("\0");
-      const worktree = fields.find((field) => field.startsWith("worktree "));
-      // A `prunable` record's directory is gone; another checkout may now sit there.
-      if (worktree === undefined || fields.some((field) => field.startsWith("prunable"))) return [];
-      const root = worktree.slice("worktree ".length);
-      const relativeRoot = path.relative(realCwd, root);
-      return relativeRoot === "" ||
-        relativeRoot === ".." ||
-        relativeRoot.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(relativeRoot)
-        ? []
-        : [relativeRoot.split(path.sep).join("/")];
-    });
+    const now = yield* Clock.currentTimeMillis;
+    const cached = nestedWorktreeCache.get(cwd);
+    let realCwd: string;
+    let worktreeRoots: ReadonlyArray<string>;
+    if (cached !== undefined && cached.expiresAt > now) {
+      realCwd = cached.realCwd;
+      worktreeRoots = cached.roots;
+    } else {
+      const listWorktrees = (args: ReadonlyArray<string>) =>
+        vcsProcess
+          .run({
+            operation: "WorkspaceEntries.listWorktrees",
+            command: "git",
+            args: ["worktree", "list", "--porcelain", ...args],
+            cwd,
+            allowNonZeroExit: true,
+            timeoutMs: 5_000,
+          })
+          .pipe(
+            Effect.map((result) => ({
+              ok: result.exitCode === 0,
+              exitCode: result.exitCode,
+              stdout: result.stdout,
+              stderr: result.stderr,
+            })),
+            Effect.orElseSucceed(() => undefined),
+          );
+      // Only NUL framing keeps a newline in a worktree path. Pre-2.36 Git rejects `-z`.
+      const nulListed = yield* listWorktrees(["-z"]);
+      let listed: string | undefined;
+      if (nulListed?.ok) {
+        listed = nulListed.stdout;
+      } else if (
+        nulListed !== undefined &&
+        nulListed.exitCode !== 128 &&
+        /unknown switch|unknown option|usage:/i.test(nulListed.stderr)
+      ) {
+        const plainListed = yield* listWorktrees([]);
+        listed = plainListed?.ok ? plainListed.stdout.replaceAll("\n", "\0") : undefined;
+      }
+      if (listed === undefined) {
+        if (nestedWorktreeCache.size >= NESTED_WORKTREE_CACHE_MAX_ENTRIES) {
+          const oldestKey = nestedWorktreeCache.keys().next().value;
+          if (oldestKey !== undefined) nestedWorktreeCache.delete(oldestKey);
+        }
+        nestedWorktreeCache.set(cwd, {
+          expiresAt: now + NESTED_WORKTREE_CACHE_TTL_MS,
+          realCwd: cwd,
+          roots: [],
+        });
+        return [];
+      }
+      realCwd = yield* Effect.promise(() => NodeFSP.realpath(cwd).catch(() => cwd));
+      worktreeRoots = listed.split("\0\0").flatMap((record) => {
+        const fields = record.split("\0");
+        const worktree = fields.find((field) => field.startsWith("worktree "));
+        // A `prunable` record's directory is gone; another checkout may now sit there.
+        if (worktree === undefined || fields.some((field) => field.startsWith("prunable")))
+          return [];
+        const root = worktree.slice("worktree ".length);
+        const relativeRoot = path.relative(realCwd, root);
+        return relativeRoot === "" ||
+          relativeRoot === ".." ||
+          relativeRoot.startsWith(`..${path.sep}`) ||
+          path.isAbsolute(relativeRoot)
+          ? []
+          : [relativeRoot.split(path.sep).join("/")];
+      });
+      if (nestedWorktreeCache.size >= NESTED_WORKTREE_CACHE_MAX_ENTRIES) {
+        const oldestKey = nestedWorktreeCache.keys().next().value;
+        if (oldestKey !== undefined) nestedWorktreeCache.delete(oldestKey);
+      }
+      nestedWorktreeCache.set(cwd, {
+        expiresAt: now + NESTED_WORKTREE_CACHE_TTL_MS,
+        realCwd,
+        roots: worktreeRoots,
+      });
+    }
+    if (worktreeRoots.length === 0) return [];
     const matches = yield* Effect.promise(() =>
       Promise.all(
         worktreeRoots.map(async (relativeRoot) => {

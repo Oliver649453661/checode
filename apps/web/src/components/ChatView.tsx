@@ -825,17 +825,36 @@ export default function ChatView(props: ChatViewProps) {
     }
     return accepted;
   });
-  const [isWorkspaceFileDragActive, setIsWorkspaceFileDragActive] = useState(false);
+  const workspaceFileDragRouteKey = `${routeThreadKey}:${draftId ?? ""}`;
+  const [workspaceFileDragActiveRouteKey, setWorkspaceFileDragActiveRouteKey] = useState<
+    string | null
+  >(null);
+  const isWorkspaceFileDragActive = workspaceFileDragActiveRouteKey === workspaceFileDragRouteKey;
+  const setIsWorkspaceFileDragActive = (active: boolean) => {
+    setWorkspaceFileDragActiveRouteKey((current) => {
+      const next = active ? workspaceFileDragRouteKey : null;
+      return current === next ? current : next;
+    });
+  };
+  const getActiveThreadId = useStableCallback(() => threadId);
   const [optimisticBlobPreviews] = useState(createOptimisticBlobPreviews);
   const [heldOptimisticUserMessages, setHeldOptimisticUserMessages] = useState(() =>
     emptyOptimisticUserMessages(threadId),
   );
+  // Skip render-time setState on thread switches when optimistic state is already empty,
+  // avoiding a guaranteed synchronous double-render of ChatView on every thread switch.
+  const heldOptimisticEmpty =
+    heldOptimisticUserMessages.messages.length === 0 &&
+    Object.keys(heldOptimisticUserMessages.handoff).length === 0;
   // Acknowledged messages leave the timeline in the same render the server's copy enters it.
-  const optimisticState = reconcileOptimisticUserMessages(
-    heldOptimisticUserMessages,
-    threadId,
-    serverAcknowledgedUserMessageIds,
-  );
+  const optimisticState =
+    heldOptimisticUserMessages.threadId !== threadId && heldOptimisticEmpty
+      ? heldOptimisticUserMessages
+      : reconcileOptimisticUserMessages(
+          heldOptimisticUserMessages,
+          threadId,
+          serverAcknowledgedUserMessageIds,
+        );
   if (optimisticState !== heldOptimisticUserMessages) {
     // Idempotent, and a discarded render only delays revocation to the thread's end.
     optimisticBlobPreviews.handOff(optimisticState);
@@ -843,9 +862,16 @@ export default function ChatView(props: ChatViewProps) {
   }
   const optimisticUserMessages = optimisticState.messages;
   const setOptimisticUserMessages = (action: SetStateAction<ChatMessage[]>) =>
-    setHeldOptimisticUserMessages((state) =>
-      applyOptimisticUserMessagesAction(state, threadId, action),
-    );
+    setHeldOptimisticUserMessages((state) => {
+      if (getActiveThreadId() !== threadId) return state;
+      const base =
+        state.threadId !== threadId &&
+        state.messages.length === 0 &&
+        Object.keys(state.handoff).length === 0
+          ? emptyOptimisticUserMessages(threadId)
+          : state;
+      return applyOptimisticUserMessagesAction(base, threadId, action);
+    });
   // Draft ids survive promotion and expire on navigation, keeping the pending resend scoped correctly.
   const [workLocallyResendDraftId, setWorkLocallyResendDraftId] = useState<DraftId | null>(null);
   const [feedbackSubmissionsByThreadKey, setFeedbackSubmissionsByThreadKey] = useState<
@@ -866,17 +892,10 @@ export default function ChatView(props: ChatViewProps) {
     store.rewindingThreadKeys.has(routeThreadKey),
   );
 
-  const workspaceFileDragRouteKey = `${routeThreadKey}:${draftId ?? ""}`;
-  const [workspaceFileDragRoute, setWorkspaceFileDragRoute] = useState(workspaceFileDragRouteKey);
-  if (workspaceFileDragRoute !== workspaceFileDragRouteKey) {
-    setWorkspaceFileDragRoute(workspaceFileDragRouteKey);
-    setIsWorkspaceFileDragActive(false);
-  }
-
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- window dragend listener that clears the workspace file drag state
   useEffect(() => {
     if (!isWorkspaceFileDragActive) return;
-    const clearWorkspaceFileDrag = () => setIsWorkspaceFileDragActive(false);
+    const clearWorkspaceFileDrag = () => setWorkspaceFileDragActiveRouteKey(null);
     window.addEventListener("dragend", clearWorkspaceFileDrag);
     return () => window.removeEventListener("dragend", clearWorkspaceFileDrag);
   }, [isWorkspaceFileDragActive]);
@@ -957,7 +976,7 @@ export default function ChatView(props: ChatViewProps) {
       });
     }
   }
-  const nowMinute = useNowMinute();
+  const nowMinute = useNowMinute(draftThread !== null);
   const draftDefaultModelSelection = draftThread
     ? resolveProjectSettings(
         settings,
@@ -1249,10 +1268,11 @@ export default function ChatView(props: ChatViewProps) {
     readonly threadKey: string | null;
     readonly messageId: MessageId | null;
   }>({ threadKey: activeThreadKey, messageId: null });
-  if (timelineAnchor.threadKey !== activeThreadKey) {
+  if (timelineAnchor.messageId !== null && timelineAnchor.threadKey !== activeThreadKey) {
     setTimelineAnchor({ threadKey: activeThreadKey, messageId: null });
   }
-  const timelineAnchorMessageId = timelineAnchor.messageId;
+  const timelineAnchorMessageId =
+    timelineAnchor.threadKey === activeThreadKey ? timelineAnchor.messageId : null;
   // LegendList never recomputes anchored end-space geometry, leaving phantom scroll range after content fits.
   const anchorRunSettled = (() => {
     if (timelineAnchorMessageId === null) return false;
@@ -2645,24 +2665,16 @@ export default function ChatView(props: ChatViewProps) {
     setScrollToEndClearance(clearance);
   };
   const publishComposerOverlayHeightStable = useStableCallback(publishComposerOverlayHeight);
-  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- measures the composer overlay element before paint for a new thread or composer mount
+  const lastMeasuredThreadKeyRef = useRef<string | null>(activeThreadKey);
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- observes and measures the composer overlay element's size before paint
   useLayoutEffect(() => {
     if (!composerOverlayElement) return;
-    composerTimelineInsetRef.current = 0;
-    composerReservedHeightRef.current = 0;
-    composerExpandedHeightRef.current = 0;
-    publishComposerOverlayHeightStable(composerOverlayElement.getBoundingClientRect().height);
-  }, [
-    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- A thread switch or a composer mount/unmount must re-measure the overlay for the new timeline.
-    activeThreadKey,
-    composerMounted,
-    composerOverlayElement,
-    publishComposerOverlayHeightStable,
-  ]);
-
-  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- observes the composer overlay element's size before paint and publishes its height
-  useLayoutEffect(() => {
-    if (!composerOverlayElement) return;
+    if (lastMeasuredThreadKeyRef.current !== activeThreadKey) {
+      lastMeasuredThreadKeyRef.current = activeThreadKey;
+      // Clear only the mobile-collapsed height floor on thread switches; keep inset/reserved refs
+      // so switching between equal-height composers triggers zero redundant setState calls.
+      composerExpandedHeightRef.current = 0;
+    }
 
     const updateHeight = () => {
       publishComposerOverlayHeightStable(composerOverlayElement.getBoundingClientRect().height);
@@ -2678,10 +2690,12 @@ export default function ChatView(props: ChatViewProps) {
       updateHeight,
     );
   }, [
+    activeThreadKey,
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Composer mount/unmount and scroll-to-bottom visibility alter overlay height before ResizeObserver fires.
+    composerMounted,
     composerOverlayElement,
     isDraftHeroState,
     publishComposerOverlayHeightStable,
-    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- The scroll-to-bottom button changes the overlay's height without resizing the observed node first.
     showScrollToBottom,
   ]);
   const openPanelPullRequestUrl = useOpenPanelPullRequestUrl(activeThreadRef);

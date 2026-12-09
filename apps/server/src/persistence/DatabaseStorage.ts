@@ -1,4 +1,5 @@
 import { DatabaseReclaimError, type DatabaseStorageStatus } from "@cheche/contracts";
+import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -19,8 +20,10 @@ import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenanc
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
 import { forkParked } from "../serverActivation.ts";
 
-// Bound each reclaim pass to one minute of churn.
+// Bound each reclaim pass to one minute of churn, reclaiming in small chunks so
+// foreground streaming writes are never starved while avoiding 1-page-per-IPC overhead.
 const RECLAIM_PAGES_PER_PASS = 1024;
+const RECLAIM_PAGES_PER_CHUNK = 64;
 const COMPACTION_INTERVAL = Duration.hours(6);
 
 export class DatabaseStorage extends Context.Service<
@@ -77,8 +80,12 @@ const make = Effect.gen(function* () {
     layout !== undefined
       ? Effect.succeed(layout)
       : Effect.gen(function* () {
-          const size = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;
-          const mode = yield* sql<{ readonly auto_vacuum: number }>`PRAGMA auto_vacuum`;
+          const size = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`.pipe(
+            NodeSqliteClient.readOnly,
+          );
+          const mode = yield* sql<{ readonly auto_vacuum: number }>`PRAGMA auto_vacuum`.pipe(
+            NodeSqliteClient.readOnly,
+          );
           const autoVacuum = mode[0]?.auto_vacuum ?? 0;
           layout = {
             pageSize: size[0]?.page_size ?? 0,
@@ -90,8 +97,12 @@ const make = Effect.gen(function* () {
   );
   const readPages = Effect.gen(function* () {
     const { pageSize, incrementalVacuum } = yield* readLayout;
-    const pages = yield* sql<{ readonly page_count: number }>`PRAGMA page_count`;
-    const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
+    const pages = yield* sql<{ readonly page_count: number }>`PRAGMA page_count`.pipe(
+      NodeSqliteClient.readOnly,
+    );
+    const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`.pipe(
+      NodeSqliteClient.readOnly,
+    );
     return {
       databaseBytes: (pages[0]?.page_count ?? 0) * pageSize,
       reclaimableBytes: (free[0]?.freelist_count ?? 0) * pageSize,
@@ -118,20 +129,34 @@ const make = Effect.gen(function* () {
   );
 
   const reclaim = Effect.suspend(() => {
-    let page = 0;
+    let reclaimedPages = 0;
     return Effect.gen(function* () {
       if (!(yield* readLayout).incrementalVacuum) return;
-      // The driver steps once per statement; incremental_vacuum frees one page per step. Yield between pages.
-      for (; page < RECLAIM_PAGES_PER_PASS; page++) {
-        const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
-        if ((free[0]?.freelist_count ?? 0) === 0) break;
-        yield* sql`PRAGMA incremental_vacuum(1)`;
-        yield* Effect.yieldNow;
+      const initialFree =
+        (yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`.pipe(
+          NodeSqliteClient.readOnly,
+        ))[0]?.freelist_count ?? 0;
+      const target = Math.min(RECLAIM_PAGES_PER_PASS, initialFree);
+      if (target <= 0) return;
+      let remaining = target;
+      while (remaining > 0) {
+        const chunk = Math.min(RECLAIM_PAGES_PER_CHUNK, remaining);
+        yield* sql`PRAGMA incremental_vacuum(${sql.literal(String(chunk))})`;
+        remaining -= chunk;
+        reclaimedPages += chunk;
+        if (remaining > 0) yield* Effect.yieldNow;
       }
+      const afterFree =
+        (yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`.pipe(
+          NodeSqliteClient.readOnly,
+        ))[0]?.freelist_count ?? 0;
+      reclaimedPages = Math.max(0, Math.min(reclaimedPages, initialFree - afterFree));
     }).pipe(
-      Effect.ensuring(Effect.suspend(() => Effect.annotateCurrentSpan("db.reclaimed_pages", page))),
+      Effect.ensuring(
+        Effect.suspend(() => Effect.annotateCurrentSpan("db.reclaimed_pages", reclaimedPages)),
+      ),
       Effect.catch((cause) => Effect.logWarning("Database space reclamation failed", { cause })),
-      // The pass owns the span; tracing each page's two PRAGMAs floods the server trace.
+      // The pass owns the span; tracing each chunk's PRAGMAs floods the server trace.
       Effect.withTracerEnabled(false),
       Effect.withSpan("DatabaseStorage.reclaim"),
     );

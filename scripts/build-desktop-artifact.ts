@@ -1019,6 +1019,17 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!apps/desktop/prod-resources/windows-server/**/*",
   "!apps/desktop/prod-resources/wsl-runtime.tar.gz",
   "!apps/desktop/prod-resources/wsl-runtime.tar.gz.sha256",
+  // Build-time installer/packaging assets are not used at runtime inside app.asar.
+  "!apps/desktop/prod-resources/dmg",
+  "!apps/desktop/prod-resources/dmg/**/*",
+  "!apps/desktop/prod-resources/installer.nsh",
+  "!apps/desktop/prod-resources/linux",
+  "!apps/desktop/prod-resources/linux/**/*",
+  // Native binaries for keyring and clerk passkeys are staged beside their loaders; skip duplicate subpackage copies.
+  "!**/node_modules/@napi-rs/keyring-*/**/*.node",
+  "!**/node_modules/@clerk/electron-passkeys-*/**/*.node",
+  // Unused 32-bit Windows FFI addon in 64-bit builds.
+  "!**/node_modules/@yuuang/ffi-rs-win32-ia32-msvc/**/*",
   "!apps/desktop/gnome-extension",
   "!apps/desktop/gnome-extension/**/*",
 ] as const;
@@ -1070,6 +1081,7 @@ export function resolveWindowsServerAsarIgnoreGlobs(arch: typeof BuildArch.Type)
   const unusedArch = arch === "arm64" ? "x64" : "arm64";
   const unusedPrebuild = `**/node_modules/node-pty/prebuilds/win32-${unusedArch}`;
   const unusedConpty = `**/node_modules/node-pty/third_party/conpty/*/win10-${unusedArch}`;
+  const unusedIa32Ffi = "**/node_modules/@yuuang/ffi-rs-win32-ia32-msvc";
 
   return [
     ...WINDOWS_SERVER_ASAR_IGNORE_GLOBS,
@@ -1077,6 +1089,8 @@ export function resolveWindowsServerAsarIgnoreGlobs(arch: typeof BuildArch.Type)
     `${unusedPrebuild}/**`,
     unusedConpty,
     `${unusedConpty}/**`,
+    unusedIa32Ffi,
+    `${unusedIa32Ffi}/**`,
   ];
 }
 

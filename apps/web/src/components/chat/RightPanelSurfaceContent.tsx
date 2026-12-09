@@ -13,7 +13,6 @@ import type {
 } from "@cheche/contracts";
 import { scopedThreadKey } from "@cheche/client-runtime/environment";
 import { lazy, Suspense } from "react";
-import { LinkedThreadPane } from "./LinkedThreadPane";
 import SideThreadPane from "./SideThreadPane";
 import type { ComposerImageAttachment, DraftId } from "../../composerDraftStore";
 import type { ShortcutMatchContext } from "../../keybindings";
@@ -38,6 +37,9 @@ import {
   loadThreadPullRequestsPanel,
 } from "./rightPanelSurfacePreload";
 
+const LinkedThreadPane = lazy(() =>
+  import("./LinkedThreadPane").then((module) => ({ default: module.LinkedThreadPane })),
+);
 const PreviewPanel = lazy(() =>
   import("../preview/PreviewPanel").then((module) => ({ default: module.PreviewPanel })),
 );
@@ -268,12 +270,14 @@ export function RightPanelSurfaceContent(props: {
       );
     case "linked-thread":
       return (
-        <LinkedThreadPane
-          key={surface.id}
-          panelRef={threadRef}
-          surface={surface}
-          visible={visible && props.activeSurfaceId === surface.id}
-        />
+        <Suspense fallback={null}>
+          <LinkedThreadPane
+            key={surface.id}
+            panelRef={threadRef}
+            surface={surface}
+            visible={visible && props.activeSurfaceId === surface.id}
+          />
+        </Suspense>
       );
     case "device":
       return (

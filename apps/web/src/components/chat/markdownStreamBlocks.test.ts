@@ -65,13 +65,14 @@ describe("splitMarkdownBlocks", () => {
     expect(splitMarkdownBlocks("a\n\n---\n\nb")).toEqual(["a\n\n", "---\n\n", "b"]);
   });
 
-  it.each(["[ref]\n\n[ref]: /later", "<details>\n\nbody\n\n</details>", "$$\na\n\nb\n$$",
-    "\\[\na\n\nb\n\\]"])(
-    "keeps text with document-wide syntax whole: %j",
-    (text) => {
-      expect(splitMarkdownBlocks(text)).toBeNull();
-    },
-  );
+  it.each([
+    "[ref]\n\n[ref]: /later",
+    "<details>\n\nbody\n\n</details>",
+    "$$\na\n\nb\n$$",
+    "\\[\na\n\nb\n\\]",
+  ])("keeps text with document-wide syntax whole: %j", (text) => {
+    expect(splitMarkdownBlocks(text)).toBeNull();
+  });
 
   it("keeps splitting when JSX, HTML, regex, or math syntax appears inside fenced code blocks", () => {
     const codingMessage = [
@@ -106,5 +107,25 @@ describe("splitMarkdownBlocks", () => {
     const finalBlocks = splitMarkdownBlocks(longStream);
     expect(finalBlocks).toHaveLength(60);
     expect(finalBlocks!.map(html).join("")).toBe(html(longStream));
+  });
+
+  it("keeps splitting coding-agent headings with inline code, bold, and snake_case while still bailing on colliding slugs", () => {
+    const codingReply = [
+      "## 1. Fix `foo_bar` & `baz`\n\n",
+      "Updated the parser.\n\n",
+      "## 2. **Summary** of `next_step`\n\n",
+      "Verified all tests.",
+    ].join("");
+    const blocks = splitMarkdownBlocks(codingReply);
+    expect(blocks).toEqual([
+      "## 1. Fix `foo_bar` & `baz`\n\n",
+      "Updated the parser.\n\n",
+      "## 2. **Summary** of `next_step`\n\n",
+      "Verified all tests.",
+    ]);
+    expect(blocks!.map(html).join("")).toBe(html(codingReply));
+
+    // Headings that normalize to the same slug must still fall back to whole-document rendering.
+    expect(splitMarkdownBlocks("## `foo`\n\nBody.\n\n## foo\n\nMore.")).toBeNull();
   });
 });

@@ -277,15 +277,23 @@ import {
   CommandPaletteVirtualizedResults,
   scrollCommandPaletteRowIntoView,
 } from "./CommandPaletteResults";
+import { lazy, Suspense } from "react";
 import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import { Checkbox } from "./ui/checkbox";
-import { ProjectFilePicker } from "./files/ProjectFilePicker";
 import { openLinkPullRequestDialog } from "./pullRequest/LinkPullRequestDialog";
 import { canShareWithGuestAtom } from "./chat/guestShareAvailability";
 import { openGuestShareDialog } from "./chat/guestShareDialogState";
 import { openUseInAnotherApp } from "./mcp/useInAnotherAppDialogStore";
-import { ProjectContentSearchDialog } from "./search/ProjectContentSearchDialog";
 import { primaryServerKeybindingsAtom } from "../state/server";
+
+const LazyProjectFilePicker = lazy(() =>
+  import("./files/ProjectFilePicker").then((module) => ({ default: module.ProjectFilePicker })),
+);
+const LazyProjectContentSearchDialog = lazy(() =>
+  import("./search/ProjectContentSearchDialog").then((module) => ({
+    default: module.ProjectContentSearchDialog,
+  })),
+);
 import { resolveShortcutCommand, threadJumpIndexFromCommand } from "../keybindings";
 import { CommandDialog, CommandDialogPopup, CommandFooterAction } from "./ui/command";
 import { Button } from "./ui/button";
@@ -341,45 +349,53 @@ function openIntentView(
 
 const NEW_THREAD_NO_PROJECT_VALUE = "new-thread-in:no-project";
 
-export function CommandPalette({ children }: { children: ReactNode }) {
-  useCommandPaletteMount();
+export function CommandPaletteOverlay() {
   const state = useCommandPaletteStore();
   const setOpen = (open: boolean) => dispatchCommandPalette({ _tag: "SetOpen", open });
   const openChildSearch = (mode: "files" | "content", context: CommandPaletteReturnContext) =>
     dispatchCommandPalette({ _tag: "OpenChildSearch", mode, context });
+
+  return (
+    <CommandDialog
+      open={state.open}
+      onOpenChange={(open, eventDetails) => {
+        // Held Escape emits repeat keydowns; only a fresh press should step back or close.
+        if (!open && eventDetails.reason === "escape-key" && eventDetails.event.repeat) {
+          eventDetails.cancel();
+          return;
+        }
+        if (!open && eventDetails.reason === "escape-key" && state.mode !== "command") {
+          eventDetails.cancel();
+          dispatchCommandPalette({ _tag: "BackToCommand" });
+          return;
+        }
+        setOpen(open);
+      }}
+    >
+      <CommandPaletteDialog
+        mode={state.mode}
+        session={state.session}
+        openIntent={state.openIntent}
+        setOpen={setOpen}
+        openChildSearch={openChildSearch}
+        initialContext={state.restoredSearch}
+      />
+    </CommandDialog>
+  );
+}
+
+export function CommandPalette({ children }: { children: ReactNode }) {
+  useCommandPaletteMount();
+  const state = useCommandPaletteStore();
   const composerHandleRef = useRef<ChatComposerHandle | null>(null);
 
   return (
     <ComposerHandleContext value={composerHandleRef}>
       <ThreadContextDragGhost />
-      <CommandDialog
-        open={state.open}
-        onOpenChange={(open, eventDetails) => {
-          // Held Escape emits repeat keydowns; only a fresh press should step back or close.
-          if (!open && eventDetails.reason === "escape-key" && eventDetails.event.repeat) {
-            eventDetails.cancel();
-            return;
-          }
-          if (!open && eventDetails.reason === "escape-key" && state.mode !== "command") {
-            eventDetails.cancel();
-            dispatchCommandPalette({ _tag: "BackToCommand" });
-            return;
-          }
-          setOpen(open);
-        }}
-      >
-        <div className="contents" inert={state.open}>
-          {children}
-        </div>
-        <CommandPaletteDialog
-          mode={state.mode}
-          session={state.session}
-          openIntent={state.openIntent}
-          setOpen={setOpen}
-          openChildSearch={openChildSearch}
-          initialContext={state.restoredSearch}
-        />
-      </CommandDialog>
+      <div className="contents" inert={state.open}>
+        {children}
+      </div>
+      <CommandPaletteOverlay />
     </ComposerHandleContext>
   );
 }
@@ -432,9 +448,13 @@ function CommandPaletteDialog(props: {
     >
       <CommandPalettePopupMountMarker />
       {props.mode === "files" ? (
-        <ProjectFilePicker setOpen={props.setOpen} />
+        <Suspense fallback={null}>
+          <LazyProjectFilePicker setOpen={props.setOpen} />
+        </Suspense>
       ) : props.mode === "content" ? (
-        <ProjectContentSearchDialog onOpenChange={props.setOpen} />
+        <Suspense fallback={null}>
+          <LazyProjectContentSearchDialog onOpenChange={props.setOpen} />
+        </Suspense>
       ) : (
         <OpenCommandPaletteDialog
           key={props.session}

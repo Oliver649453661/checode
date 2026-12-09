@@ -1390,10 +1390,11 @@ export const make = Effect.gen(function* () {
         void Effect.runPromiseWith(context)(effect);
       };
 
-      const appUpdateYmlConfig = yield* readAppUpdateYml;
+      const [appUpdateYmlConfig, notAppliedVersion] = yield* Effect.all(
+        [readAppUpdateYml, readNotAppliedInstallVersion],
+        { concurrency: "unbounded" },
+      );
       yield* Ref.set(appUpdateYmlConfigRef, appUpdateYmlConfig);
-
-      const notAppliedVersion = yield* readNotAppliedInstallVersion;
       yield* Ref.set(notAppliedVersionRef, notAppliedVersion);
       if (Option.isSome(notAppliedVersion)) {
         yield* logUpdaterWarning("the last update install did not apply", {

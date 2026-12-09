@@ -5,6 +5,7 @@ import {
   type OrchestrationV2ThreadShell,
   ThreadId,
 } from "@cheche/contracts";
+import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
@@ -28,7 +29,9 @@ export const recordFanoutBases = Effect.fn("FanoutGroups.recordBases")(function*
   taskFolder: TaskFolder | null,
   resolveHead: (cwd: string) => Effect.Effect<{ readonly commitSha: string }, E>,
 ) {
-  const [member] = yield* sql`SELECT 1 FROM fanout_members WHERE thread_id=${threadId}`;
+  const [member] = yield* sql`SELECT 1 FROM fanout_members WHERE thread_id=${threadId}`.pipe(
+    NodeSqliteClient.readOnly,
+  );
   if (!member) return;
   const head =
     !taskFolder || taskFolder.projectIsWorktree
@@ -130,7 +133,7 @@ export function makeFanoutGroups<E>(
         g.project_id,t.deleted_at, t.thread_id IS NOT NULL AS created
       FROM fanout_members anchor JOIN fanout_groups g ON g.group_id=anchor.group_id JOIN fanout_members m ON m.group_id=g.group_id
       LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id=m.thread_id AND t.project_id=g.project_id
-      WHERE anchor.thread_id=${threadId} ORDER BY m.position`;
+      WHERE anchor.thread_id=${threadId} ORDER BY m.position`.pipe(NodeSqliteClient.readOnly);
       if (!records.length) return null;
       const bases = yield* sql<{
         thread_id: string;
@@ -138,7 +141,9 @@ export function makeFanoutGroups<E>(
         commit_sha: string | null;
       }>`SELECT b.thread_id,b.repository AS path,b.commit_sha
         FROM fanout_members anchor JOIN fanout_members m ON m.group_id=anchor.group_id JOIN fanout_repository_bases b ON b.thread_id=m.thread_id
-        WHERE anchor.thread_id=${threadId} ORDER BY m.position,b.repository`;
+        WHERE anchor.thread_id=${threadId} ORDER BY m.position,b.repository`.pipe(
+        NodeSqliteClient.readOnly,
+      );
       const basesByThread = Map.groupBy(bases, (entry) => entry.thread_id);
       const members = yield* Effect.forEach(
         records,
@@ -150,7 +155,9 @@ export function makeFanoutGroups<E>(
             const stats = run
               ? yield* sql<{ n: number }>`SELECT COUNT(DISTINCT json_extract(f.value,'$.path')) AS n
         FROM orchestration_v2_projection_checkpoints c LEFT JOIN json_each(c.payload_json,'$.files') f
-        WHERE c.thread_id=${id} AND c.run_id=${run} AND c.status='ready' HAVING COUNT(c.checkpoint_id)>0`
+        WHERE c.thread_id=${id} AND c.run_id=${run} AND c.status='ready' HAVING COUNT(c.checkpoint_id)>0`.pipe(
+                  NodeSqliteClient.readOnly,
+                )
               : [];
             const commands = run
               ? yield* sql<{
@@ -161,7 +168,9 @@ export function makeFanoutGroups<E>(
                 }>`SELECT turn_item_id AS itemId, updated_at AS revision,
         substr(json_extract(payload_json,'$.input'),1,2048) AS command, json_extract(payload_json,'$.exitCode') AS exitCode
         FROM orchestration_v2_projection_turn_items WHERE thread_id=${id} AND run_id=${run} AND type='command_execution'
-        AND json_type(payload_json,'$.exitCode')='integer' AND length(json_extract(payload_json,'$.input'))<=2048 ORDER BY ordinal DESC LIMIT 64`
+        AND json_type(payload_json,'$.exitCode')='integer' AND length(json_extract(payload_json,'$.input'))<=2048 ORDER BY ordinal DESC LIMIT 64`.pipe(
+                  NodeSqliteClient.readOnly,
+                )
               : [];
             return {
               threadId: id,
