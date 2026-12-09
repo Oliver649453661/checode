@@ -145,20 +145,14 @@ export function buildComposerSlashCommandItems(
   // Providers expand commands only at the start of a message. Che commands
   // change local state and do not have this restriction, except `/clear`.
   if (!input.atMessageStart) return items;
-  if (input.offersSideChat) {
-    for (const [command, description] of [
-      ["side", resolve(msg("Ask a side question in a new side chat"))],
-      ["btw", resolve(msg("Same as /side"))],
-    ] as const) {
-      if (!command.includes(query)) continue;
-      items.push({
-        id: `cmd:${command}`,
-        type: "slash-command",
-        command,
-        label: `/${command}`,
-        description,
-      });
-    }
+  if (input.offersSideChat && "side".includes(query)) {
+    items.push({
+      id: "cmd:side",
+      type: "slash-command",
+      command: "side",
+      label: "/side",
+      description: resolve(msg("Ask a side question in a new side chat")),
+    });
   }
   if (input.offersFreshSession && "clear".includes(query)) {
     items.push({

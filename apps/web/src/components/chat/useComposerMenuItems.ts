@@ -282,13 +282,6 @@ export function useComposerMenuItems({
                 label: "/side",
                 description: sideChatDisabledReason ?? gt`Ask a side question in a new side chat`,
               },
-              {
-                id: "slash:btw",
-                type: "slash-command",
-                command: "btw",
-                label: "/btw",
-                description: sideChatDisabledReason ?? gt`Same as /side`,
-              },
             ] as const)
           : []),
         ...(freshSessionAvailable

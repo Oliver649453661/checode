@@ -25,7 +25,7 @@ export function AssistantSelectionToolbar({
   viewport,
   threadRef,
   onCite,
-  onSideChat,
+  onAskInSideChat,
   readFromHere,
 }: {
   viewport: HTMLElement | null;
@@ -38,9 +38,6 @@ export function AssistantSelectionToolbar({
     readonly canRead: (messageId: MessageId) => boolean;
     readonly read: (messageId: MessageId, node: Node, offset: number) => void;
   };
-  onSideChat?:
-    | ((citation: AssistantCitation, sourceAnchor: AssistantCitationSourceAnchor) => boolean)
-    | undefined;
 }) {
   const [selection, setSelection] = useState<{
     citation: AssistantCitation;
@@ -206,11 +203,11 @@ export function AssistantSelectionToolbar({
     dismiss();
     return true;
   };
-  const askSideChat = () => {
-    if (tooLong || !onSideChat?.(selection.citation, selection.sourceAnchor)) return false;
+  const askInSideChat = () => {
+    if (tooLong || !onAskInSideChat) return;
+    onAskInSideChat(selection.citation);
     window.getSelection()?.removeAllRanges();
     dismiss();
-    return true;
   };
   const { messageId } = selection.citation;
   const readable = readFromHere?.canRead(messageId) === true;
@@ -220,7 +217,7 @@ export function AssistantSelectionToolbar({
     window.getSelection()?.removeAllRanges();
     dismiss();
   };
-  if (!onCite && !onSideChat && !readable) return null;
+  if (!onCite && !onAskInSideChat && !readable) return null;
   return createPortal(
     <div
       ref={toolbarRef}
@@ -251,8 +248,8 @@ export function AssistantSelectionToolbar({
             : gt({ context: "verb, button that quotes the selected text" })`Cite`}
         </Button>
       ) : null}
-      {onSideChat ? (
-        <Button type="button" size="sm" variant="ghost" disabled={tooLong} onClick={askSideChat}>
+      {onAskInSideChat ? (
+        <Button type="button" size="sm" variant="ghost" disabled={tooLong} onClick={askInSideChat}>
           <MessagesSquareIcon aria-hidden="true" />
           {gt`Ask in side chat`}
         </Button>

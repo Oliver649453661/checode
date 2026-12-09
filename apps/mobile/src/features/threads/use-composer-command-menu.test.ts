@@ -82,6 +82,20 @@ describe("mobile slash commands", () => {
     expect(build(false)).toEqual(["pcmd:clear"]);
     expect(build(true, false)).toEqual([]);
   });
+
+  it("offers only /side (not /btw) at the message start when side chats are enabled", () => {
+    const build = (query: string, atMessageStart = true) =>
+      buildComposerSlashCommandItems({
+        query,
+        atMessageStart,
+        hasThread: true,
+        offersSideChat: true,
+        selectedProviderStatus: null,
+      }).map((item) => item.id);
+    expect(build("")).toEqual(["cmd:model", "cmd:side"]);
+    expect(build("btw")).toEqual([]);
+    expect(build("side", false)).toEqual([]);
+  });
 });
 
 describe("mobile model mentions", () => {

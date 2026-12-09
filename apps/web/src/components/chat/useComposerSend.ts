@@ -853,7 +853,7 @@ export function useComposerSend(input: ComposerSendInput) {
             type: "warning",
             title: m(msg("Queued message not updated")),
             description: m(
-              msg("A queued message can't move to a side chat. Remove /side or /btw to save it."),
+              msg("A queued message can't move to a side chat. Remove /side to save it."),
             ),
           }),
         );

@@ -545,9 +545,7 @@ export function useThreadComposerState(input: {
     if (parseSideChatCommand(text)) {
       Dialog.alert(
         m(msg("Queued message not updated")),
-        m(
-          msg`A queued message can't move to a side chat. Remove ${{ side: "/side" }} or ${{ btw: "/btw" }} to save it.`,
-        ),
+        m(msg`A queued message can't move to a side chat. Remove ${{ side: "/side" }} to save it.`),
       );
       return;
     }

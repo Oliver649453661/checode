@@ -135,19 +135,20 @@ describe("serializeComposerFileLink", () => {
 });
 
 describe("parseSideChatCommand", () => {
-  it("reads an optional prompt after /side or /btw", () => {
+  it("reads an optional prompt after /side and ignores /btw", () => {
     expect(parseSideChatCommand("/side")).toEqual({ prompt: "" });
     expect(parseSideChatCommand("  /SIDE  why does this fail?\nline two ")).toEqual({
       prompt: "why does this fail?\nline two",
     });
-    expect(parseSideChatCommand("/btw check @src/a.ts")).toEqual({ prompt: "check @src/a.ts" });
+    expect(parseSideChatCommand("/side check @src/a.ts")).toEqual({ prompt: "check @src/a.ts" });
+    expect(parseSideChatCommand("/btw check @src/a.ts")).toBeNull();
   });
 
   it("keeps the first line's indentation of a fragment on the lines after /side", () => {
     expect(parseSideChatCommand('/side\n    if ready:\n        print("go")\n')).toEqual({
       prompt: '    if ready:\n        print("go")',
     });
-    expect(parseSideChatCommand("/btw \n\n  retries: 3\n  timeout: 30")).toEqual({
+    expect(parseSideChatCommand("/side \n\n  retries: 3\n  timeout: 30")).toEqual({
       prompt: "  retries: 3\n  timeout: 30",
     });
   });

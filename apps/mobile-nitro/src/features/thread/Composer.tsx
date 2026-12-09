@@ -720,7 +720,7 @@ export function Composer(props: {
     if (queuedEdit !== null && parseSideChatCommand(text)) {
       void showAlert(
         "Queued message not updated",
-        "A queued message can't move to a side chat. Remove /side or /btw to save it.",
+        "A queued message can't move to a side chat. Remove /side to save it.",
       );
       return;
     }
