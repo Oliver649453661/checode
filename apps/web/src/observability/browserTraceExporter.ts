@@ -8,6 +8,7 @@ import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Latch from "effect/Latch";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -19,6 +20,7 @@ const MAX_PENDING = 512;
 const BATCH_SIZE = 64;
 const RECOVERY_GRACE_MS = 750;
 const MAX_STORED_UPLOADS = 16;
+const MAX_STORED_BYTES = 512 * 1024;
 const UNSENT_KEY = "checode:browser-traces:unsent";
 const decodeUnsent = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.String)));
 
@@ -36,7 +38,7 @@ export const makeBrowserTraceExporter = Effect.fnUntraced(function* (options: {
   readonly subscribe: (update: (policy: UploadPolicy | null) => void) => () => void;
   readonly subscribePageHidden: (update: (hidden: boolean) => void) => () => void;
   /** Holds OTLP bodies a hidden page could not upload until the next page load sends them. */
-  readonly storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+  readonly storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | undefined;
 }) {
   const clock = yield* Clock.Clock;
   const connected = yield* Latch.make();
@@ -60,24 +62,56 @@ export const makeBrowserTraceExporter = Effect.fnUntraced(function* (options: {
   const unacknowledged = new Set<{ readonly body: Uint8Array }>();
   const uploads = new WeakMap<HttpClientRequest.HttpClientRequest, { readonly body: Uint8Array }>();
   const decoder = new TextDecoder();
-  const takeStored = () => {
+  const encoder = new TextEncoder();
+  const readStored = (): ReadonlyArray<string> => {
+    if (!options.storage) return [];
     try {
       const stored = options.storage.getItem(UNSENT_KEY);
-      options.storage.removeItem(UNSENT_KEY);
       return stored === null ? [] : Option.getOrElse(decodeUnsent(stored), () => []);
     } catch {
       return [];
     }
   };
-  const store = (bodies: ReadonlyArray<string>) => {
-    if (bodies.length === 0) return;
+  const takeStored = (): ReadonlyArray<string> => {
+    if (!options.storage) return [];
+    const entries = readStored();
     try {
-      options.storage.setItem(
-        UNSENT_KEY,
-        JSON.stringify([...takeStored(), ...bodies].slice(-MAX_STORED_UPLOADS)),
-      );
+      options.storage.removeItem(UNSENT_KEY);
     } catch {
-      // Storage full or unavailable: these spans are lost, as before.
+      // Restricted or unavailable storage.
+    }
+    return entries;
+  };
+  const serializeWithinBudget = (entries: ReadonlyArray<string>): string | null => {
+    const bounded = entries.slice(-MAX_STORED_UPLOADS);
+    while (bounded.length > 0) {
+      const serialized = JSON.stringify(bounded);
+      if (encoder.encode(serialized).byteLength <= MAX_STORED_BYTES) {
+        return serialized;
+      }
+      bounded.shift();
+    }
+    return null;
+  };
+  const store = (bodies: ReadonlyArray<string>) => {
+    if (!options.storage || bodies.length === 0) return;
+    const combined = [...readStored(), ...bodies];
+    const serialized = serializeWithinBudget(combined);
+    if (serialized !== null) {
+      try {
+        options.storage.setItem(UNSENT_KEY, serialized);
+        return;
+      } catch {
+        // QuotaExceededError: retry with just the newest entry without clearing existing storage.
+      }
+    }
+    if (combined.length <= 1) return;
+    const newest = serializeWithinBudget(bodies.slice(-1));
+    if (newest === null || newest === serialized) return;
+    try {
+      options.storage.setItem(UNSENT_KEY, newest);
+    } catch {
+      // Storage full or unavailable; previously stored entries remain intact.
     }
   };
 
@@ -136,16 +170,31 @@ export const makeBrowserTraceExporter = Effect.fnUntraced(function* (options: {
   );
   // Bodies a previous page stored and this one has not started sending yet.
   const storedQueue: Array<string> = [];
-  const uploadStored = Effect.gen(function* () {
-    while (true) {
-      const body = storedQueue.shift();
-      if (body === undefined) return;
-      yield* client
-        .execute(
-          HttpClientRequest.bodyText(HttpClientRequest.post(options.url), body, "application/json"),
-        )
-        .pipe(Effect.ignore);
-    }
+  let uploadingStored = false;
+  const uploadStored = Effect.suspend(() => {
+    if (uploadingStored) return Effect.void;
+    uploadingStored = true;
+    return Effect.gen(function* () {
+      while (true) {
+        const body = storedQueue.shift();
+        if (body === undefined) return;
+        yield* client
+          .execute(
+            HttpClientRequest.bodyText(
+              HttpClientRequest.post(options.url),
+              body,
+              "application/json",
+            ),
+          )
+          .pipe(Effect.ignore);
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          uploadingStored = false;
+        }),
+      ),
+    );
   });
   const otlp = yield* OtlpTracer.make({
     url: options.url,
@@ -188,14 +237,27 @@ export const makeBrowserTraceExporter = Effect.fnUntraced(function* (options: {
     }).pipe(Effect.interruptible, Effect.timeoutOption("3 seconds")),
   );
   const runFork = Effect.runForkWith(yield* Effect.context());
+  const pageHiddenFibers = new Set<Fiber.Fiber<unknown, unknown>>();
+  const forkTracked = <A, E>(effect: Effect.Effect<A, E>) => {
+    const fiber = runFork(effect);
+    if (fiber.pollUnsafe() === undefined) {
+      pageHiddenFibers.add(fiber);
+      fiber.addObserver(() => {
+        pageHiddenFibers.delete(fiber);
+      });
+    }
+    return fiber;
+  };
   const unsubscribePageHidden = options.subscribePageHidden((hidden) => {
+    const wasHidden = pageHidden;
     pageHidden = hidden;
     if (closed) return;
     if (!hidden) {
+      if (!wasHidden) return;
       // Restored from the back-forward cache: uploads still in flight finish on their own.
       const inFlight = new Set(Array.from(unacknowledged, ({ body }) => decoder.decode(body)));
       storedQueue.push(...takeStored().filter((body) => !inFlight.has(body)));
-      runFork(uploadStored);
+      forkTracked(uploadStored);
       return;
     }
     store([
@@ -204,11 +266,20 @@ export const makeBrowserTraceExporter = Effect.fnUntraced(function* (options: {
     ]);
     // Short-circuited by the hidden page, these exports store their bodies synchronously.
     endPending(policy?.sampleRoutineSpans ?? false, MAX_PENDING);
-    runFork(flusher.flush);
+    forkTracked(flusher.flush);
   });
-  yield* Effect.addFinalizer(() => Effect.sync(unsubscribePageHidden));
+  yield* Effect.addFinalizer(() =>
+    Effect.gen(function* () {
+      unsubscribePageHidden();
+      const fibers = [...pageHiddenFibers];
+      pageHiddenFibers.clear();
+      yield* Effect.forEach(fibers, Fiber.interrupt, { discard: true });
+    }),
+  );
   storedQueue.push(...takeStored());
-  yield* Effect.forkScoped(uploadStored);
+  if (storedQueue.length > 0) {
+    yield* Effect.forkScoped(uploadStored);
+  }
   yield* Effect.forkScoped(
     Effect.forever(
       Effect.gen(function* () {

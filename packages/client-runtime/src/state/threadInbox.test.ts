@@ -202,6 +202,42 @@ describe("sortInboxThreadsByReturn", () => {
     const idle = { ...origin, id: ThreadId.make("idle"), latestRun: null, activeOrderKey: null };
     expect(order([idle, other, child])).toEqual(["other", "idle", "child"]);
   });
+
+  it("evicts oldest origin return entries cleanly once the cache cap is exceeded", () => {
+    const firstGroup = { id: "g-0", name: "Group 0" };
+    const firstOrigin = {
+      ...thread("origin-0", false),
+      createdAt: at(9),
+      latestRun: ran(11),
+      group: firstGroup,
+    };
+    const firstChild = { ...thread("child-0", false), createdAt: at(12), group: firstGroup };
+    expect(sortInboxThreadsByReturn([firstOrigin, firstChild]).map((t) => t.id)).toEqual([
+      "origin-0",
+      "child-0",
+    ]);
+
+    // Insert > 2048 distinct groups to force FIFO eviction of origin-0's cached entry.
+    for (let index = 1; index <= 2100; index += 1) {
+      const g = { id: `g-${index}`, name: `Group ${index}` };
+      sortInboxThreadsByReturn([
+        { ...thread(`origin-${index}`, false), createdAt: at(9), latestRun: ran(11), group: g },
+        { ...thread(`child-${index}`, false), createdAt: at(12), group: g },
+      ]);
+    }
+
+    // After eviction, a later run falls back to formedAt (12:00) instead of throwing or leaking.
+    const between = { ...thread("between", false), createdAt: at(11) };
+    const newer = { ...thread("newer", false), createdAt: at(13) };
+    expect(
+      sortInboxThreadsByReturn([
+        { ...firstOrigin, latestRun: ran(14) },
+        between,
+        firstChild,
+        newer,
+      ]).map((t) => t.id),
+    ).toEqual(["newer", "origin-0", "child-0", "between"]);
+  });
 });
 
 describe("resolveThreadListStatus", () => {

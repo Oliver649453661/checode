@@ -1,5 +1,7 @@
 import type { DesktopBridge } from "@cheche/contracts";
 
+import { useThreadPopoutStore } from "../threadPopoutStore";
+
 export const DESKTOP_PASTE_AS_TEXT_EVENT = "che:paste-as-text";
 
 /**
@@ -12,9 +14,13 @@ export function installDesktopPasteAsText(
 ): (() => void) | undefined {
   return bridge?.onMenuAction((action) => {
     if (action !== "paste-as-text") return;
-    (document.activeElement ?? target).dispatchEvent(
-      new Event(DESKTOP_PASTE_AS_TEXT_EVENT, { bubbles: true }),
-    );
+    const focusedPopout = useThreadPopoutStore
+      .getState()
+      .popouts.find((popout) => popout.window.document.hasFocus());
+    const dispatchTarget = focusedPopout
+      ? (focusedPopout.window.document.activeElement ?? focusedPopout.window)
+      : (document.activeElement ?? target);
+    dispatchTarget.dispatchEvent(new Event(DESKTOP_PASTE_AS_TEXT_EVENT, { bubbles: true }));
     void bridge.pasteAsText();
   });
 }

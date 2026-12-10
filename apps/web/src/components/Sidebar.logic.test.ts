@@ -1028,3 +1028,32 @@ describe("resolveScopedNewThreadProjectRef", () => {
     ).toBe(remote);
   });
 });
+
+describe("planSidebarThreadDrop with grouped sections", () => {
+  it("falls back to planPinnedReorder for equal-key or keyless rows when groups exist", () => {
+    const plan = planSidebarThreadDrop({
+      activeKey: "env:moved",
+      activeSection: "pinned",
+      target: {
+        section: "pinned",
+        pinnedOrder: ["env:p1", "env:moved", "env:p2", "env:g1"],
+        activeOrder: [],
+        bounds: { before: "env:p1", after: "env:p2" },
+      },
+      pinnedOrder: ["env:p1", "env:p2", "env:moved", "env:g1"],
+      pinnedKeysById: new Map([
+        ["env:p1", "m"],
+        ["env:p2", "m"],
+        ["env:moved", "q"],
+        ["env:g1", "z"],
+      ]),
+      reorderableKeys: new Set(["env:p1", "env:p2", "env:moved", "env:g1"]),
+      activeOrder: [],
+      activeKeysById: new Map(),
+    });
+    expect(plan.kind).toBe("reorder-pinned");
+    if (plan.kind === "reorder-pinned") {
+      expect(plan.assignments.length).toBeGreaterThan(0);
+    }
+  });
+});

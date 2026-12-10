@@ -10,6 +10,7 @@ import type { ClientSettings } from "@cheche/contracts/settings";
 
 import type { EnvironmentProject } from "./models.ts";
 import { normalizeProjectPathForComparison, preferredPathSeparator } from "./projects.ts";
+import { toSortableTimestamp } from "./threadSort.ts";
 import { mFallback, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
@@ -222,6 +223,7 @@ export function preferredWorktreeProject<T extends EnvironmentProject>(
   projects: ReadonlyArray<T>,
   preferred: EnvironmentId,
 ): T | undefined {
+  if (!isRepositoryRootProject(source)) return undefined;
   const key = source.repositoryIdentity && repositoryGroupingKeyOf(source.repositoryIdentity);
   if (!key) return undefined;
   const candidates = projects.filter(
@@ -399,12 +401,7 @@ export function isPickableProjectMember(member: Pick<EnvironmentProject, "archiv
 }
 
 function projectFreshnessTime(project: EnvironmentProject): number {
-  const updatedAtTime = Date.parse(project.updatedAt);
-  if (Number.isFinite(updatedAtTime)) {
-    return updatedAtTime;
-  }
-  const createdAtTime = Date.parse(project.createdAt);
-  return Number.isFinite(createdAtTime) ? createdAtTime : 0;
+  return toSortableTimestamp(project.updatedAt) ?? toSortableTimestamp(project.createdAt) ?? 0;
 }
 
 function shouldReplacePhysicalProjectWinner<TProject extends EnvironmentProject>(

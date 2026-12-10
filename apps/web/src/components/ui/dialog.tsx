@@ -22,7 +22,7 @@ import {
   DIALOG_POPUP_CLASS,
 } from "~/components/ui/dialog-styles";
 import { ScrollArea } from "~/components/ui/scroll-area";
-import { usePortalContainer } from "./portal-container";
+import { PortalContainerContext, usePortalContainer } from "./portal-container";
 
 const ControlledOpenContext = createContext<boolean | undefined>(undefined);
 
@@ -66,8 +66,16 @@ function useDialogActionInitialFocus() {
   return { popupRef, initialFocus };
 }
 
-function DialogPortal(props: DialogPrimitive.Portal.Props) {
-  return <DialogPrimitive.Portal container={usePortalContainer()} {...props} />;
+function DialogPortal({ children, container, ...props }: DialogPrimitive.Portal.Props) {
+  const inheritedContainer = usePortalContainer();
+  return (
+    <DialogPrimitive.Portal
+      container={container === undefined ? inheritedContainer : container}
+      {...props}
+    >
+      <PortalContainerContext value={undefined}>{children}</PortalContainerContext>
+    </DialogPrimitive.Portal>
+  );
 }
 
 function DialogTrigger(props: DialogPrimitive.Trigger.Props) {

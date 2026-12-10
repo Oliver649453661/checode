@@ -601,8 +601,9 @@ export function planSidebarThreadDrop(input: {
         target.section,
       );
       if (keys) return [{ id: activeKey, orderKey: keys[0]! }, ...(heir ? [heir] : [])];
-      // With no key to write, a thread that changes section takes that section's default place.
-      return activeSection === target.section ? null : [];
+      // Without an heir constraint, fall through to planPinnedReorder so ties and keyless pins
+      // still work when groups exist in the section.
+      if (heir !== null) return activeSection === target.section ? null : [];
     }
     const assignments = planPinnedReorder({
       orderedIds: order.filter((key) => writable.has(key) || keysById.get(key) != null),
@@ -612,7 +613,9 @@ export function planSidebarThreadDrop(input: {
       // Leave space above the first Active row for future returns.
       topKey: target.section === "active" ? activeOrderKeyAt(Date.now()) : null,
     });
-    if (assignments.some(({ id }) => !writable.has(id))) return null;
+    const fallbackUnwritable = () =>
+      target.bounds && activeSection !== target.section ? [] : null;
+    if (assignments.some(({ id }) => !writable.has(id))) return fallbackUnwritable();
 
     // Keyless Active rows sort before keyed rows; keyless Pinned rows sort after them.
     // Materializing any row across a frozen keyless boundary cannot persist that position.
@@ -626,7 +629,7 @@ export function planSidebarThreadDrop(input: {
         (target.section === "active" && isFrozenKeyless && hasAssignedBefore) ||
         (target.section === "pinned" && isAssigned && hasFrozenKeylessBefore)
       ) {
-        return null;
+        return fallbackUnwritable();
       }
 
       hasFrozenKeylessBefore ||= isFrozenKeyless;

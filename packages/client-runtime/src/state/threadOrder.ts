@@ -3,9 +3,11 @@ import { mFallback, msg, type M } from "gt-i18n";
 
 import type { EnvironmentThreadShell } from "./models.ts";
 import { effectiveSnoozed } from "./threadSettled.ts";
+import { isValidPinOrderKey } from "@cheche/shared/pinOrderKey";
 import {
   activeSortKeys,
   generateSpreadPinOrderKeys,
+  pinnedSortKeys,
   pinOrderKeyBetween,
   planPinnedReorder,
 } from "./threadSort.ts";
@@ -135,15 +137,13 @@ function savedOrder(row: OrderRow, section: PendingThreadOrder["section"]) {
   };
 }
 
-/** Each row's sort key. Active keys depend on the row's group, hence the whole list. */
+/** Each row's sort key. Grouped rows depend on their group, hence the whole list. */
 function sortKeys(
   rows: readonly OrderRow[],
   section: PendingThreadOrder["section"],
   context: readonly OrderRow[] = rows,
 ): ReadonlyMap<OrderRow, string | null> {
-  return section === "active"
-    ? activeSortKeys(rows, undefined, context)
-    : new Map(rows.map((row) => [row, storedKey(row, section)]));
+  return section === "active" ? activeSortKeys(rows, undefined, context) : pinnedSortKeys(rows);
 }
 
 export function createThreadMovePlanner(input: {
@@ -202,108 +202,175 @@ export function computeThreadMoveAvailability(input: {
     for (const row of rows) result.set(rowId(row), { canMoveUp: false, canMoveDown: false });
     return result;
   }
-  const orderedIds: string[] = [];
+  const len = rows.length;
+  const orderedIds = new Array<string>(len);
   const indexById = new Map<string, number>();
-  for (const row of rows) {
+  const writableRow = new Array<boolean>(len);
+  for (let i = 0; i < len; i += 1) {
+    const row = rows[i]!;
     const id = rowId(row);
-    indexById.set(id, orderedIds.length);
-    orderedIds.push(id);
+    indexById.set(id, i);
+    orderedIds[i] = id;
+    writableRow[i] = input.reorderableEnvironmentIds.has(row.environmentId);
   }
-  const keysById = new Map<string, string | null>();
-  const writableIds = new Set<string>();
-  for (const row of input.allThreads ?? input.ordered) {
-    const id = rowId(row);
-    keysById.set(id, storedKey(row, input.section));
-    if (input.reorderableEnvironmentIds.has(row.environmentId)) writableIds.add(id);
-  }
-  for (const [row, key] of sortKeys(rows, input.section, input.allThreads)) {
-    keysById.set(rowId(row), key);
+  const derivedKeys = sortKeys(rows, input.section, input.allThreads);
+  const currentKeys = new Array<string | null>(len);
+  const validCurrentKey = new Array<boolean>(len);
+  for (let i = 0; i < len; i += 1) {
+    const key = derivedKeys.get(rows[i]!) ?? null;
+    currentKeys[i] = key;
+    validCurrentKey[i] = key !== null && isValidPinOrderKey(key);
   }
   const reservedKeys = new Set<string>();
-  keysById.forEach((key, id) => {
-    if (key != null && !indexById.has(id)) reservedKeys.add(key);
-  });
+  const allRows = input.allThreads;
+  if (allRows !== undefined && allRows !== rows) {
+    for (let i = 0; i < allRows.length; i += 1) {
+      const row = allRows[i]!;
+      const key = storedKey(row, input.section);
+      if (key !== null && !indexById.has(rowId(row))) reservedKeys.add(key);
+    }
+  }
+  const hasReserved = reservedKeys.size > 0;
   // Swaps affect at most two positions; precomputed totals allow constant-size availability checks.
-  const midpoints = new Map<string, string | null>();
-  const fastPathKey = (beforeKey: string | null, afterKey: string | null): string | null => {
+  const midpoints = hasReserved ? new Map<string, string | null>() : null;
+  const fastPathAvailable = (beforeIndex: number, afterIndex: number): boolean => {
+    const beforeKey = beforeIndex < 0 ? null : currentKeys[beforeIndex]!;
+    const afterKey = afterIndex >= len ? null : currentKeys[afterIndex]!;
+    if (beforeIndex >= 0 && !validCurrentKey[beforeIndex]) return false;
+    if (afterIndex < len && !validCurrentKey[afterIndex]) return false;
+    if (afterKey !== null && (beforeKey ?? "") >= afterKey) return false;
+    if (!hasReserved) return true;
     const memoKey = `${beforeKey ?? ""}\u0000${afterKey ?? ""}`;
-    const cached = midpoints.get(memoKey);
-    if (cached !== undefined) return cached;
+    const cached = midpoints!.get(memoKey);
+    if (cached !== undefined) return cached !== null;
     let key = pinOrderKeyBetween(beforeKey, afterKey);
     while (key !== null && reservedKeys.has(key)) key = pinOrderKeyBetween(key, afterKey);
-    midpoints.set(memoKey, key);
-    return key;
+    midpoints!.set(memoKey, key);
+    return key !== null;
   };
-  const spreadKeys = generateSpreadPinOrderKeys(orderedIds.length + reservedKeys.size)
-    .filter((key) => !reservedKeys.has(key))
-    .slice(0, orderedIds.length);
-  const currentKeys = orderedIds.map((id) => keysById.get(id) ?? null);
-  const writableRow = orderedIds.map((id) => writableIds.has(id));
+  // Compute spread baseline lazily so sections resolved on the fast path avoid key generation.
+  let spreadKeys: string[] | null = null;
   let baselineWrites = 0;
   let baselineUnwritableWrites = 0;
-  for (let position = 0; position < orderedIds.length; position += 1) {
-    if (currentKeys[position] === spreadKeys[position]) continue;
-    baselineWrites += 1;
-    if (!writableRow[position]) baselineUnwritableWrites += 1;
-  }
-  const rewriteViable = (index: number): boolean => {
+  const ensureSpreadBaseline = () => {
+    if (spreadKeys !== null) return spreadKeys;
+    const rawSpread = generateSpreadPinOrderKeys(orderedIds.length + reservedKeys.size);
+    const nextSpread: string[] = [];
+    for (
+      let index = 0;
+      index < rawSpread.length && nextSpread.length < orderedIds.length;
+      index += 1
+    ) {
+      const key = rawSpread[index]!;
+      if (!reservedKeys.has(key)) nextSpread.push(key);
+    }
+    spreadKeys = nextSpread;
+    for (let position = 0; position < orderedIds.length; position += 1) {
+      if (currentKeys[position] === spreadKeys[position]) continue;
+      baselineWrites += 1;
+      if (!writableRow[position]) baselineUnwritableWrites += 1;
+    }
+    return spreadKeys;
+  };
+  const rewriteViableRange = (from: number, to: number): boolean => {
+    const spread = ensureSpreadBaseline();
+    const lo = from < to ? from : to;
+    const hi = from < to ? to : from;
+    if (baselineUnwritableWrites > hi - lo + 1) return false;
     let writes = baselineWrites;
     let unwritableWrites = baselineUnwritableWrites;
-    for (const position of [index, index + 1]) {
-      const other = position === index ? index + 1 : index;
-      if (currentKeys[position] !== spreadKeys[position]) {
+    for (let position = lo; position <= hi; position += 1) {
+      const targetKey = spread[position]!;
+      if (currentKeys[position] !== targetKey) {
         writes -= 1;
         if (!writableRow[position]) unwritableWrites -= 1;
       }
-      if (currentKeys[other] !== spreadKeys[position]) {
+      const source = position === to ? from : to < from ? position - 1 : position + 1;
+      if (currentKeys[source] !== targetKey) {
         writes += 1;
-        if (!writableRow[other]) unwritableWrites += 1;
+        if (!writableRow[source]) unwritableWrites += 1;
       }
     }
     return writes > 0 && unwritableWrites === 0;
   };
-  // Steps over a group write other rows, so they are planned in full; groups are few.
-  const grouped = rows.some((row) => row.group);
-  let planGroupStep: ReturnType<typeof createThreadMovePlanner> | undefined;
-  const groupStepAvailable = (movedId: string, index: number, direction: "up" | "down") => {
-    if (!grouped) return null;
-    const step = resolveStep(rows, movedId, direction, index);
-    if (step !== null && step.movedId === movedId && step.destination === direction) return null;
-    planGroupStep ??= createThreadMovePlanner(input);
-    return planGroupStep(movedId, direction) !== null;
-  };
-  for (const row of rows) {
-    const movedId = rowId(row);
-    const denied = { canMoveUp: false, canMoveDown: false };
-    if (!writableIds.has(movedId)) {
-      result.set(movedId, denied);
-      continue;
-    }
-    const index = indexById.get(movedId);
-    if (index === undefined) {
-      result.set(movedId, denied);
-      continue;
-    }
-    const adjacentAvailable = (towardUp: boolean): boolean => {
-      const viaGroup = groupStepAvailable(movedId, index, towardUp ? "up" : "down");
-      if (viaGroup !== null) return viaGroup;
-      const shifted = index + (towardUp ? -1 : 1);
-      if (shifted < 0 || shifted >= orderedIds.length) return false;
-      const beforeIndex = towardUp ? index - 2 : index + 1;
-      const afterIndex = towardUp ? index - 1 : index + 2;
-      const beforeId = beforeIndex < 0 ? null : (orderedIds[beforeIndex] ?? null);
-      const afterId = afterIndex >= orderedIds.length ? null : (orderedIds[afterIndex] ?? null);
-      const beforeKey = beforeId === null ? null : (keysById.get(beforeId) ?? null);
-      const afterKey = afterId === null ? null : (keysById.get(afterId) ?? null);
-      if ((beforeId === null || beforeKey != null) && (afterId === null || afterKey != null)) {
-        const key = fastPathKey(beforeKey, afterKey);
-        if (key !== null) return true;
+  // Precompute contiguous group spans so group-stepping moves resolve in O(1).
+  let groupLead: number[] | null = null;
+  let groupTail: number[] | null = null;
+  for (let index = 0; index < rows.length; index += 1) {
+    if (rows[index]!.group !== undefined && rows[index]!.group !== null) {
+      groupLead = new Array<number>(rows.length);
+      groupTail = new Array<number>(rows.length);
+      for (let i = 0; i < rows.length; i += 1) {
+        const gid = rows[i]!.group?.id;
+        groupLead[i] =
+          gid !== undefined && i > 0 && rows[i - 1]!.group?.id === gid ? groupLead[i - 1]! : i;
       }
-      return rewriteViable(Math.min(index, shifted));
-    };
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const gid = rows[i]!.group?.id;
+        groupTail[i] =
+          gid !== undefined && i + 1 < rows.length && rows[i + 1]!.group?.id === gid
+            ? groupTail[i + 1]!
+            : i;
+      }
+      break;
+    }
+  }
+  const moveAvailable = (index: number, towardUp: boolean): boolean => {
+    let from: number;
+    let to: number;
+    if (towardUp) {
+      if (index === 0) return false;
+      from = index;
+      if (groupLead !== null) {
+        const group = rows[index]!.group?.id;
+        to =
+          group !== undefined && rows[index - 1]!.group?.id === group
+            ? index - 1
+            : groupLead[index - 1]!;
+      } else {
+        to = index - 1;
+      }
+    } else {
+      if (index + 1 >= rows.length) return false;
+      if (groupLead !== null && groupTail !== null) {
+        const group = rows[index]!.group?.id;
+        if (group !== undefined) {
+          if (rows[index + 1]!.group?.id === group) {
+            if (groupLead[index] === index) {
+              from = index + 1;
+              to = index;
+            } else {
+              from = index;
+              to = index + 1;
+            }
+          } else {
+            from = index + 1;
+            to = groupLead[index]!;
+          }
+        } else {
+          from = index;
+          to = groupTail[index + 1]!;
+        }
+      } else {
+        from = index;
+        to = index + 1;
+      }
+    }
+    const beforeIndex = to < from ? to - 1 : to;
+    const afterIndex = to < from ? to : to + 1;
+    if (fastPathAvailable(beforeIndex, afterIndex)) return writableRow[from]!;
+    return rewriteViableRange(from, to);
+  };
+  const denied = { canMoveUp: false, canMoveDown: false };
+  for (let index = 0; index < len; index += 1) {
+    const movedId = orderedIds[index]!;
+    if (!writableRow[index]) {
+      result.set(movedId, denied);
+      continue;
+    }
     result.set(movedId, {
-      canMoveUp: adjacentAvailable(true),
-      canMoveDown: adjacentAvailable(false),
+      canMoveUp: moveAvailable(index, true),
+      canMoveDown: moveAvailable(index, false),
     });
   }
   return result;

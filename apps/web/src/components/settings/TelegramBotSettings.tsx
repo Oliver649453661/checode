@@ -11,7 +11,7 @@ import {
   squashAtomCommandFailure,
 } from "@cheche/client-runtime/state/runtime";
 import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
-import { useThreadShells } from "../../state/entities";
+import { useVisibleThreadShells } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
@@ -27,21 +27,39 @@ export function TelegramBotSettings() {
   const primary = usePrimaryEnvironmentId();
   const [selected, setSelected] = useState<EnvironmentId | null>(null);
   const [open, setOpen] = useState(false);
-  const environmentId = selected ?? primary;
+  const hasEnvironment = (id: EnvironmentId | null): id is EnvironmentId =>
+    id !== null && environments.some((env) => env.environmentId === id);
+  const environmentId = hasEnvironment(selected)
+    ? selected
+    : hasEnvironment(primary)
+      ? primary
+      : (environments[0]?.environmentId ?? null);
   const call = useAtomCommand(serverEnvironment.telegramBots);
-  const [result, setResult] = useState<TelegramBotResult | null>(null);
+  const [resultState, setResultState] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly value: TelegramBotResult;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [errorState, setErrorState] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly message: string;
+  } | null>(null);
+  const result = resultState?.environmentId === environmentId ? resultState.value : null;
+  const error = errorState?.environmentId === environmentId ? errorState.message : "";
   const manage = async (input: TelegramBotCommand, target = environmentId) => {
     if (!target) return;
     setBusy(true);
-    setError("");
+    setErrorState((current) => (current?.environmentId === target ? null : current));
     try {
       const answer = await call({ environmentId: target, input });
-      if (answer._tag === "Success") setResult(answer.value);
-      else if (!isAtomCommandInterrupted(answer)) {
+      if (answer._tag === "Success") {
+        setResultState({ environmentId: target, value: answer.value });
+      } else if (!isAtomCommandInterrupted(answer)) {
         const cause = squashAtomCommandFailure(answer);
-        setError(cause instanceof Error ? cause.message : String(cause));
+        setErrorState({
+          environmentId: target,
+          message: cause instanceof Error ? cause.message : String(cause),
+        });
       }
     } finally {
       setBusy(false);
@@ -60,7 +78,7 @@ export function TelegramBotSettings() {
           disabled={busy || !environmentId}
           onClick={() => {
             setOpen(!open);
-            setResult(null);
+            setResultState(null);
             if (!open && environmentId) {
               setSelected(environmentId);
               void manage({ action: "list" });
@@ -82,7 +100,7 @@ export function TelegramBotSettings() {
               onChange={(e) => {
                 const id = EnvironmentId.make(e.target.value);
                 setSelected(id);
-                setResult(null);
+                setResultState(null);
                 void manage({ action: "list" }, id);
               }}
             >
@@ -123,7 +141,7 @@ function BotBindings({
   manage: (input: TelegramBotCommand) => Promise<void>;
 }) {
   const gt = useGT();
-  const threads = useThreadShells().filter(
+  const threads = useVisibleThreadShells().filter(
     (t) => t.environmentId === environmentId && t.archivedAt === null,
   );
   const [thread, setThread] = useState("");
@@ -193,7 +211,7 @@ function BotBindings({
       {result?.bots.map((bot) => (
         <div key={bot.botId} className="flex flex-wrap items-center gap-2">
           <span>
-            @{bot.username} · {threads.find((t) => t.id === bot.threadId)?.title ?? bot.threadId} ·{" "}
+            @{bot.username} · {threads.find((t) => t.id === bot.threadId)?.title || bot.threadId} ·{" "}
             {bot.model ?? gt`Thread model`} · {bot.paired ? gt`Paired` : gt`Awaiting pairing`}
           </span>
           {!bot.configured && <span>{gt`Credential unavailable`}</span>}

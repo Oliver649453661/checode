@@ -1016,6 +1016,14 @@ describe("resolveProactiveSubagentsOfferRevision", () => {
     expect(
       resolveProactiveSubagentsOfferRevision({
         ...base,
+        previousSubagentsKey: null,
+        nextSubagentsKey: "a1",
+        activeSubagentsKey: "a1",
+      }),
+    ).toBe(2);
+    expect(
+      resolveProactiveSubagentsOfferRevision({
+        ...base,
         previousSubagentsKey: "a1,a2",
         nextSubagentsKey: "a1,a2,thread:g1",
         activeSubagentsKey: "a1",

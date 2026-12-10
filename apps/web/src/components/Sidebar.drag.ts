@@ -313,9 +313,24 @@ export function createSidebarSortingStrategy(input: {
           : (rect?.height ?? fallback);
     });
     const firstShelf = items.findIndex(isShelfHeader);
-    const shelfRect = rects[firstShelf];
-    const beforeShelf = rects[firstShelf - 1];
-    const lastRect = rects.at(-1);
+    const shelfRect = firstShelf >= 0 ? rects[firstShelf] : undefined;
+    // Skip hidden collapsed-group members whose DOM rows are unmounted (undefined rects).
+    let beforeShelf: (typeof rects)[number] | undefined;
+    for (let index = firstShelf - 1; index >= 0; index -= 1) {
+      const candidate = rects[index];
+      if (candidate) {
+        beforeShelf = candidate;
+        break;
+      }
+    }
+    let lastRect: (typeof rects)[number] | undefined;
+    for (let index = rects.length - 1; index >= 0; index -= 1) {
+      const candidate = rects[index];
+      if (candidate) {
+        lastRect = candidate;
+        break;
+      }
+    }
     let shelfSpace =
       shelfRect && beforeShelf && lastRect && shelfRect.top > beforeShelf.bottom + 1
         ? Math.max(

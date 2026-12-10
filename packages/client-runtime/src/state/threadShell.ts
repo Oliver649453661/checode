@@ -17,7 +17,12 @@ import { Atom } from "effect/reactivity";
 import { sameData } from "./sameData.ts";
 
 import type { EnvironmentThreadShell, PendingSubagentRequest } from "./models.ts";
-import { delegatedChildIsWorking, presentThreadShell, threadRuntimeIsActive } from "./models.ts";
+import {
+  delegatedChildIsWorking,
+  presentThreadShell,
+  shellRuntime,
+  threadRuntimeIsActive,
+} from "./models.ts";
 import { hiddenThreadKeys, NO_HIDDEN_THREADS } from "./threadTagFilter.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
@@ -35,6 +40,10 @@ const EMPTY_SCOPED_THREAD_REFS: ReadonlyArray<ScopedThreadRef> = Object.freeze([
 const EMPTY_THREAD_INDEX: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell> = new Map();
 const EMPTY_SUBAGENT_REQUESTS: ReadonlyMap<ThreadId, never> = new Map<ThreadId, never>();
 const EMPTY_SIDE_CHATS_BY_PARENT: ReadonlyMap<
+  ThreadId,
+  ReadonlyArray<OrchestrationV2ThreadShell>
+> = new Map();
+const EMPTY_SUBAGENT_CHILDREN_BY_PARENT: ReadonlyMap<
   ThreadId,
   ReadonlyArray<OrchestrationV2ThreadShell>
 > = new Map();
@@ -311,6 +320,7 @@ function sameQuietThreadShell(
   previous: EnvironmentThreadShell,
   next: EnvironmentThreadShell,
 ): boolean {
+  if (previous === next) return true;
   return (
     previous.environmentId === next.environmentId &&
     previous.connectionPhase === next.connectionPhase &&
@@ -320,29 +330,51 @@ function sameQuietThreadShell(
   );
 }
 
+function isQuietIgnoredField(key: string, ignoreStreaming: boolean): boolean {
+  return (
+    key === "opens" ||
+    (ignoreStreaming &&
+      (key === "updatedAt" ||
+        key === "itemCount" ||
+        key === "visibleItemCount" ||
+        key === "latestVisibleMessage"))
+  );
+}
+
+function sameQuietFields(
+  before: OrchestrationV2ThreadShell,
+  after: OrchestrationV2ThreadShell,
+  ignoreStreaming: boolean,
+): boolean {
+  const left = before as unknown as Record<string, unknown>;
+  const right = after as unknown as Record<string, unknown>;
+  for (const key in left) {
+    if (isQuietIgnoredField(key, ignoreStreaming)) continue;
+    const leftVal = left[key];
+    const rightVal = right[key];
+    if (leftVal !== rightVal && !sameData(leftVal, rightVal)) return false;
+  }
+  for (const key in right) {
+    if (isQuietIgnoredField(key, ignoreStreaming)) continue;
+    if (right[key] !== undefined && !Object.hasOwn(left, key)) return false;
+  }
+  return true;
+}
+
 /** The server's side of `sameQuietThreadShell`. `running`: the run of `after` is active. */
 export function sameQuietThread(
   before: OrchestrationV2ThreadShell,
   after: OrchestrationV2ThreadShell,
   running: boolean,
 ): boolean {
+  if (before === after) return true;
   if (!running) {
-    return sameData({ ...before, opens: after.opens }, after);
+    return sameQuietFields(before, after, false);
   }
   return (
     before.itemCount > 0 === after.itemCount > 0 &&
     before.visibleItemCount > 0 === after.visibleItemCount > 0 &&
-    sameData(
-      {
-        ...before,
-        opens: after.opens,
-        updatedAt: after.updatedAt,
-        itemCount: after.itemCount,
-        visibleItemCount: after.visibleItemCount,
-        latestVisibleMessage: after.latestVisibleMessage,
-      },
-      after,
-    )
+    sameQuietFields(before, after, true)
   );
 }
 
@@ -1043,21 +1075,86 @@ export function createEnvironmentThreadShellAtoms(input: {
 
   // Quiet subagent children grouped by parent thread; suppresses streaming ticks on running subagents.
   const subagentChildrenByParentAtomFamily = Atom.family((environmentId: EnvironmentId) => {
-    let previous = new Map<ThreadId, ReadonlyArray<OrchestrationV2ThreadShell>>();
+    let previous: ReadonlyMap<
+      ThreadId,
+      ReadonlyArray<OrchestrationV2ThreadShell>
+    > = EMPTY_SUBAGENT_CHILDREN_BY_PARENT;
+    const cachedById = new Map<
+      ThreadId,
+      { raw: OrchestrationV2ThreadShell; quiet: OrchestrationV2ThreadShell; gen: number }
+    >();
+    let generation = 0;
     return Atom.make((get) => {
+      if (get(environmentRemovedAtom(environmentId))) {
+        cachedById.clear();
+        previous = EMPTY_SUBAGENT_CHILDREN_BY_PARENT;
+        return previous;
+      }
       const threads = get(environmentThreadsAtom(environmentId));
+      // Zero-allocation fast path when no subagent shell reference changed or was added/removed.
+      let seenExisting = 0;
+      let dirty = false;
+      for (let i = 0; i < threads.length; i += 1) {
+        const thread = threads[i]!;
+        if (thread.lineage.relationshipToParent !== "subagent") continue;
+        if (thread.lineage.sideChat === true) continue;
+        const parentId = thread.lineage.parentThreadId;
+        if (parentId === null || parentId === thread.id) continue;
+        const cached = cachedById.get(thread.id);
+        if (cached === undefined || cached.raw !== thread) {
+          dirty = true;
+          break;
+        }
+        seenExisting += 1;
+      }
+      if (!dirty && seenExisting === cachedById.size) {
+        return previous;
+      }
+      generation += 1;
+      let subagentCount = 0;
       const next = new Map<ThreadId, OrchestrationV2ThreadShell[]>();
       for (const thread of threads) {
         if (thread.lineage.relationshipToParent !== "subagent") continue;
         if (thread.lineage.sideChat === true) continue;
         const parentId = thread.lineage.parentThreadId;
         if (parentId === null || parentId === thread.id) continue;
-        const quiet =
-          get(quietThreadShellAtomFamily(threadKey({ environmentId, threadId: thread.id })))
-            ?.source ?? thread;
+        const cached = cachedById.get(thread.id);
+        let quiet: OrchestrationV2ThreadShell;
+        if (cached === undefined) {
+          quiet = thread;
+          cachedById.set(thread.id, { raw: thread, quiet, gen: generation });
+          subagentCount += 1;
+        } else {
+          if (cached.gen !== generation) {
+            cached.gen = generation;
+            subagentCount += 1;
+          }
+          if (cached.raw === thread) {
+            quiet = cached.quiet;
+          } else {
+            quiet = sameQuietThread(
+              cached.quiet,
+              thread,
+              threadRuntimeIsActive(shellRuntime(thread)),
+            )
+              ? cached.quiet
+              : thread;
+            cached.raw = thread;
+            cached.quiet = quiet;
+          }
+        }
         const existing = next.get(parentId);
         if (existing) existing.push(quiet);
         else next.set(parentId, [quiet]);
+      }
+      if (subagentCount < cachedById.size) {
+        for (const [id, entry] of cachedById) {
+          if (entry.gen !== generation) cachedById.delete(id);
+        }
+      }
+      if (next.size === 0) {
+        previous = EMPTY_SUBAGENT_CHILDREN_BY_PARENT;
+        return previous;
       }
       let same = next.size === previous.size;
       if (same) {
@@ -1070,8 +1167,18 @@ export function createEnvironmentThreadShellAtoms(input: {
         }
       }
       if (same) return previous;
-      previous = next;
-      return next;
+      const stabilized = new Map<ThreadId, ReadonlyArray<OrchestrationV2ThreadShell>>();
+      for (const [parentId, children] of next) {
+        const prevChildren = previous.get(parentId);
+        stabilized.set(
+          parentId,
+          prevChildren !== undefined && arrayElementsEqual(prevChildren, children)
+            ? prevChildren
+            : children,
+        );
+      }
+      previous = stabilized;
+      return stabilized;
     }).pipe(Atom.withLabel(`environment-subagent-children-by-parent:${environmentId}`));
   });
 

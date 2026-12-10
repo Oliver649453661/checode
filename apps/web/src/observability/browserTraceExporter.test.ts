@@ -24,7 +24,7 @@ const memoryStorage = () => {
 
 const setup = Effect.fnUntraced(function* (
   respond: (attempt: number) => Effect.Effect<number>,
-  storage = memoryStorage(),
+  storage: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null = memoryStorage(),
 ) {
   const requests: Array<HttpClientRequest.HttpClientRequest> = [];
   const sent = yield* Deferred.make<void>();
@@ -50,7 +50,7 @@ const setup = Effect.fnUntraced(function* (
       pageHidden = listener;
       return () => {};
     },
-    storage,
+    storage: storage ?? undefined,
   }).pipe(
     Effect.provideService(HttpClient.HttpClient, http),
     Effect.provide(OtlpSerialization.layerJson),
@@ -219,5 +219,109 @@ it.effect("stores queued and in-flight uploads on pagehide and sends them on the
     const names = next.spans().map((span) => span.name);
     expect(names.filter((name) => name === "in-flight")).toHaveLength(1);
     expect(names.filter((name) => name === "queued")).toHaveLength(70);
+  }).pipe(Effect.provide(OtlpExporter.layerFlusher)),
+);
+
+it.effect("degrades cleanly when storage is undefined or restricted", () =>
+  Effect.gen(function* () {
+    const restrictedStorage = {
+      getItem: () => {
+        throw new Error("SecurityError");
+      },
+      setItem: () => {
+        throw new Error("SecurityError");
+      },
+      removeItem: () => {
+        throw new Error("SecurityError");
+      },
+    };
+    for (const storage of [null, restrictedStorage] as const) {
+      const { routine, sent, spans, update, pageHidden } = yield* setup(
+        () => Effect.succeed(204),
+        storage,
+      );
+      update(legacy);
+      yield* TestClock.adjust(750);
+      routine("before-hide").end(10_000_000n, Exit.void);
+      pageHidden(true);
+      pageHidden(false);
+      routine("after-show").end(10_000_000n, Exit.void);
+      yield* TestClock.adjust(1000);
+      yield* Deferred.await(sent);
+      expect(spans().map((span) => span.name)).toContain("after-show");
+    }
+  }).pipe(Effect.provide(OtlpExporter.layerFlusher)),
+);
+
+it.effect("preserves prior stored uploads on QuotaExceededError and trims to byte budget", () =>
+  Effect.gen(function* () {
+    const items = new Map<string, string>();
+    const existingPayload = JSON.stringify([
+      JSON.stringify({
+        resourceSpans: [{ scopeSpans: [{ spans: [{ name: "earlier" }] }] }],
+      }),
+    ]);
+    const removeItem = vi.fn((key: string) => void items.delete(key));
+    let failWrites = true;
+    const quotaStorage = {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (failWrites) throw new DOMException("Quota exceeded", "QuotaExceededError");
+        items.set(key, value);
+      },
+      removeItem,
+    };
+
+    const quotaExporter = yield* setup(() => Effect.succeed(204), quotaStorage);
+    // Seed prior storage after startup's initial takeStored, then verify QuotaExceededError preserves it.
+    items.set("checode:browser-traces:unsent", existingPayload);
+    removeItem.mockClear();
+    quotaExporter.routine("unsaved").end(10_000_000n, Exit.void);
+    quotaExporter.pageHidden(true);
+    expect(removeItem).not.toHaveBeenCalled();
+    expect(items.get("checode:browser-traces:unsent")).toBe(existingPayload);
+
+    // When writes succeed, combined entries exceeding the 512 KiB budget drop oldest entries first.
+    failWrites = false;
+    const hugeOld = "a".repeat(300 * 1024);
+    const hugeSecond = "b".repeat(300 * 1024);
+    items.set("checode:browser-traces:unsent", JSON.stringify([hugeOld, hugeSecond]));
+    quotaExporter.routine("small-new").end(10_000_000n, Exit.void);
+    quotaExporter.pageHidden(true);
+    const storedAfterTrim: Array<string> = JSON.parse(
+      items.get("checode:browser-traces:unsent") ?? "[]",
+    );
+    expect(storedAfterTrim).not.toContain(hugeOld);
+    expect(storedAfterTrim).toContain(hugeSecond);
+    expect(storedAfterTrim.some((entry) => entry.includes("small-new"))).toBe(true);
+  }).pipe(Effect.provide(OtlpExporter.layerFlusher)),
+);
+
+it.effect("ignores spurious pageshow without prior pagehide and interrupts recovery on close", () =>
+  Effect.gen(function* () {
+    const storage = memoryStorage();
+    const scope = yield* Scope.make();
+    const { requests, routine, update, pageHidden } = yield* Scope.provide(scope)(
+      setup(() => Effect.never, storage),
+    );
+
+    // Seed storage after startup; a pageshow while not hidden must not drain or upload it.
+    storage.setItem("checode:browser-traces:unsent", JSON.stringify(["{}"]));
+    pageHidden(false);
+    expect(storage.items.size).toBe(1);
+    expect(requests).toHaveLength(0);
+
+    // A real pagehide -> pageshow transition starts recovery; closing the scope interrupts it.
+    routine("bfcache").end(10_000_000n, Exit.void);
+    pageHidden(true);
+    expect(storage.items.size).toBe(1);
+    pageHidden(false);
+    expect(storage.items.size).toBe(0);
+    update(legacy);
+    yield* TestClock.adjust(750);
+    expect(requests).toHaveLength(1);
+
+    // Closing the scope must complete promptly rather than hanging on the in-flight recovery upload.
+    yield* Scope.close(scope, Exit.void);
   }).pipe(Effect.provide(OtlpExporter.layerFlusher)),
 );

@@ -10,10 +10,12 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import {
+  deriveThreadSubagentsOverview,
   deriveThreadTurnSubagents,
   resolveSubagentPillSegment,
   resolveSubagentStopTarget,
 } from "./threadSubagents.ts";
+import { v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
 
@@ -300,5 +302,105 @@ describe("resolveSubagentStopTarget", () => {
         nativeTaskRef: { ...native.nativeTaskRef, nativeId: "" },
       }),
     ).toBeNull();
+  });
+});
+
+describe("deriveThreadSubagentsOverview", () => {
+  it("excludes rolled-back-only child threads from nested subagents and workflow member descendants", () => {
+    const parentId = ThreadId.make("thread-1");
+    const liveChildId = ThreadId.make("live-child");
+    const rolledBackNestedId = ThreadId.make("rb-nested");
+    const rolledBackGrandchildId = ThreadId.make("rb-grandchild");
+    const workflowMemberId = ThreadId.make("wf-member");
+    const rolledBackWfDescendantId = ThreadId.make("rb-wf-descendant");
+    const activeWfDescendantId = ThreadId.make("live-wf-descendant");
+
+    const shellFor = (
+      id: ThreadId,
+      parentThreadId: ThreadId,
+      status: "running" | "completed" = "completed",
+    ) => ({
+      ...v2ThreadShell,
+      id,
+      status,
+      activityRunStatus: status === "running" ? ("running" as const) : null,
+      lineage: {
+        rootThreadId: parentId,
+        parentThreadId,
+        relationshipToParent: "subagent" as const,
+      },
+    });
+
+    const workflowSubagent = subagent({
+      id: "wf-root",
+      runId: RunId.make("run-1"),
+      childThreadId: null,
+      status: "completed",
+      workflow: {
+        name: "Review",
+        phases: [{ index: 0, title: "Phase 1" }],
+        agents: [
+          {
+            index: 0,
+            label: "Reviewer",
+            phaseIndex: 0,
+            phaseTitle: "Phase 1",
+            state: "completed",
+            childThreadId: workflowMemberId,
+          },
+        ],
+      },
+    });
+
+    const overview = deriveThreadSubagentsOverview({
+      currentThreadId: parentId,
+      projection: {
+        runs: [finishedRun, run("run-2", "rolled_back")],
+        subagents: [
+          subagent({
+            id: "live-sub",
+            runId: RunId.make("run-1"),
+            childThreadId: liveChildId,
+            status: "completed",
+          }),
+          workflowSubagent,
+          subagent({
+            id: "rb-1",
+            runId: RunId.make("run-2"),
+            childThreadId: rolledBackNestedId,
+            status: "completed",
+          }),
+          subagent({
+            id: "rb-2",
+            runId: RunId.make("run-2"),
+            childThreadId: rolledBackWfDescendantId,
+            status: "completed",
+          }),
+        ],
+      },
+      shells: [
+        shellFor(liveChildId, parentId),
+        shellFor(rolledBackNestedId, liveChildId),
+        shellFor(rolledBackGrandchildId, rolledBackNestedId),
+        shellFor(workflowMemberId, parentId, "running"),
+        shellFor(rolledBackWfDescendantId, workflowMemberId),
+        shellFor(activeWfDescendantId, workflowMemberId, "running"),
+      ],
+    });
+
+    const allRowThreadIds = [
+      ...overview.rows.map((row) => row.childThreadId),
+      ...[...overview.workflowMemberDescendants.values()].flat().map((row) => row.childThreadId),
+    ];
+    expect(allRowThreadIds).not.toContain(rolledBackNestedId);
+    expect(allRowThreadIds).not.toContain(rolledBackGrandchildId);
+    expect(allRowThreadIds).not.toContain(rolledBackWfDescendantId);
+    expect(
+      overview.workflowMemberDescendants.get(workflowMemberId)?.map((r) => r.childThreadId),
+    ).toEqual([activeWfDescendantId]);
+    // Active workflow member shell promotes the workflow row's subtreeActive and live count.
+    const wfRow = overview.rows.find((row) => row.workflowGroup !== null);
+    expect(wfRow?.subtreeActive).toBe(true);
+    expect(overview.liveCount).toBe(2);
   });
 });

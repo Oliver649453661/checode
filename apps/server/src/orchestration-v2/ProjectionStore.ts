@@ -1632,7 +1632,9 @@ const decodeRunAttemptPayload = makePayloadDecoder(OrchestrationV2RunAttemptJson
 const decodeNodePayload = makePayloadDecoder(OrchestrationV2ExecutionNodeJsonSchema);
 const decodeSubagentPayload = makePayloadDecoder(OrchestrationV2SubagentJsonSchema);
 const decodeProviderSessionPayload = makePayloadDecoder(OrchestrationV2ProviderSessionJsonSchema);
-const decodeProviderThreadPayload = makePayloadDecoder(OrchestrationV2ProviderThreadJsonSchema);
+export const decodeProviderThreadPayload = makePayloadDecoder(
+  OrchestrationV2ProviderThreadJsonSchema,
+);
 const decodeProviderTurnPayload = makePayloadDecoder(OrchestrationV2ProviderTurnJsonSchema);
 const decodeRuntimeRequestPayload = makePayloadDecoder(OrchestrationV2RuntimeRequestJsonSchema);
 const decodeMessagePayload = makePayloadDecoder(OrchestrationV2ConversationMessageJsonSchema);

@@ -132,69 +132,91 @@ export function createNewThreadHandler(router: AnyRouter) {
     const source = projects.find(
       (p) => p.environmentId === projectRef.environmentId && p.id === projectRef.projectId,
     );
-    const priorDraft =
-      preferred && source
-        ? useComposerDraftStore
-            .getState()
-            .getDraftSessionByLogicalProjectKey(
-              deriveLogicalProjectKeyFromSettings(source, projectGroupingSettings),
-              options?.group?.id,
-            )
-        : null;
-    const preserveDraftHost =
-      priorDraft?.environmentSelection === "manual" ||
-      (priorDraft != null &&
-        composerDraftHasUserContent(
-          useComposerDraftStore.getState().getComposerDraft(priorDraft.draftId),
-        ));
+    const currentRouteTarget = getCurrentRouteTarget();
+    let routedToPreferredWorktreeHost = false;
     if (
       preferred &&
       source &&
-      !preserveDraftHost &&
+      source.repositoryIdentity !== null &&
       preferred !== source.environmentId &&
       options?.branch === undefined &&
       options?.worktreePath === undefined &&
       !options?.group
     ) {
-      const sourceSettings =
-        environmentServerConfigs.get(source.environmentId)?.settings ?? DEFAULT_SERVER_SETTINGS;
-      const configured = resolveProjectSettings(
-        sourceSettings,
-        source.id,
-        source,
-        peekCheProjectFile(source.environmentId, source.workspaceRoot) ?? null,
+      const draftState = useComposerDraftStore.getState();
+      const sourceLogicalKey = deriveLogicalProjectKeyFromSettings(source, projectGroupingSettings);
+      const priorDraft = draftState.getDraftSessionByLogicalProjectKey(
+        sourceLogicalKey,
+        options?.group?.id,
       );
-      const mode =
-        options?.envMode ??
-        resolveNewThreadEnvMode({
-          projectSettings: configured,
-          workspaceRoot: source.workspaceRoot,
-          newProjectsRoot: environmentServerConfigs.get(source.environmentId)?.newProjectsRoot,
-          projectHasThreads:
-            readThreadShells().some(
-              (thread) =>
-                thread.environmentId === source.environmentId && thread.projectId === source.id,
-            ) ||
-            readUnloadedThreadCount([{ environmentId: source.environmentId, id: source.id }], []) >
-              0,
-        });
-      if (mode === "worktree") {
-        const target = preferredWorktreeProject(source, projects, preferred);
-        if (
-          target &&
-          appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom).includes(preferred)
-        ) {
-          projectRef = scopeProjectRef(target.environmentId, target.id);
-          options = { ...options, envMode: "worktree" };
-        } else {
-          void import("../components/ui/toast").then(({ toastManager }) =>
-            toastManager.add({
-              title: m(
-                msg`The preferred worktree host is unavailable for this repository. Check the host in the draft before sending.`,
-              ),
-              type: "warning",
-            }),
-          );
+      const priorDraftReusable =
+        priorDraft !== null &&
+        priorDraft.promotedTo == null &&
+        readThreadShell(scopeThreadRef(priorDraft.environmentId, priorDraft.threadId)) === null &&
+        !composerDraftHasUserContent(draftState.getComposerDraft(priorDraft.draftId));
+      const activeOpenDraft =
+        !priorDraftReusable && currentRouteTarget?.kind === "draft"
+          ? draftState.getDraftSession(currentRouteTarget.draftId)
+          : null;
+      const activeDraftReusable =
+        currentRouteTarget?.kind === "draft" &&
+        activeOpenDraft !== null &&
+        activeOpenDraft.logicalProjectKey === sourceLogicalKey &&
+        activeOpenDraft.group?.id === options?.group?.id &&
+        activeOpenDraft.promotedTo == null &&
+        !composerDraftHasUserContent(draftState.getComposerDraft(currentRouteTarget.draftId));
+      const reusedDraft = priorDraftReusable
+        ? priorDraft
+        : activeDraftReusable
+          ? activeOpenDraft
+          : null;
+      const preserveDraftHost = reusedDraft?.environmentSelection === "manual";
+      if (!preserveDraftHost) {
+        const sourceSettings =
+          environmentServerConfigs.get(source.environmentId)?.settings ?? DEFAULT_SERVER_SETTINGS;
+        const configured = resolveProjectSettings(
+          sourceSettings,
+          source.id,
+          source,
+          peekCheProjectFile(source.environmentId, source.workspaceRoot) ?? null,
+        );
+        const mode =
+          options?.envMode ??
+          resolveNewThreadEnvMode({
+            projectSettings: configured,
+            workspaceRoot: source.workspaceRoot,
+            newProjectsRoot: environmentServerConfigs.get(source.environmentId)?.newProjectsRoot,
+            projectHasThreads:
+              readThreadShells().some(
+                (thread) =>
+                  thread.environmentId === source.environmentId && thread.projectId === source.id,
+              ) ||
+              readUnloadedThreadCount(
+                [{ environmentId: source.environmentId, id: source.id }],
+                [],
+              ) > 0,
+          });
+        if (mode === "worktree") {
+          const target = preferredWorktreeProject(source, projects, preferred);
+          if (
+            target &&
+            appAtomRegistry
+              .get(environmentSummaries.connectedEnvironmentIdsAtom)
+              .includes(preferred)
+          ) {
+            projectRef = scopeProjectRef(target.environmentId, target.id);
+            options = { ...options, envMode: "worktree" };
+            routedToPreferredWorktreeHost = true;
+          } else {
+            void import("../components/ui/toast").then(({ toastManager }) =>
+              toastManager.add({
+                title: m(
+                  msg`The preferred worktree host is unavailable for this repository. Check the host in the draft before sending.`,
+                ),
+                type: "warning",
+              }),
+            );
+          }
         }
       }
     }
@@ -217,7 +239,6 @@ export function createNewThreadHandler(router: AnyRouter) {
       if (composerDraftHasUserContent(getComposerDraft(draftId))) return;
       setPrompt(draftId, options.prompt);
     };
-    const currentRouteTarget = getCurrentRouteTarget();
     const carrySourceShell =
       currentRouteTarget?.kind === "server" ? readThreadShell(currentRouteTarget.threadRef) : null;
     const carrySourceDraft =
@@ -424,6 +445,7 @@ export function createNewThreadHandler(router: AnyRouter) {
             ...workspaceContext,
             ...(!isDraftAlreadyOpen ? { runtimeMode: defaultRuntimeMode } : {}),
             ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
+            ...(routedToPreferredWorktreeHost ? { environmentSelection: "manual" as const } : {}),
             // Also takes the group's current name.
             ...(group ? { group } : {}),
           },
@@ -472,6 +494,7 @@ export function createNewThreadHandler(router: AnyRouter) {
         createdAt: latestActiveDraftThread.createdAt,
         runtimeMode: latestActiveDraftThread.runtimeMode,
         interactionMode: latestActiveDraftThread.interactionMode,
+        ...(routedToPreferredWorktreeHost ? { environmentSelection: "manual" as const } : {}),
         ...pickExplicitWorkspaceOptions(options),
       });
       seedPrompt(currentRouteTarget.draftId);
@@ -499,6 +522,7 @@ export function createNewThreadHandler(router: AnyRouter) {
           : {}),
         runtimeMode: defaultRuntimeMode,
         ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
+        ...(routedToPreferredWorktreeHost ? { environmentSelection: "manual" as const } : {}),
         ...(group ? { group } : {}),
       });
       applyStickyState(draftId);

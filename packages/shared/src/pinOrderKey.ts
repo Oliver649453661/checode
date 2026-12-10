@@ -3,37 +3,56 @@
  * digit strings compared as plain strings; a smaller key sorts higher. Shared
  * so the server places an agent-issued pin the same way a client pin is placed.
  */
-const PIN_ORDER_DIGITS = "abcdefghijklmnopqrstuvwxyz";
 /** Prefix of a tier that sorts before every plain key (see `activeThreadSortKey`). */
 export const LEADING_ORDER_TIER = "0";
 
-function isValidPinOrderKey(key: string): boolean {
-  if (key.startsWith(LEADING_ORDER_TIER)) key = key.slice(LEADING_ORDER_TIER.length);
-  if (key.length === 0) return false;
-  for (const char of key) {
-    if (!PIN_ORDER_DIGITS.includes(char)) return false;
+export function isValidPinOrderKey(key: string): boolean {
+  const start = key.charCodeAt(0) === 48 ? LEADING_ORDER_TIER.length : 0;
+  const len = key.length;
+  if (len <= start) return false;
+  for (let i = start; i < len; i += 1) {
+    const code = key.charCodeAt(i);
+    if (code < 97 || code > 122) return false;
   }
   // A trailing minimum digit would leave no room to sort a key immediately
   // before this one; generators never produce it, so treat it as corrupt.
-  return key.at(-1) !== PIN_ORDER_DIGITS[0];
+  return key.charCodeAt(len - 1) !== 97;
 }
 
 /** Midpoint of two digit strings interpreted as fractions in (0, 1).
     "" stands for the open bound on either side. Requires a < b. */
 function pinOrderMidpoint(a: string, b: string): string {
   if (b !== "" && a >= b) throw new Error("pinOrderMidpoint: bounds out of order");
-  if (b !== "") {
-    let n = 0;
-    while ((a.charAt(n) || PIN_ORDER_DIGITS[0]) === b.charAt(n)) n += 1;
-    if (n > 0) return b.slice(0, n) + pinOrderMidpoint(a.slice(n), b.slice(n));
+  const aLen = a.length;
+  const bLen = b.length;
+  let n = 0;
+  if (bLen > 0) {
+    while (n < bLen) {
+      const ca = n < aLen ? a.charCodeAt(n) : 97;
+      if (ca !== b.charCodeAt(n)) break;
+      n += 1;
+    }
   }
-  const digitA = a === "" ? 0 : PIN_ORDER_DIGITS.indexOf(a.charAt(0));
-  const digitB = b === "" ? PIN_ORDER_DIGITS.length : PIN_ORDER_DIGITS.indexOf(b.charAt(0));
+  const prefix = n > 0 ? b.slice(0, n) : "";
+  const digitA = n < aLen ? a.charCodeAt(n) - 97 : 0;
+  const digitB = n < bLen ? b.charCodeAt(n) - 97 : 26;
   if (digitB - digitA > 1) {
-    return PIN_ORDER_DIGITS.charAt(Math.round((digitA + digitB) / 2));
+    return prefix + String.fromCharCode(97 + Math.round((digitA + digitB) / 2));
   }
-  if (b.length > 1) return b.charAt(0);
-  return PIN_ORDER_DIGITS.charAt(digitA) + pinOrderMidpoint(a.slice(1), "");
+  if (bLen - n > 1) return prefix + b.charAt(n);
+  // Step right along a until a digit < 'z' has room above it (equivalent to recursing with b = "").
+  const codes: number[] = [97 + digitA];
+  let idx = n + 1;
+  while (true) {
+    const da = idx < aLen ? a.charCodeAt(idx) - 97 : 0;
+    if (26 - da > 1) {
+      codes.push(97 + Math.round((da + 26) / 2));
+      break;
+    }
+    codes.push(97 + da);
+    idx += 1;
+  }
+  return prefix + String.fromCharCode(...codes);
 }
 
 /** Key that sorts strictly between two neighbors; null bounds mean "top of
@@ -47,9 +66,9 @@ export function pinOrderKeyBetween(before: string | null, after: string | null):
   if (b !== "" && !isValidPinOrderKey(b)) return null;
   if (b !== "" && a >= b) return null;
   const tier = LEADING_ORDER_TIER;
-  if (b.startsWith(tier))
+  if (b.charCodeAt(0) === 48)
     return tier + pinOrderMidpoint(a.slice(tier.length), b.slice(tier.length));
-  if (a.startsWith(tier)) return tier + pinOrderMidpoint(a.slice(tier.length), "");
+  if (a.charCodeAt(0) === 48) return tier + pinOrderMidpoint(a.slice(tier.length), "");
   return pinOrderMidpoint(a, b);
 }
 
@@ -69,22 +88,22 @@ export function topOfPinnedRunOrderKey(
 
 export function generateSpreadPinOrderKeys(count: number): string[] {
   let width = 2;
-  let space = PIN_ORDER_DIGITS.length ** width;
+  let space = 26 ** width;
   while (space <= (count + 1) * 2) {
     width += 1;
-    space *= PIN_ORDER_DIGITS.length;
+    space *= 26;
   }
   const step = space / (count + 1);
-  const keys: string[] = [];
+  const keys = new Array<string>(count);
+  const codes = new Array<number>(width);
   for (let i = 0; i < count; i += 1) {
     let value = Math.round(step * (i + 1));
-    if (value % PIN_ORDER_DIGITS.length === 0) value += 1;
-    let key = "";
-    for (let digit = 0; digit < width; digit += 1) {
-      key = PIN_ORDER_DIGITS.charAt(value % PIN_ORDER_DIGITS.length) + key;
-      value = Math.floor(value / PIN_ORDER_DIGITS.length);
+    if (value % 26 === 0) value += 1;
+    for (let digit = width - 1; digit >= 0; digit -= 1) {
+      codes[digit] = 97 + (value % 26);
+      value = Math.floor(value / 26);
     }
-    keys.push(key);
+    keys[i] = String.fromCharCode(...codes);
   }
   return keys;
 }

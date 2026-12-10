@@ -1,5 +1,10 @@
 export function isWindowsDrivePath(value: string): boolean {
-  return /^[a-zA-Z]:([/\\]|$)/.test(value);
+  if (value.length < 2 || value.charCodeAt(1) !== 58) return false;
+  const c0 = value.charCodeAt(0);
+  if (!((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122))) return false;
+  if (value.length === 2) return true;
+  const c2 = value.charCodeAt(2);
+  return c2 === 47 || c2 === 92;
 }
 
 export function isUncPath(value: string): boolean {
@@ -12,7 +17,10 @@ export function isUncPath(value: string): boolean {
  * user's NTLM credentials, so agent-authored paths must not reach one.
  */
 export function isNetworkPath(value: string): boolean {
-  return /^[\\/]{2}/.test(value);
+  if (value.length < 2) return false;
+  const c0 = value.charCodeAt(0);
+  const c1 = value.charCodeAt(1);
+  return (c0 === 47 || c0 === 92) && (c1 === 47 || c1 === 92);
 }
 
 /** A `\\wsl.localhost\<distro>` or `\\wsl$\<distro>` share: a WSL distro's files seen from Windows over 9P. */
@@ -37,41 +45,65 @@ export function isExplicitRelativePath(value: string): boolean {
 
 function isRootPath(value: string): boolean {
   // Bare C: means the current directory on C, not its root; require the drive separator.
-  return value === "/" || value === "\\" || /^[a-zA-Z]:[/\\]$/.test(value);
+  if (value.length === 1) return value === "/" || value === "\\";
+  return value.length === 3 && isWindowsDrivePath(value);
 }
 
 function trimTrailingPathSeparators(value: string): string {
-  if (value.length === 0 || isRootPath(value)) {
+  const len = value.length;
+  if (len === 0 || isRootPath(value)) {
     return value;
   }
-  const trimmed = value.startsWith("/")
-    ? value.replace(/\/+$/g, "")
-    : value.replace(/[\\/]+$/g, "");
-  if (trimmed.length === 0) {
-    return value;
+  const posix = value.charCodeAt(0) === 47;
+  let end = len;
+  if (posix) {
+    while (end > 0 && value.charCodeAt(end - 1) === 47) end--;
+  } else {
+    while (end > 0) {
+      const code = value.charCodeAt(end - 1);
+      if (code !== 47 && code !== 92) break;
+      end--;
+    }
   }
-  return /^[a-zA-Z]:$/.test(trimmed) ? `${trimmed}\\` : trimmed;
+  if (end === len) return value;
+  if (end === 0) return value;
+  const trimmed = value.slice(0, end);
+  return end === 2 && isWindowsDrivePath(trimmed) ? `${trimmed}\\` : trimmed;
 }
 
 export function normalizeProjectPathForDispatch(value: string): string {
   return trimTrailingPathSeparators(value.trim());
 }
 
+const NORMALIZED_PATH_CACHE_LIMIT = 4096;
+const normalizedPathCache = new Map<string, string>();
+
 export function normalizeProjectPathForComparison(value: string): string {
+  const cached = normalizedPathCache.get(value);
+  if (cached !== undefined) return cached;
   const normalized = normalizeProjectPathForDispatch(value);
-  if (isWindowsDrivePath(normalized) || isUncPath(normalized)) {
-    return normalized.replaceAll("/", "\\").toLowerCase();
+  const result =
+    isWindowsDrivePath(normalized) || isUncPath(normalized) || isWslSharePath(normalized)
+      ? normalized.replaceAll("/", "\\").toLowerCase()
+      : normalized;
+  if (normalizedPathCache.size >= NORMALIZED_PATH_CACHE_LIMIT) {
+    normalizedPathCache.clear();
   }
-  return normalized;
+  normalizedPathCache.set(value, result);
+  return result;
 }
 
 /** Whether `target` is `root` or a path inside it, under {@link normalizeProjectPathForComparison}. */
 export function isSameOrInsideProjectPath(root: string, target: string): boolean {
   const rootKey = normalizeProjectPathForComparison(root);
   const targetKey = normalizeProjectPathForComparison(target);
+  if (rootKey.length === 0 || targetKey.length === 0) return false;
   if (targetKey === rootKey) return true;
+  if (targetKey.length <= rootKey.length || !targetKey.startsWith(rootKey)) return false;
   const separator = isWindowsAbsolutePath(rootKey) ? "\\" : "/";
-  return targetKey.startsWith(rootKey.endsWith(separator) ? rootKey : `${rootKey}${separator}`);
+  return (
+    rootKey.endsWith(separator) || targetKey.charCodeAt(rootKey.length) === separator.charCodeAt(0)
+  );
 }
 
 /** Root threads share the project checkout. Linked worktrees compare with the host path's case rules. */
@@ -90,7 +122,7 @@ export function sameProjectWorktree(
 
 export function normalizeFileMetadataPath(value: string): string {
   const trimmed = value.trim();
-  return isWindowsDrivePath(trimmed) || isUncPath(trimmed)
+  return isWindowsDrivePath(trimmed) || isUncPath(trimmed) || isWslSharePath(trimmed)
     ? normalizeProjectPathForComparison(trimmed)
     : trimTrailingPathSeparators(value);
 }

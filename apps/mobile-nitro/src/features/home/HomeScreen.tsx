@@ -1195,7 +1195,7 @@ function ChatsContent() {
         includesThread = true;
         listRows.push({
           type:
-            entry.item.variant === "card"
+            entry.item.variant === "card" || entry.item.outline !== undefined
               ? "thread"
               : entry.item.variant === "folder"
                 ? "threadFolder"

@@ -106,4 +106,31 @@ describe("ElectronWindow", () => {
       assert.isTrue(current._tag === "Some" && current.value === ordinary);
     }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect("skips windows already destroyed during destroyAll", () =>
+    Effect.gen(function* () {
+      const electronWindow = yield* ElectronWindow.ElectronWindow;
+      let popoutDestroyed = false;
+      const popoutDestroy = vi.fn();
+      const popout = {
+        id: 2,
+        isDestroyed: () => popoutDestroyed,
+        destroy: popoutDestroy,
+      } as unknown as Electron.BrowserWindow;
+      const mainDestroy = vi.fn(() => {
+        popoutDestroyed = true;
+      });
+      const main = {
+        id: 1,
+        isDestroyed: () => false,
+        destroy: mainDestroy,
+      } as unknown as Electron.BrowserWindow;
+
+      getAllWindowsMock.mockReturnValue([main, popout]);
+      yield* electronWindow.destroyAll;
+
+      assert.strictEqual(mainDestroy.mock.calls.length, 1);
+      assert.strictEqual(popoutDestroy.mock.calls.length, 0);
+    }).pipe(Effect.provide(layerTest)),
+  );
 });

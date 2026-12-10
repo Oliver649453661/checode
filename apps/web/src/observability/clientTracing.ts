@@ -18,6 +18,14 @@ import { isElectron } from "../env";
 import { APP_VERSION } from "~/branding";
 
 const DEFAULT_EXPORT_INTERVAL_MS = 10_000;
+
+function getSessionStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | undefined {
+  try {
+    return window.sessionStorage;
+  } catch {
+    return undefined;
+  }
+}
 interface NavigatorUserAgentData {
   readonly platform: string;
   readonly mobile: boolean;
@@ -116,8 +124,16 @@ async function applyClientTracingConfig(): Promise<void> {
           subscribe: (update) =>
             appAtomRegistry.subscribe(browserTraceUploadAtom, update, { immediate: true }),
           subscribePageHidden: (update) => {
-            const hide = () => update(true);
-            const show = () => update(false);
+            let hidden = false;
+            const hide = () => {
+              hidden = true;
+              update(true);
+            };
+            const show = (event: PageTransitionEvent) => {
+              if (!event.persisted && !hidden) return;
+              hidden = false;
+              update(false);
+            };
             window.addEventListener("pagehide", hide);
             window.addEventListener("pageshow", show);
             return () => {
@@ -125,7 +141,7 @@ async function applyClientTracingConfig(): Promise<void> {
               window.removeEventListener("pageshow", show);
             };
           },
-          storage: window.sessionStorage,
+          storage: getSessionStorage(),
           resource: CLIENT_TRACING_RESOURCE,
         }),
       ),

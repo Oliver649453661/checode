@@ -19,7 +19,11 @@ import { presentThreadShell } from "./models.ts";
 import { applyShellStreamEvent } from "./shellReducer.ts";
 import { isThreadWorking } from "./threadInbox.ts";
 import { filterVisibleThreadListThreads } from "./threadList.ts";
-import { childThreadInputsTitle, createEnvironmentThreadShellAtoms } from "./threadShell.ts";
+import {
+  childThreadInputsTitle,
+  createEnvironmentThreadShellAtoms,
+  sameQuietThread,
+} from "./threadShell.ts";
 
 const environmentId = EnvironmentId.make("environment-v2");
 const remoteEnvironmentId = EnvironmentId.make("remote-environment-v2");
@@ -894,5 +898,146 @@ describe("runningSubagentCount", () => {
     disposeQuiet();
     disposeLive();
     registry.dispose();
+  });
+});
+
+describe("sameQuietThread and descendantSubagentsAtom", () => {
+  it("detects added and removed optional fields without cloning while skipping streaming fields", () => {
+    const runId = RunId.make("run-1");
+    const base: OrchestrationV2ThreadShell = {
+      ...v2ThreadShell,
+      latestRunId: runId,
+      activeRunId: runId,
+      status: "running",
+      itemCount: 2,
+      visibleItemCount: 2,
+    };
+    expect(sameQuietThread(base, base, true)).toBe(true);
+    expect(sameQuietThread(base, base, false)).toBe(true);
+    expect(
+      sameQuietThread(
+        base,
+        {
+          ...base,
+          updatedAt: DateTime.add(v2Now, { seconds: 5 }),
+          itemCount: 10,
+          visibleItemCount: 8,
+          opens: { openedAt: 500, score: 1, picks: [] },
+        },
+        true,
+      ),
+    ).toBe(true);
+    expect(sameQuietThread(base, { ...base, group: { id: "g", name: "Group" } }, true)).toBe(false);
+    expect(sameQuietThread({ ...base, group: { id: "g", name: "Group" } }, base, true)).toBe(false);
+    expect(sameQuietThread(base, { ...base, itemCount: 0 }, true)).toBe(false);
+  });
+
+  it("suppresses streaming ticks on running subagents, isolates sibling parents, and clears on environment removal", () => {
+    const harness = makeHarness();
+    const runId = RunId.make("sub-run");
+    const parentA = v2ThreadShell;
+    const parentB = { ...v2ThreadShell, id: ThreadId.make("parent-b") };
+    const subA: OrchestrationV2ThreadShell = {
+      ...v2ThreadShell,
+      id: ThreadId.make("sub-a"),
+      latestRunId: runId,
+      activeRunId: runId,
+      status: "running",
+      activityRunStatus: "running",
+      itemCount: 1,
+      visibleItemCount: 1,
+      lineage: {
+        ...v2ThreadShell.lineage,
+        parentThreadId: parentA.id,
+        relationshipToParent: "subagent",
+      },
+    };
+    const subB: OrchestrationV2ThreadShell = {
+      ...subA,
+      id: ThreadId.make("sub-b"),
+      lineage: {
+        ...v2ThreadShell.lineage,
+        parentThreadId: parentB.id,
+        relationshipToParent: "subagent",
+      },
+    };
+    const setThreads = (list: ReadonlyArray<OrchestrationV2ThreadShell>, sequence: number) =>
+      harness.registry.set(harness.snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        snapshotSequence: sequence,
+        threads: [...list],
+      });
+    setThreads([parentA, parentB, subA, subB], 1);
+    const descendantsA = harness.threads.descendantSubagentsAtom({
+      environmentId,
+      threadId: parentA.id,
+    });
+    const descendantsB = harness.threads.descendantSubagentsAtom({
+      environmentId,
+      threadId: parentB.id,
+    });
+    let recomputesA = 0;
+    const unsubA = harness.registry.subscribe(descendantsA, () => {
+      recomputesA += 1;
+    });
+    const disposeA = harness.registry.mount(descendantsA);
+    const disposeB = harness.registry.mount(descendantsB);
+    try {
+      const initialA = harness.registry.get(descendantsA);
+      const initialB = harness.registry.get(descendantsB);
+      expect(initialA).toEqual([subA]);
+      expect(initialB).toEqual([subB]);
+      recomputesA = 0;
+
+      // Streaming ticks on subA leave descendantsA reference-identical.
+      setThreads(
+        [
+          parentA,
+          parentB,
+          {
+            ...subA,
+            updatedAt: DateTime.add(v2Now, { seconds: 1 }),
+            itemCount: 5,
+            visibleItemCount: 4,
+          },
+          subB,
+        ],
+        2,
+      );
+      expect(harness.registry.get(descendantsA)).toBe(initialA);
+      expect(recomputesA).toBe(0);
+
+      // Connection phase changes do not wake descendant subagents (no quietThreadShellAtom subscription).
+      harness.registry.set(harness.connectionPhaseAtom(environmentId), "reconnecting");
+      expect(harness.registry.get(descendantsA)).toBe(initialA);
+      expect(recomputesA).toBe(0);
+
+      // Renaming subB updates descendantsB without changing descendantsA.
+      const renamedB = { ...subB, title: "Renamed B" };
+      setThreads([parentA, parentB, subA, renamedB], 3);
+      expect(harness.registry.get(descendantsB)[0]?.title).toBe("Renamed B");
+      expect(harness.registry.get(descendantsA)).toBe(initialA);
+
+      // Completing subA updates descendantsA immediately.
+      const completedA: OrchestrationV2ThreadShell = {
+        ...subA,
+        activeRunId: null,
+        activityRunStatus: null,
+        status: "completed",
+        updatedAt: DateTime.add(v2Now, { seconds: 3 }),
+      };
+      setThreads([parentA, parentB, completedA, renamedB], 4);
+      expect(harness.registry.get(descendantsA)[0]?.status).toBe("completed");
+
+      // Removing the environment clears descendants even while its old snapshot stays in memory.
+      harness.registry.set(harness.catalogValueAtom, { isReady: true, entries: new Map() });
+      expect(harness.registry.get(descendantsA)).toEqual([]);
+      expect(harness.registry.get(descendantsB)).toEqual([]);
+    } finally {
+      unsubA();
+      disposeA();
+      disposeB();
+      harness.registry.dispose();
+    }
   });
 });

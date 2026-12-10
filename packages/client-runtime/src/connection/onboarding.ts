@@ -345,24 +345,30 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
         }),
       )
       .pipe(Effect.ignore);
-    // The code is redeemed only after the address answers as this environment.
-    const paired = yield* preparePairingRegistration({
-      host: learned.httpBaseUrl,
-      pairingCode: issued.credential,
-      expectedEnvironmentId: input.environmentId,
-    }).pipe(Effect.tapError(() => revokeUnusedCode));
-    if (paired.credential._tag !== "DpopConnectionCredential") {
-      return yield* directPairingError(msg("This device could not sign the pairing request."));
-    }
-    const registration = new BearerConnectionRegistration({
-      target: paired.target,
-      credential: paired.credential,
-      profile: new BearerConnectionProfile({
-        ...paired.profile,
-        ...(learned.network === undefined ? {} : { network: learned.network }),
-        pairedOver: "che-connect",
-      }),
-    });
+    let consumed = false;
+    const registration = yield* Effect.gen(function* () {
+      // The code is redeemed only after the address answers as this environment.
+      const paired = yield* preparePairingRegistration({
+        host: learned.httpBaseUrl,
+        pairingCode: issued.credential,
+        expectedEnvironmentId: input.environmentId,
+      });
+      if (paired.credential._tag !== "DpopConnectionCredential") {
+        return yield* directPairingError(msg("This device could not sign the pairing request."));
+      }
+      consumed = true;
+      return new BearerConnectionRegistration({
+        target: paired.target,
+        credential: paired.credential,
+        profile: new BearerConnectionProfile({
+          ...paired.profile,
+          ...(learned.network === undefined ? {} : { network: learned.network }),
+          pairedOver: "che-connect",
+        }),
+      });
+    }).pipe(
+      Effect.onExit((exit) => (!consumed || Exit.isFailure(exit) ? revokeUnusedCode : Effect.void)),
+    );
     const directPairing = { generation, routeId: input.routeId };
     if (!(yield* registry.register(registration, { directPairing }))) {
       return yield* directPairingError(msg("You signed out of Cheche Connect while pairing."));

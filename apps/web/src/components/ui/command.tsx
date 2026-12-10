@@ -18,12 +18,24 @@ import {
 import { DIALOG_BACKDROP_CLASS, DIALOG_POPUP_CLASS } from "~/components/ui/dialog-styles";
 import { Button } from "~/components/ui/button";
 import { closeOpenPopups } from "~/components/ui/open-popups";
-import { usePortalContainer } from "./portal-container";
+import { PortalContainerContext, usePortalContainer } from "./portal-container";
 
 const CommandDialog = CommandDialogPrimitive.Root;
 
-function CommandDialogPortal(props: CommandDialogPrimitive.Portal.Props) {
-  return <CommandDialogPrimitive.Portal container={usePortalContainer()} {...props} />;
+function CommandDialogPortal({
+  children,
+  container,
+  ...props
+}: CommandDialogPrimitive.Portal.Props) {
+  const inheritedContainer = usePortalContainer();
+  return (
+    <CommandDialogPrimitive.Portal
+      container={container === undefined ? inheritedContainer : container}
+      {...props}
+    >
+      <PortalContainerContext value={undefined}>{children}</PortalContainerContext>
+    </CommandDialogPrimitive.Portal>
+  );
 }
 
 function CommandDialogTrigger(props: CommandDialogPrimitive.Trigger.Props) {

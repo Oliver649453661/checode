@@ -7,6 +7,7 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { ComposerHandleContext } from "../composerHandleContext";
+import { readConfirmDialogState, subscribeConfirmDialogHost } from "../confirmDialog";
 import { useStableCallback } from "../hooks/useStableCallback";
 import type { SideChatParentPanel } from "../lib/sideChatPane";
 import { useRightPanelStore } from "../rightPanelStore";
@@ -81,6 +82,19 @@ function ThreadPopoutWindow({ popout }: { readonly popout: ThreadPopout }) {
   useEffect(() => {
     if (panelOpen && panelActions !== panelActionsAtOpen) returnToMainWindow();
   }, [panelActions, panelActionsAtOpen, panelOpen, returnToMainWindow]);
+
+  // ConfirmDialogHost lives in the main window; reveal it if a focused pop-out opens one.
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- subscribes to confirm-dialog opens while this pop-out exists so dialogs triggered from a focused pop-out are not hidden behind it
+  useEffect(() => {
+    let wasConfirming = readConfirmDialogState().status === "confirming";
+    return subscribeConfirmDialogHost(() => {
+      const confirming = readConfirmDialogState().status === "confirming";
+      if (confirming && !wasConfirming && popout.window.document.hasFocus()) {
+        void window.desktopBridge?.revealWindow();
+      }
+      wasConfirming = confirming;
+    });
+  }, [popout.window]);
 
   if (gone) return null;
   const panel: SideChatParentPanel = {

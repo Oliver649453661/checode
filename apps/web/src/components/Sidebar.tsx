@@ -48,7 +48,12 @@ import {
   THREAD_LIST_SETTLED_INITIAL_COUNT,
   THREAD_LIST_SETTLED_PAGE_COUNT,
 } from "@cheche/client-runtime/state/thread-list";
-import { activeSortKeys, sortSettledThreads } from "@cheche/client-runtime/state/thread-sort";
+import {
+  activeSortKeys,
+  pinOrderKeyBetween,
+  pinnedSortKeys,
+  sortSettledThreads,
+} from "@cheche/client-runtime/state/thread-sort";
 import { threadGroups } from "@cheche/client-runtime/state/thread-groups";
 import {
   filterSearchableThreads,
@@ -669,9 +674,12 @@ function useSidebarThreads(input: {
     sectionByThreadKey,
     pinnedKeys: pinnedThreads.map(threadShellKey),
     activeKeys: activeThreads.map(threadShellKey),
-    pinnedKeysById: new Map(
-      threads.map((thread) => [threadShellKey(thread), thread.pinOrderKey ?? null] as const),
-    ),
+    pinnedKeysById: new Map([
+      ...threads.map((thread) => [threadShellKey(thread), thread.pinOrderKey ?? null] as const),
+      ...[...pinnedSortKeys(pinnedThreads)].map(
+        ([thread, key]) => [threadShellKey(thread), key] as const,
+      ),
+    ]),
     activeKeysById: new Map([
       ...threads.map((thread) => [threadShellKey(thread), thread.activeOrderKey ?? null] as const),
       ...[
@@ -2139,9 +2147,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   ) {
     setOptimisticDrop(null);
   }
-  const attemptPin = (threadRef: ScopedThreadRef) => {
+  const attemptPin = (threadRef: ScopedThreadRef, orderKey?: string) => {
     void (async () => {
-      const result = await pinThread(threadRef);
+      const result = await pinThread(threadRef, orderKey === undefined ? undefined : { orderKey });
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
         toastManager.add(
@@ -2182,8 +2190,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       const confirmation = requestThreadGroupUnpinConfirmation(outline.group.name);
       for (const ref of refs) attemptUnpin(ref, confirmation);
     } else {
-      // Each pin goes to the top of Pinned, so pin the last thread first.
-      for (const ref of refs.toReversed()) attemptPin(ref);
+      // Assign distinct ascending keys ahead of the current first pin so member order holds
+      // and later drags within the pinned group still have room between siblings.
+      let upper: string | null = null;
+      for (const shell of threads) {
+        if (shell.pinnedAt == null || shell.pinOrderKey == null) continue;
+        if (upper === null || shell.pinOrderKey < upper) upper = shell.pinOrderKey;
+      }
+      for (const ref of refs.toReversed()) {
+        const orderKey = pinOrderKeyBetween(null, upper) ?? undefined;
+        if (orderKey !== undefined) upper = orderKey;
+        attemptPin(ref, orderKey);
+      }
     }
   });
 
@@ -2489,6 +2507,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       !readEnvironmentThreadGroupsEnabled(thread.environmentId)
         ? undefined
         : { from, to };
+    // Reject slots inside a foreign group when the dragged thread cannot join it.
+    if (target.group !== null && target.group !== from && group === undefined) return null;
     if (plan.kind === "none") {
       // No plan also means the order could not be written. Only a drop that keeps the order and
       // leaves the group's first place alone can change the group with no key write.
@@ -4148,7 +4168,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             contextDrag={isContextDrag}
                             draggable={
                               (item.section === "pinned" || item.section === "active") &&
-                              optimisticDrop === null
+                              optimisticDrop === null &&
+                              outline.members.every((member) =>
+                                reorderableKeys.has(threadShellKey(member)),
+                              )
                             }
                             timestampFormat={timestampFormat}
                             snoozeNow={snoozeNow}

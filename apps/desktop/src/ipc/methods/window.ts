@@ -580,6 +580,7 @@ export const pasteAsText = DesktopIpc.makeIpcMethod({
   result: Schema.Void,
   handler: Effect.fn("desktop.ipc.window.pasteAsText")(function* (_input, event) {
     const electronWindow = yield* ElectronWindow.ElectronWindow;
+    const desktopWindow = yield* DesktopWindow.DesktopWindow;
     const window = yield* electronWindow.main;
     if (
       event === undefined ||
@@ -590,10 +591,12 @@ export const pasteAsText = DesktopIpc.makeIpcMethod({
       return;
     }
     const focused = Electron.webContents.getFocusedWebContents();
+    const focusedWindow =
+      focused && !focused.isDestroyed() ? Electron.BrowserWindow.fromWebContents(focused) : null;
     if (
       focused &&
-      !focused.isDestroyed() &&
-      Electron.BrowserWindow.fromWebContents(focused) === window.value
+      focusedWindow !== null &&
+      (focusedWindow === window.value || desktopWindow.isThreadPopout?.(focusedWindow) === true)
     ) {
       focused.paste();
     }

@@ -368,6 +368,9 @@ export const make = Effect.gen(function* () {
     destroyAll: Effect.gen(function* () {
       let firstFailure: Cause.Cause<never> | undefined;
       for (const window of yield* listWindows) {
+        if (yield* isWindowDestroyed(window)) {
+          continue;
+        }
         const exit = yield* Effect.exit(
           Effect.try({
             try: () => window.destroy(),

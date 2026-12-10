@@ -11,6 +11,7 @@ import { useState } from "react";
 import { create } from "zustand";
 
 import {
+  readDelegatedUnderParent,
   readEnvironmentThreadGroupsEnabled,
   readThreadShells,
   useThreadShells,
@@ -64,7 +65,13 @@ export function ungrouped(threads: readonly Thread[]): GroupChange[] {
 export function joinableGroups(threads: readonly Thread[]): ThreadGroup[] | null {
   if (!threads.every((thread) => readEnvironmentThreadGroupsEnabled(thread.environmentId)))
     return null;
-  return [...threadGroups(filterVisibleThreadListThreads(readThreadShells())).values()]
+  return [
+    ...threadGroups(
+      filterVisibleThreadListThreads(readThreadShells(), {
+        delegatedUnderParent: readDelegatedUnderParent(),
+      }),
+    ).values(),
+  ]
     .map((members) => members[0]!.group!)
     .filter((group) => threads.some((thread) => thread.group?.id !== group.id))
     .toSorted((a, b) => a.name.localeCompare(b.name));
@@ -119,11 +126,13 @@ function ThreadGroupDialog({ request }: { request: Request }) {
 
   const apply = async (target: ThreadGroup | null) => {
     setBusy(true);
-    // A rename or ungroup covers every member, including threads a filter or the archive hides.
+    // Align with `canEdit`/`onEdit`: update non-archived members of the group.
     const targets =
       request.kind === "add"
         ? request.threads
-        : shells.filter((thread) => thread.group?.id === request.group.id);
+        : shells.filter(
+            (thread) => thread.group?.id === request.group.id && thread.archivedAt === null,
+          );
     await setGroups(targets.map((thread) => ({ thread, group: target })));
     close();
   };

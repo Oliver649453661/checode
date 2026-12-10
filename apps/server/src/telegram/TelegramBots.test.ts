@@ -3,6 +3,7 @@ import { assert, it } from "@effect/vitest";
 import {
   MessageId,
   ProjectId,
+  ProviderInstanceId,
   RunId,
   ThreadId,
   type OrchestrationV2ThreadShell,
@@ -18,9 +19,11 @@ import type {
   ProjectionRecords,
 } from "../orchestration-v2/ProjectionStore.ts";
 import {
+  ThreadManagementProviderInstanceDisabledError,
   ThreadManagementService,
   type ThreadManagementSendResult,
 } from "../orchestration-v2/ThreadManagementService.ts";
+import { ProjectionStoreThreadNotFoundError } from "../orchestration-v2/ProjectionStore.ts";
 import { make, matchesPairing, pairingDigest, privateSender, replyChunk } from "./TelegramBots.ts";
 
 it.effect(
@@ -47,7 +50,7 @@ it.effect(
       assert.isNull(
         privateSender({ update_id: 1, message: { ...message, from: { id: 2, is_bot: true } } }),
       );
-      const text = "x".repeat(3999) + "😀" + "y";
+      const text = "x".repeat(3999) + "😀y";
       assert.equal(replyChunk(text, 0) + replyChunk(text, 3999), text);
     }).pipe(Effect.provide(NodeCrypto.layer)),
 );
@@ -205,6 +208,156 @@ it.effect(
           JSON.parse(new TextDecoder().decode(yield* Queue.take(saved)))[0].jobs,
           [],
         );
+        yield* service.manage({ action: "disconnect", botId: "123456" });
+      }),
+    ).pipe(Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect(
+  "does not wedge cursor on persistent send rejections and never forwards /start codes while paired",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* Queue.unbounded<unknown>();
+        const replies = yield* Queue.unbounded<{ readonly text: string }>();
+        const threadId = ThreadId.make("paired-thread");
+        let stored: Uint8Array | undefined = new TextEncoder().encode(
+          JSON.stringify([
+            {
+              id: "123456",
+              username: "fixture_bot",
+              thread: threadId,
+              credential: "CHECODE_TELEGRAM_BOT_TOKEN_TEST",
+              model: null,
+              generation: "g1",
+              codeHash: "",
+              expires: 0,
+              chat: 73,
+              cursor: 10,
+              jobs: [],
+            },
+          ]),
+        );
+        const forwarded: string[] = [];
+        const deps = Layer.merge(
+          Layer.mock(ServerSecretStore)({
+            get: () => Effect.succeed(Option.fromNullishOr(stored)),
+            set: (_key, bytes) =>
+              Effect.sync(() => {
+                stored = new Uint8Array(bytes);
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadShell: () =>
+              Effect.succeed({
+                id: threadId,
+                projectId: ProjectId.make("test"),
+                archivedAt: null,
+                deletedAt: null,
+                title: "Test",
+                lineage: { relationshipToParent: null, parentThreadId: null, sideChat: false },
+                creationSource: "web",
+              } as OrchestrationV2ThreadShell),
+            sendToThread: (input) => {
+              forwarded.push(input.text);
+              return Effect.fail(
+                new ThreadManagementProviderInstanceDisabledError({
+                  projectId: input.projectId,
+                  instanceId: ProviderInstanceId.make("codex"),
+                }),
+              );
+            },
+            getThreadRecords: () => Effect.never,
+          }),
+        );
+        const service = yield* make((_cred, method, body) => {
+          if (method === "getUpdates") return Queue.take(updates);
+          return Queue.offer(replies, body as { readonly text: string }).pipe(Effect.as({}));
+        }).pipe(Effect.provide(deps));
+        const msg = (id: number, text: string) => ({
+          update_id: id,
+          message: { chat: { id: 73, type: "private" }, from: { id: 73, is_bot: false }, text },
+        });
+        yield* Queue.offer(updates, [
+          msg(10, "/start " + "a".repeat(32)),
+          msg(11, "trigger disabled provider"),
+          msg(12, "/unlink"),
+        ]);
+        const r1 = yield* Queue.take(replies);
+        const r2 = yield* Queue.take(replies);
+        const r3 = yield* Queue.take(replies);
+        assert.include(r1.text, "Test");
+        assert.include(r2.text, "Could not send");
+        assert.include(r3.text, "Disconnected");
+        assert.deepEqual(forwarded, ["trigger disabled provider"]);
+        assert.isFalse((yield* service.manage({ action: "list" })).bots[0]!.paired);
+        yield* service.manage({ action: "disconnect", botId: "123456" });
+      }),
+    ).pipe(Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect(
+  "skips whitespace trailing chunks, picks last non-empty assistant message, and handles purged threads",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = ThreadId.make("paired-thread");
+        const run1 = RunId.make("run-1");
+        const run2 = RunId.make("run-2");
+        let stored = new TextEncoder().encode(
+          JSON.stringify([
+            {
+              id: "123456",
+              username: "fixture_bot",
+              thread,
+              credential: "CHECODE_TELEGRAM_BOT_TOKEN_TEST",
+              model: null,
+              generation: "g1",
+              codeHash: "",
+              expires: 0,
+              chat: 73,
+              cursor: 20,
+              jobs: [
+                { run: run1, update: 18, sent: 0, notified: false },
+                { run: run2, update: 19, sent: 0, notified: false },
+              ],
+            },
+          ]),
+        );
+        const delivered = yield* Queue.unbounded<{ readonly text: string }>();
+        const deps = Layer.merge(
+          Layer.mock(ServerSecretStore)({
+            get: () => Effect.succeedSome(stored),
+            set: (_key, bytes) =>
+              Effect.sync(() => {
+                stored = new Uint8Array(bytes);
+              }),
+          }),
+          Layer.mock(ThreadManagementService)({
+            getThreadRecords: (_threadId, _fields, options) => {
+              if (options?.runIds?.[0] === run2) {
+                return Effect.fail(
+                  new ProjectionStoreThreadNotFoundError({ threadId: thread }) as never,
+                );
+              }
+              return Effect.succeed({
+                runs: [{ id: run1, status: "completed" }],
+                messages: [
+                  { runId: run1, role: "assistant", text: "a".repeat(4000) + "\n\n" },
+                  { runId: run1, role: "assistant", text: "   " },
+                ],
+              } as unknown as ProjectionRecords<ProjectionRecordField>);
+            },
+          }),
+        );
+        const service = yield* make((_cred, method, body) => {
+          if (method === "getUpdates") return Effect.never;
+          return Queue.offer(delivered, body as { readonly text: string }).pipe(Effect.as({}));
+        }).pipe(Effect.provide(deps));
+        const first = yield* Queue.take(delivered);
+        const second = yield* Queue.take(delivered);
+        assert.equal(first.text, "a".repeat(4000));
+        assert.equal(second.text, "CheCode: thread unavailable");
         yield* service.manage({ action: "disconnect", botId: "123456" });
       }),
     ).pipe(Effect.provide(NodeCrypto.layer)),

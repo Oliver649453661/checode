@@ -1,3 +1,5 @@
+import { isElementOfAnyWindow } from "../../lib/ownerWindow";
+
 export function isHorizontalWheel(
   deltaY: number,
   wheel?: Pick<WheelEvent, "deltaX" | "shiftKey">,
@@ -12,15 +14,17 @@ export function isTimelineScrollTarget(
   deltaY: number,
   wheel?: Pick<WheelEvent, "deltaX" | "shiftKey">,
 ): boolean {
-  if (!(target instanceof Element) || !timeline.contains(target) || deltaY === 0) return false;
+  if (!isElementOfAnyWindow(target) || !timeline.contains(target) || deltaY === 0) return false;
   if (isHorizontalWheel(deltaY, wheel)) return false;
 
+  const readComputedStyle =
+    timeline.ownerDocument?.defaultView?.getComputedStyle ?? getComputedStyle;
   for (
     let element: Element | null = target;
     element && element !== timeline;
     element = element.parentElement
   ) {
-    const style = getComputedStyle(element);
+    const style = readComputedStyle(element);
     if (style.overflowY !== "auto" && style.overflowY !== "scroll") continue;
 
     const canScroll =

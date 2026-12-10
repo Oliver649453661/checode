@@ -1,5 +1,6 @@
 import {
   adjacentGroupMembers,
+  placePinnedGroups,
   threadGroupRows,
   groupRowsEqual,
   type ThreadGroupRow,
@@ -358,7 +359,9 @@ export function getThreadListV2OrderedSection(input: {
   const visible = filterVisibleThreadListThreads(input.threads, {
     delegatedUnderParent: input.delegatedUnderParent,
   });
-  const threads = visible.filter((thread) => {
+  const pinned: EnvironmentThreadShell[] = [];
+  const active: EnvironmentThreadShell[] = [];
+  for (const thread of visible) {
     const snoozed =
       (input.snoozeEnvironmentIds?.has(thread.environmentId) ?? true) &&
       effectiveSnoozed(thread, { now: input.now });
@@ -366,11 +369,12 @@ export function getThreadListV2OrderedSection(input: {
       (input.settlementEnvironmentIds?.has(thread.environmentId) ?? true) &&
       thread.settledOverride === "settled" &&
       queuedThreadKeys?.has(`${thread.environmentId}:${thread.id}`) !== true;
-    return (
-      resolveThreadListSection({ snoozed, settled, pinned: thread.pinnedAt != null }) ===
-      input.section
-    );
-  });
+    const section = resolveThreadListSection({ snoozed, settled, pinned: thread.pinnedAt != null });
+    if (section === "pinned") pinned.push(thread);
+    else if (section === "active") active.push(thread);
+  }
+  placePinnedGroups(pinned, active);
+  const threads = input.section === "pinned" ? pinned : active;
   const ordered =
     input.section === "pinned"
       ? sortPinnedThreadsByOrderKey(threads)

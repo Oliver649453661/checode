@@ -1,5 +1,6 @@
 import { readHtmlRenderContentHeight } from "@cheche/shared/htmlRender";
 
+import { isNodeOfAnyWindow } from "../../lib/ownerWindow";
 import { isInSideChatPane } from "../../lib/sideChatPane";
 import { registerCommands } from "../../shortcuts/dispatcher";
 import {
@@ -127,10 +128,10 @@ export function attachTimelineViewport(
     if (
       direction === null ||
       consumed ||
-      !(event.target instanceof Node) ||
+      !isNodeOfAnyWindow(event.target) ||
       (!scrollNode.contains(event.target) &&
         ((event.target !== doc.body && event.target !== doc.documentElement) ||
-          isInSideChatPane(scrollNode))) ||
+          (doc === document && isInSideChatPane(scrollNode)))) ||
       event.isComposing ||
       event.altKey ||
       event.ctrlKey ||
@@ -156,7 +157,10 @@ export function attachTimelineViewport(
   // the reader's: the browser clamps scrollTop when content briefly shrinks.
   const frameHasInput = () =>
     scrollNode.querySelector("iframe:hover") !== null ||
-    (doc.activeElement instanceof HTMLIFrameElement && scrollNode.contains(doc.activeElement));
+    (doc.activeElement !== null &&
+      (doc.activeElement instanceof HTMLIFrameElement ||
+        doc.activeElement instanceof view.HTMLIFrameElement) &&
+      scrollNode.contains(doc.activeElement));
   const handleScroll = () => {
     if (
       scrolledUp({

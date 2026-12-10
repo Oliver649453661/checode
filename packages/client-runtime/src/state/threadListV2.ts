@@ -1,9 +1,10 @@
 // @effect-diagnostics globalDate:off -- list rows read the wall clock for labels and snooze menus.
 import {
-  threadGroupRows,
-  groupRowsEqual,
-  type ThreadGroupRow,
   adjacentGroupMembers,
+  groupRowsEqual,
+  placePinnedGroups,
+  threadGroupRows,
+  type ThreadGroupRow,
 } from "./threadGroups.ts";
 import type { EnvironmentId, ProjectId, ScopedProjectRef } from "@cheche/contracts";
 import type { SnoozePresetSetting } from "@cheche/contracts/settings";
@@ -44,6 +45,7 @@ import {
   resolveThreadActivityTimestamp,
   sortActiveThreadsByOrderKey,
   sortPinnedThreadsByOrderKey,
+  toSortableTimestamp,
 } from "./threadSort.ts";
 import {
   hasUnseenCompletion,
@@ -83,8 +85,8 @@ export function relativeTime(
 ): string {
   const underAMinute = () =>
     resolve(msg({ context: "compact elapsed time, under one minute" })`<1m`);
-  const timestamp = Date.parse(input);
-  if (Number.isNaN(timestamp)) {
+  const timestamp = toSortableTimestamp(input);
+  if (timestamp === null) {
     return underAMinute();
   }
 
@@ -302,9 +304,9 @@ function resolveThreadListV2WokeAt(
   // Older servers cannot persist an acknowledgement.
   if (thread.lastVisitedAt === undefined || thread.settledOverride === "settled") return null;
   const wokeAt = threadWokeAt(thread, options);
-  const wokeAtMs = Date.parse(wokeAt ?? "");
-  const lastVisitedAtMs = Date.parse(thread.lastVisitedAt ?? "");
-  return !Number.isNaN(wokeAtMs) && (Number.isNaN(lastVisitedAtMs) || lastVisitedAtMs < wokeAtMs)
+  const wokeAtMs = toSortableTimestamp(wokeAt ?? undefined);
+  const lastVisitedAtMs = toSortableTimestamp(thread.lastVisitedAt ?? undefined);
+  return wokeAtMs !== null && (lastVisitedAtMs === null || lastVisitedAtMs < wokeAtMs)
     ? wokeAt
     : null;
 }
@@ -327,7 +329,9 @@ export function getThreadListV2OrderedSection(input: {
   const visible = filterVisibleThreadListThreads(input.threads, {
     delegatedUnderParent: input.delegatedUnderParent,
   });
-  const threads = visible.filter((thread) => {
+  const pinned: EnvironmentThreadShell[] = [];
+  const active: EnvironmentThreadShell[] = [];
+  for (const thread of visible) {
     const snoozed =
       (input.snoozeEnvironmentIds?.has(thread.environmentId) ?? true) &&
       effectiveSnoozed(thread, { now: input.now });
@@ -335,11 +339,16 @@ export function getThreadListV2OrderedSection(input: {
       (input.settlementEnvironmentIds?.has(thread.environmentId) ?? true) &&
       thread.settledOverride === "settled" &&
       queuedThreadKeys?.has(`${thread.environmentId}:${thread.id}`) !== true;
-    return (
-      resolveThreadListSection({ snoozed, settled, pinned: thread.pinnedAt != null }) ===
-      input.section
-    );
-  });
+    const section = resolveThreadListSection({
+      snoozed,
+      settled,
+      pinned: thread.pinnedAt != null,
+    });
+    if (section === "pinned") pinned.push(thread);
+    else if (section === "active") active.push(thread);
+  }
+  placePinnedGroups(pinned, active);
+  const threads = input.section === "pinned" ? pinned : active;
   const ordered =
     input.section === "pinned"
       ? sortPinnedThreadsByOrderKey(threads)
@@ -918,7 +927,7 @@ export function buildThreadListV2Items(input: {
         thread,
         variant: slim.has(thread) ? "slim" : "card",
         snoozed: snoozedThreads.has(thread),
-        pinned: pinnedThreads.has(thread),
+        pinned: pinnedThreads.has(thread) && thread.pinnedAt != null,
         wokeAt: slim.has(thread) ? null : resolveThreadListV2WokeAt(thread, { now }),
         isLast: index === results.length - 1,
       })),

@@ -552,6 +552,7 @@ export function deriveThreadSubagentsOverview(input: {
     shellsById.set(shell.id, shell);
     if (
       isHidden(shell.id) ||
+      rolledBackOnlyChildThreadIds.has(shell.id) ||
       shell.lineage.relationshipToParent !== "subagent" ||
       shell.lineage.sideChat === true
     ) {
@@ -605,15 +606,29 @@ export function deriveThreadSubagentsOverview(input: {
     deriveWorkflowGroups(runtimeSubagents, resolve).map((group) => [group.workflow.id, group]),
   );
 
+  const workflowMembersById = new Map<string, ReturnType<typeof workflowMembers>>();
+  const membersOf = (group: SubagentWorkflowGroup) => {
+    let members = workflowMembersById.get(group.workflow.id);
+    if (members === undefined) {
+      members = workflowMembers(group);
+      workflowMembersById.set(group.workflow.id, members);
+    }
+    return members;
+  };
+
   const workflowMemberThreadIds = new Set<ThreadId>();
   for (const group of workflowGroupsById.values()) {
-    for (const member of workflowMembers(group)) {
+    for (const member of membersOf(group)) {
       if (member.childThreadId !== null)
         workflowMemberThreadIds.add(member.childThreadId as ThreadId);
     }
   }
 
-  const visited = new Set<ThreadId>([input.currentThreadId, ...workflowMemberThreadIds]);
+  const visited = new Set<ThreadId>([
+    input.currentThreadId,
+    ...workflowMemberThreadIds,
+    ...rolledBackOnlyChildThreadIds,
+  ]);
 
   const buildNode = (params: {
     readonly key: string;
@@ -785,11 +800,15 @@ export function deriveThreadSubagentsOverview(input: {
     workflowMemberDescendants.set(memberThreadId, flattenOverviewNodes(memberChildNodes));
   }
 
+  const activeWorkflowMemberStatusCache = new Map<string, OrchestrationV2TurnItemStatus | null>();
   const activeWorkflowMemberStatus = (
     group: SubagentWorkflowGroup,
   ): OrchestrationV2TurnItemStatus | null => {
+    const id = group.workflow.id;
+    const cached = activeWorkflowMemberStatusCache.get(id);
+    if (cached !== undefined) return cached;
     let best: OrchestrationV2TurnItemStatus | null = null;
-    for (const member of workflowMembers(group)) {
+    for (const member of membersOf(group)) {
       if (member.childThreadId === null) continue;
       const shell = shellsById.get(member.childThreadId as ThreadId);
       if (shell === undefined || !isSubagentShellActive(shell)) continue;
@@ -798,6 +817,7 @@ export function deriveThreadSubagentsOverview(input: {
         best = status;
       }
     }
+    activeWorkflowMemberStatusCache.set(id, best);
     return best;
   };
 
@@ -806,7 +826,7 @@ export function deriveThreadSubagentsOverview(input: {
     if (workflowGroup === null || node.row.subtreeActive) return node;
     const memberActive =
       activeWorkflowMemberStatus(workflowGroup) !== null ||
-      workflowMembers(workflowGroup).some(
+      membersOf(workflowGroup).some(
         (member) =>
           member.childThreadId !== null &&
           workflowMemberDescendants

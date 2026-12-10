@@ -339,4 +339,12 @@ it("preselects only a unique checkout of the same repository on the chosen host"
   expect(
     preferredWorktreeProject(source, [{ ...copy, repositoryIdentity: null }], target),
   ).toBeUndefined();
+
+  // Subfolder checkouts must not silently redirect to a repository root on another host.
+  const subfolderSource = makeProject("sub", "/source/apps/web", {
+    repositoryIdentity: { ...repositoryIdentity, rootPath: "/source" },
+  });
+  expect(
+    preferredWorktreeProject(subfolderSource, [subfolderSource, copy], target),
+  ).toBeUndefined();
 });

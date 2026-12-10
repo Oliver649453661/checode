@@ -171,14 +171,26 @@ export const make = Effect.gen(function* () {
   );
 
   const start = Effect.fn("IdleCompactionService.start")(function* () {
-    // Keyed by thread: a newer completed run replaces the waiting timer.
+    // Keyed by thread: a newer completed run replaces the waiting timer, while a late update
+    // for an earlier run is ignored so it never interrupts a newer run's timer or wastes reads.
     const timers = yield* FiberMap.make<ThreadId>();
+    const highestOrdinalByThread = new Map<ThreadId, number>();
     yield* forkParked(
-      Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
-        event.type === "run.updated" && event.payload.status === "completed"
-          ? FiberMap.run(timers, event.threadId, compactWhenDue(event.threadId, event.payload))
-          : Effect.void,
-      ),
+      Stream.runForEach(orchestrator.streamDomainEvents, (event) => {
+        if (event.type !== "run.updated" || event.payload.status !== "completed") {
+          return Effect.void;
+        }
+        const highest = highestOrdinalByThread.get(event.threadId);
+        if (highest !== undefined && event.payload.ordinal < highest) {
+          return Effect.void;
+        }
+        if (highestOrdinalByThread.size >= 4096 && !highestOrdinalByThread.has(event.threadId)) {
+          const oldest = highestOrdinalByThread.keys().next().value;
+          if (oldest !== undefined) highestOrdinalByThread.delete(oldest);
+        }
+        highestOrdinalByThread.set(event.threadId, event.payload.ordinal);
+        return FiberMap.run(timers, event.threadId, compactWhenDue(event.threadId, event.payload));
+      }),
     );
   });
   return { start };

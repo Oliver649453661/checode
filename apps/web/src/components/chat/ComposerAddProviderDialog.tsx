@@ -12,7 +12,7 @@ export function ComposerAddProviderDialog(props: {
     <AddProviderInstanceDialog
       open
       environmentId={props.environmentId}
-      environmentLabel={environment?.label ?? ""}
+      environmentLabel={environment?.label || props.environmentId}
       onOpenChange={(open) => {
         if (!open) props.onClose();
       }}

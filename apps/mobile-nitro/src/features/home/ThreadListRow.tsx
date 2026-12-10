@@ -132,6 +132,7 @@ const SIDEBAR_OUTLINE_CONTAINER_LAYOUT = {
   paddingLeft: SIDEBAR_CARD_CONTAINER_LAYOUT.paddingLeft + OUTLINE_INDENT,
 };
 const OUTLINE_HEADING_LAYOUT = { marginLeft: -OUTLINE_INDENT, marginBottom: 8 } as const;
+const OUTLINE_HEADING_SELECTION_LAYOUT = { marginBottom: 8 } as const;
 // apps/mobile pads slim rows and shelf headers there by 0.75 rem, which is 10.5 pt.
 const SIDEBAR_SLIM_CONTAINER_LAYOUT = {
   ...SLIM_CONTAINER_LAYOUT,
@@ -1447,9 +1448,13 @@ function ThreadListRowView(props: ThreadRowData) {
     firstIssue !== undefined &&
     !context.rowLayout.hidden.some((token) => token.id === "issues");
   const cardLayout = outline
-    ? sidebarPane
-      ? SIDEBAR_OUTLINE_CONTAINER_LAYOUT
-      : OUTLINE_CONTAINER_LAYOUT
+    ? selectionMode
+      ? sidebarPane
+        ? SIDEBAR_CARD_CONTAINER_LAYOUT
+        : CARD_CONTAINER_LAYOUT
+      : sidebarPane
+        ? SIDEBAR_OUTLINE_CONTAINER_LAYOUT
+        : OUTLINE_CONTAINER_LAYOUT
     : variant === "card"
       ? sidebarPane
         ? SIDEBAR_CARD_CONTAINER_LAYOUT
@@ -1464,7 +1469,7 @@ function ThreadListRowView(props: ThreadRowData) {
             fontWeight="medium"
             color={tone.muted}
             numberOfLines={1}
-            layout={OUTLINE_HEADING_LAYOUT}
+            layout={selectionMode ? OUTLINE_HEADING_SELECTION_LAYOUT : OUTLINE_HEADING_LAYOUT}
           >
             {outline.heading}
           </Text>
@@ -1608,7 +1613,7 @@ function ThreadListRowView(props: ThreadRowData) {
   const rowContent = (
     <>
       {bodyWithSelection}
-      {variant === "card" && item.showTrailingDivider && !sidebarPane ? (
+      {(variant === "card" || outline !== undefined) && item.showTrailingDivider && !sidebarPane ? (
         <View layout={DIVIDER_LAYOUT} style={rowStyles.dividerBg} />
       ) : null}
     </>

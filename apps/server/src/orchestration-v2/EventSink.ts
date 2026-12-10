@@ -699,16 +699,25 @@ const layerBase: Layer.Layer<
     });
 
     // Appends the events only if the stored payload still matches, in one transaction.
-    const writeIfStoredPayloadMatches = <E>(
+    const writeIfStoredPayloadMatches = <E, E2 = never>(
       readStoredPayload: Effect.Effect<ReadonlyArray<{ readonly payload_json: string }>, E>,
       expectedJson: string,
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      canonicalizeStored?: (storedJson: string) => Effect.Effect<string, E2>,
     ) =>
       commitThenPublish(
         projectedThreadIds(events),
         Effect.gen(function* () {
           const rows = yield* readStoredPayload;
-          if (rows[0]?.payload_json !== expectedJson) {
+          const storedJson = rows[0]?.payload_json;
+          let matches = storedJson === expectedJson;
+          if (!matches && storedJson !== undefined && canonicalizeStored !== undefined) {
+            matches =
+              (yield* canonicalizeStored(storedJson).pipe(
+                Effect.orElseSucceed(() => undefined),
+              )) === expectedJson;
+          }
+          if (!matches) {
             return {
               committed: false as const,
               storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
@@ -743,6 +752,11 @@ const layerBase: Layer.Layer<
         `,
         expectedJson,
         input.events,
+        // Rows written with omitted optional fields gain decoding defaults on read; compare canonicalized.
+        (storedJson) =>
+          ProjectionStore.decodeProviderThreadPayload(storedJson).pipe(
+            Effect.flatMap(ProjectionStore.encodeProviderThreadPayload),
+          ),
       );
     });
 

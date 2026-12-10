@@ -158,6 +158,7 @@ export class DesktopWindow extends Context.Service<
     /** Lets the app's next `window.open("about:blank", name)` become a thread pop-out window. */
     readonly allowThreadPopout: (name: string) => Effect.Effect<void>;
     readonly revealThreadPopout: (name: string) => Effect.Effect<void>;
+    readonly isThreadPopout?: (window: Electron.BrowserWindow) => boolean;
     readonly runMainContentsCommand: (command: MainWindowContentsCommand) => Effect.Effect<void>;
     readonly syncAppearance: Effect.Effect<void>;
     readonly syncWindowsTray: Effect.Effect<void>;
@@ -492,7 +493,9 @@ export const make = Effect.gen(function* () {
     );
     if (environment.platform === "darwin") syncMacosWindowButtons(window);
     for (const popout of threadPopouts.values()) {
-      popout.webContents.setZoomLevel(webContents.getZoomLevel());
+      if (!popout.isDestroyed() && !popout.webContents.isDestroyed()) {
+        popout.webContents.setZoomLevel(webContents.getZoomLevel());
+      }
     }
     // App zoom propagates to guests; restore each preview's own zoom.
     yield* previewManager.reapplyZoom();
@@ -575,6 +578,7 @@ export const make = Effect.gen(function* () {
     }
 
     pendingMainReveals.set(window, Effect.void);
+    holdBackgroundThrottlingOff(window.webContents, "initial-reveal", true);
     yield* rendererHistory.register(window.webContents, { surface: "main" });
     if (environment.platform === "darwin") {
       window.setAutoHideCursor(false);
@@ -904,7 +908,6 @@ export const make = Effect.gen(function* () {
 
     let firstRevealComplete = false;
     let pendingQuitConcealed = false;
-    let quitHoldActive = false;
     let hideNotified = false;
     const notifyHiddenOnce = () => {
       if (hideNotified) return;
@@ -928,14 +931,16 @@ export const make = Effect.gen(function* () {
         ),
       notify: (hint) => {
         if (window.isDestroyed()) return;
-        quitHoldActive = hint.state === "down";
-        window.webContents.setBackgroundThrottling(!quitHoldActive && firstRevealComplete);
+        holdBackgroundThrottlingOff(window.webContents, "quit-shortcut", hint.state === "down");
         window.webContents.send(QUIT_SHORTCUT_CHANNEL, hint);
       },
       // Hold focus until shortcut release so remaining repeats cannot reach the next app.
       concealWindow: () => {
         pendingQuitConcealed = true;
         concealPendingQuitWindow(window);
+        for (const popout of threadPopouts.values()) {
+          concealPendingQuitWindow(popout);
+        }
         notifyHiddenOnce();
       },
       quit: () => {
@@ -951,6 +956,9 @@ export const make = Effect.gen(function* () {
       popout.webContents.setWindowOpenHandler(openWebLink);
       // A focused pop-out must not let the quit shortcut skip its confirmation.
       popout.webContents.on("before-input-event", quitShortcutHandler);
+      popout.on("blur", () => {
+        quitShortcutHandler.cancel();
+      });
       // The document must stay the empty one the app draws into.
       popout.webContents.on("will-navigate", (event, url) => {
         event.preventDefault();
@@ -959,7 +967,9 @@ export const make = Effect.gen(function* () {
         }
       });
       popout.once("closed", () => {
-        threadPopouts.delete(frameName);
+        if (threadPopouts.get(frameName) === popout) {
+          threadPopouts.delete(frameName);
+        }
         if (threadPopouts.size === 0 && !window.isDestroyed()) {
           holdBackgroundThrottlingOff(window.webContents, "thread-popouts", false);
         }
@@ -967,7 +977,15 @@ export const make = Effect.gen(function* () {
     });
     // A pop-out is empty once the page that draws it reloads, crashes or closes.
     const closeThreadPopouts = () => {
-      for (const popout of threadPopouts.values()) popout.destroy();
+      allowedThreadPopoutNames.clear();
+      const popouts = [...threadPopouts.values()];
+      threadPopouts.clear();
+      for (const popout of popouts) {
+        if (!popout.isDestroyed()) popout.destroy();
+      }
+      if (!window.isDestroyed()) {
+        holdBackgroundThrottlingOff(window.webContents, "thread-popouts", false);
+      }
     };
     // A committed load replaces the page. A link that `will-navigate` cancels does not.
     window.webContents.on("did-navigate", closeThreadPopouts);
@@ -1030,8 +1048,8 @@ export const make = Effect.gen(function* () {
     window.on("show", () => {
       pendingQuitConcealed = false;
       hideNotified = false;
-      if (!window.isDestroyed() && firstRevealComplete && !quitHoldActive) {
-        window.webContents.setBackgroundThrottling(true);
+      if (!window.isDestroyed()) {
+        holdBackgroundThrottlingOff(window.webContents, "initial-reveal", !firstRevealComplete);
       }
     });
     window.on("hide", () => {
@@ -1208,7 +1226,7 @@ export const make = Effect.gen(function* () {
         return;
       firstRevealComplete = true;
       pendingMainReveals.delete(window);
-      window.webContents.setBackgroundThrottling(!quitHoldActive);
+      holdBackgroundThrottlingOff(window.webContents, "initial-reveal", false);
       if (persistedSettings.mainWindowMaximized) window.maximize();
       yield* electronWindow.reveal(window);
       yield* dismissConnectingSplash;
@@ -1468,6 +1486,12 @@ export const make = Effect.gen(function* () {
       const popout = threadPopouts.get(name);
       if (popout && !popout.isDestroyed()) yield* electronWindow.reveal(popout);
     }),
+    isThreadPopout: (candidate) => {
+      for (const popout of threadPopouts.values()) {
+        if (popout === candidate) return true;
+      }
+      return false;
+    },
     runMainContentsCommand: Effect.fn("desktop.window.runMainContentsCommand")(function* (command) {
       yield* Effect.annotateCurrentSpan({ command });
       // A focused OAuth popup must not receive the app's Reload command.

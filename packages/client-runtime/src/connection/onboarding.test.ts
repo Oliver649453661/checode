@@ -7,6 +7,7 @@ import {
 } from "@cheche/contracts";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -738,6 +739,11 @@ describe("pairing directly over Cheche Connect", () => {
     readonly sessionKeyPairing?: boolean;
     /** The route the live session uses; Cheche Connect unless set. */
     readonly activeTarget?: ConnectionTarget;
+    readonly failDpopProof?: boolean;
+    readonly descriptorGate?: {
+      readonly reached: () => void;
+      readonly release: Promise<void>;
+    };
   }) =>
     Effect.gen(function* () {
       const entries = yield* SubscriptionRef.make<
@@ -782,9 +788,13 @@ describe("pairing directly over Cheche Connect", () => {
           typeof text === "string" && text.startsWith("{") ? JSON.parse(text) : undefined;
         options.calls.push({ url, body });
         if (url.endsWith("/.well-known/che/environment")) {
-          return Promise.resolve(
-            Response.json(descriptor(options.answersAs ?? "environment-paired", true)),
+          const response = Response.json(
+            descriptor(options.answersAs ?? "environment-paired", true),
           );
+          const gate = options.descriptorGate;
+          if (gate === undefined) return Promise.resolve(response);
+          gate.reached();
+          return gate.release.then(() => response);
         }
         if (url.endsWith("/api/auth/pairing-token")) {
           return Promise.resolve(
@@ -799,11 +809,12 @@ describe("pairing directly over Cheche Connect", () => {
           return Promise.resolve(Response.json({ revoked: true }));
         }
         if (url.endsWith("/oauth/token")) {
+          const dpop = new Headers(init.headers).has("dpop");
           return Promise.resolve(
             Response.json({
-              access_token: "direct-token",
+              access_token: dpop ? "direct-token" : "bearer-fallback-token",
               issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
-              token_type: "DPoP",
+              token_type: dpop ? "DPoP" : "Bearer",
               expires_in: 3600,
               scope: AuthStandardClientScopes.join(" "),
             }),
@@ -843,7 +854,16 @@ describe("pairing directly over Cheche Connect", () => {
             ManagedRelay.ManagedRelayDpopSigner,
             ManagedRelay.ManagedRelayDpopSigner.of({
               thumbprint: Effect.succeed("device-key"),
-              createProof: (proof) => Effect.succeed(`proof:${proof.url}`),
+              createProof: (proof) =>
+                options.failDpopProof === true
+                  ? Effect.fail(
+                      new ManagedRelay.ManagedRelayDpopProofCreationError({
+                        method: proof.method,
+                        url: proof.url,
+                        cause: new Error("signer failed"),
+                      }),
+                    )
+                  : Effect.succeed(`proof:${proof.url}`),
             }),
           ),
         ),
@@ -919,6 +939,60 @@ describe("pairing directly over Cheche Connect", () => {
 
       expect(error.message).toContain("Update CheCode");
       expect(calls).toEqual([]);
+      expect(registered).toEqual([]);
+    }),
+  );
+
+  it.effect("revokes the minted code when pairing falls back to a non-DPoP credential", () =>
+    Effect.gen(function* () {
+      const calls: Array<{ readonly url: string; readonly body: unknown }> = [];
+      const registered: Array<ConnectionRegistration> = [];
+      const error = yield* run({ calls, registered, failDpopProof: true }).pipe(Effect.flip);
+
+      expect(error.message).toContain("could not sign");
+      expect(calls.map((call) => call.url)).toEqual([
+        "https://tunnel.example.test/api/auth/pairing-token",
+        "http://192.168.1.10:3773/.well-known/che/environment",
+        "http://192.168.1.10:3773/oauth/token",
+        "https://tunnel.example.test/api/auth/pairing-links/revoke",
+      ]);
+      expect(calls[3]?.body).toEqual({ id: "link-1" });
+      expect(registered).toEqual([]);
+    }),
+  );
+
+  it.effect("revokes the unspent code when direct pairing is interrupted mid-flight", () =>
+    Effect.gen(function* () {
+      const calls: Array<{ readonly url: string; readonly body: unknown }> = [];
+      const registered: Array<ConnectionRegistration> = [];
+      let markReached!: () => void;
+      const reached = new Promise<void>((resolve) => {
+        markReached = resolve;
+      });
+      let releaseFetch!: () => void;
+      const release = new Promise<void>((resolve) => {
+        releaseFetch = resolve;
+      });
+      const fiber = yield* Effect.forkChild(
+        run({
+          calls,
+          registered,
+          descriptorGate: {
+            reached: markReached,
+            release,
+          },
+        }),
+      );
+      yield* Effect.promise(() => reached);
+      yield* Fiber.interrupt(fiber);
+      releaseFetch();
+
+      expect(calls.map((call) => call.url)).toEqual([
+        "https://tunnel.example.test/api/auth/pairing-token",
+        "http://192.168.1.10:3773/.well-known/che/environment",
+        "https://tunnel.example.test/api/auth/pairing-links/revoke",
+      ]);
+      expect(calls[2]?.body).toEqual({ id: "link-1" });
       expect(registered).toEqual([]);
     }),
   );

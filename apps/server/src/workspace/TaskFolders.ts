@@ -22,7 +22,11 @@ import {
   type WorktreeLayoutCommandKind,
   Che_PROJECT_FILE_NAME,
 } from "@cheche/contracts";
-import { isSameOrInsideProjectPath, isWslSharePath } from "@cheche/shared/path";
+import {
+  isSameOrInsideProjectPath,
+  isWslSharePath,
+  normalizeProjectPathForComparison,
+} from "@cheche/shared/path";
 import { resolveProjectSettings } from "@cheche/shared/projectSettings";
 import { flattenTemporaryWorktreeBranchName, isTemporaryWorktreeBranch } from "@cheche/shared/git";
 import * as HostProcess from "@cheche/shared/HostProcess";
@@ -1669,8 +1673,19 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const target = path.resolve(input.cwd, input.path);
     const found = yield* store.findContaining(target);
+    const targetVariants = found === null ? [] : yield* withRealPath(target);
+    const targetKeys = new Set(targetVariants.map(normalizeProjectPathForComparison));
+    const matchesTarget = (candidate: string) =>
+      withRealPath(candidate).pipe(
+        Effect.map((variants) =>
+          variants.some((variant) => targetKeys.has(normalizeProjectPathForComparison(variant))),
+        ),
+      );
     const taskFolder =
-      found !== null && (target === found.root || target === found.projectPath) ? found : null;
+      found !== null &&
+      ((yield* matchesTarget(found.root)) || (yield* matchesTarget(found.projectPath)))
+        ? found
+        : null;
     // A project added through a symbolic link into the worktree only matches once resolved.
     const removedPaths = (yield* Effect.forEach(
       taskFolder === null

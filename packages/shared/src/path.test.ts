@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  isSameOrInsideProjectPath,
+  normalizeProjectPathForComparison,
   workspaceRelativeFilePath,
   newProjectFolderName,
   resolvePastedPath,
@@ -74,5 +76,21 @@ describe("workspaceRelativeFilePath", () => {
     ["\\\\SERVER\\Share\\Repo\\src\\main.ts", "\\\\server\\share\\repo", "src/main.ts"],
   ])("relates %s to %s", (path, workspaceRoot, relativePath) => {
     expect(workspaceRelativeFilePath(path, workspaceRoot)).toBe(relativePath);
+  });
+});
+
+describe("isSameOrInsideProjectPath", () => {
+  it("rejects empty or whitespace roots and normalizes WSL share slashes", () => {
+    expect(isSameOrInsideProjectPath("", "/repo")).toBe(false);
+    expect(isSameOrInsideProjectPath("   ", "/repo")).toBe(false);
+    expect(isSameOrInsideProjectPath("/repo", "")).toBe(false);
+    expect(
+      isSameOrInsideProjectPath("//wsl.localhost/Ubuntu/wt", "\\\\wsl.localhost\\Ubuntu\\wt\\sub"),
+    ).toBe(true);
+    expect(normalizeProjectPathForComparison("//wsl.localhost/Ubuntu/wt/")).toBe(
+      normalizeProjectPathForComparison("\\\\wsl.localhost\\UBUNTU\\wt"),
+    );
+    expect(isSameOrInsideProjectPath("D:\\Worktrees\\wt", "d:/worktrees/wt-2")).toBe(false);
+    expect(isSameOrInsideProjectPath("D:\\Worktrees\\wt", "d:/worktrees/wt/nested")).toBe(true);
   });
 });

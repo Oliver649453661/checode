@@ -3,9 +3,14 @@ import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { FetchHttpClient, HttpBody, HttpClient } from "effect/http";
 import { base64UrlEncode, timingSafeEqualBase64Url } from "../auth/utils.ts";
-import { CommandId, MessageId, ModelSelection, RunId, ThreadId } from "@cheche/contracts";
 import {
+  CommandId,
+  MessageId,
+  ModelSelection,
+  RunId,
   TelegramBotError,
+  ThreadId,
+  type OrchestrationV2ThreadShell,
   type TelegramBotCommand,
   type TelegramBotResult,
 } from "@cheche/contracts";
@@ -25,6 +30,7 @@ const Delivery = Schema.Struct({
   update: Schema.Number,
   sent: Schema.Number,
   notified: Schema.Boolean,
+  notifiedRequestId: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 const RecordSchema = Schema.Struct({
   id: Schema.String,
@@ -156,6 +162,46 @@ export class TelegramBots extends Context.Service<
   }
 >()("che/telegram/TelegramBots") {}
 
+const isBindableThread = (
+  shell: OrchestrationV2ThreadShell | null,
+): shell is OrchestrationV2ThreadShell =>
+  shell !== null &&
+  shell.archivedAt == null &&
+  shell.deletedAt == null &&
+  shell.handoff?.state !== "departing" &&
+  shell.handoff?.state !== "departed" &&
+  !(shell.lineage?.relationshipToParent === "subagent" && shell.creationSource === "provider");
+
+const errorTag = (value: unknown): string | undefined =>
+  typeof value === "object" && value !== null && "_tag" in value && typeof value._tag === "string"
+    ? value._tag
+    : undefined;
+
+const isThreadMissingError = (error: unknown): boolean => {
+  const tag = errorTag(error);
+  if (
+    tag === "ThreadManagementThreadNotFoundError" ||
+    tag === "ProjectionStoreThreadNotFoundError" ||
+    tag === "OrchestratorThreadNotFoundError"
+  ) {
+    return true;
+  }
+  if (typeof error === "object" && error !== null && "cause" in error && error.cause !== error) {
+    return isThreadMissingError(error.cause);
+  }
+  return false;
+};
+
+const isTransientSendError = (error: unknown): boolean => {
+  if (isThreadMissingError(error)) return false;
+  const tag = errorTag(error);
+  return (
+    tag === "OrchestratorProjectionError" ||
+    tag === "OrchestratorEventStoreError" ||
+    tag === "ThreadManagementProjectionLoadError"
+  );
+};
+
 export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramRequest) {
   const random = yield* SecureRandom.SecureRandom;
   const digester = yield* Digest.Digest;
@@ -181,11 +227,16 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
       }),
     ),
   );
-  const save = (transform: (before: ReadonlyArray<Bot>) => ReadonlyArray<Bot>) =>
+  const save = (
+    transform: (
+      before: ReadonlyArray<Bot>,
+    ) => Effect.Effect<ReadonlyArray<Bot>, TelegramBotError> | ReadonlyArray<Bot>,
+  ) =>
     disk.withPermits(1)(
       Effect.gen(function* () {
         if (!readable) return yield* fail("Stored Telegram bot bindings are unavailable.");
-        const next = transform(entries);
+        const candidate = transform(entries);
+        const next = Effect.isEffect(candidate) ? yield* candidate : candidate;
         yield* secrets
           .set(stateName, new TextEncoder().encode(encodeRecords(next)))
           .pipe(Effect.mapError(() => fail("Could not save Telegram bot bindings.")));
@@ -219,22 +270,29 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
     }
     if (m && text && m.chat.id === bot.chat) {
       if (text === "/unlink") {
-        yield* change(bot, (b) => ({ ...b, chat: null, jobs: [], codeHash: "", cursor }));
+        yield* change(bot, (b) => ({
+          ...b,
+          chat: null,
+          jobs: [],
+          codeHash: "",
+          expires: 0,
+          cursor,
+        }));
         yield* send(bot, m.chat.id, "Disconnected. Pair again from CheCode settings.");
         return;
       }
-      if (text === "/status" || text === "/start") {
+      if (text === "/status" || text === "/start" || text.startsWith("/start ")) {
         const shell = yield* threads.getThreadShell(bot.thread);
         yield* send(
           bot,
           m.chat.id,
-          shell
+          isBindableThread(shell)
             ? shell.title + " · " + (bot.model?.model ?? shell.modelSelection?.model ?? "CheCode")
             : "The bound thread is unavailable.",
         );
       } else {
         const shell = yield* threads.getThreadShell(bot.thread);
-        if (!shell || shell.archivedAt !== null) {
+        if (!isBindableThread(shell)) {
           yield* send(
             bot,
             m.chat.id,
@@ -242,24 +300,45 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
           );
         } else {
           const key = "telegram:" + bot.id + ":" + bot.generation + ":" + update.update_id;
-          const sent = yield* threads.sendToThread({
-            threadId: bot.thread,
-            projectId: shell.projectId,
-            commandId: CommandId.make(key),
-            messageId: MessageId.make(key),
-            text,
-            attachments: [],
-            mode: "queue",
-            createdBy: "user",
-            creationSource: "server",
-            ...(bot.model ? { modelSelection: bot.model } : {}),
-          });
+          const sendResult = yield* threads
+            .sendToThread({
+              threadId: bot.thread,
+              projectId: shell.projectId,
+              commandId: CommandId.make(key),
+              messageId: MessageId.make(key),
+              text,
+              attachments: [],
+              mode: "queue",
+              createdBy: "user",
+              creationSource: "mobile",
+              ...(bot.model ? { modelSelection: bot.model } : {}),
+            })
+            .pipe(Effect.result);
+          if (sendResult._tag === "Failure") {
+            if (isTransientSendError(sendResult.failure)) {
+              return yield* sendResult.failure;
+            }
+            yield* send(
+              bot,
+              m.chat.id,
+              "Could not send your message to the bound thread. Check the thread in CheCode.",
+            );
+            yield* change(bot, (b) => ({ ...b, cursor }));
+            return;
+          }
+          const sent = sendResult.success;
           yield* change(bot, (b) => ({
             ...b,
             cursor,
             jobs: [
               ...b.jobs,
-              { run: sent.run.id, update: update.update_id, sent: 0, notified: false },
+              {
+                run: sent.run.id,
+                update: update.update_id,
+                sent: 0,
+                notified: false,
+                notifiedRequestId: null,
+              },
             ],
           }));
           return;
@@ -271,8 +350,14 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
   const deliver = Effect.fn("TelegramBots.deliver")(function* (bot: Bot) {
     const job = bot.jobs[0];
     if (!job || bot.chat === null) return yield* Effect.sleep("2 seconds");
-    const records = yield* threads.getThreadRecords(bot.thread, ["runs"], { runIds: [job.run] });
-    const run = records.runs.find((r) => r.id === job.run);
+    const runsResult = yield* threads
+      .getThreadRecords(bot.thread, ["runs"], { runIds: [job.run] })
+      .pipe(Effect.result);
+    if (runsResult._tag === "Failure" && !isThreadMissingError(runsResult.failure)) {
+      return yield* runsResult.failure;
+    }
+    const threadMissing = runsResult._tag === "Failure";
+    const run = threadMissing ? undefined : runsResult.success.runs.find((r) => r.id === job.run);
     const stillPaired = () => get(bot.id, bot.generation)?.chat === bot.chat;
     if (!stillPaired()) return;
     if (
@@ -280,34 +365,66 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
       !["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(run.status)
     ) {
       const shell = yield* threads.getThreadShell(bot.thread);
-      if (shell?.pendingRuntimeRequest && !job.notified && stillPaired()) {
+      const requestId = shell?.pendingRuntimeRequest?.id ?? null;
+      const alreadyNotified =
+        requestId !== null &&
+        (job.notifiedRequestId !== undefined ? job.notifiedRequestId === requestId : job.notified);
+      if (requestId !== null && !alreadyNotified && stillPaired()) {
         yield* send(bot, bot.chat, "Your thread needs a response or approval in CheCode.");
         yield* change(bot, (b) => ({
           ...b,
-          jobs: b.jobs.map((j) => (j.update === job.update ? { ...j, notified: true } : j)),
+          jobs: b.jobs.map((j) =>
+            j.update === job.update ? { ...j, notified: true, notifiedRequestId: requestId } : j,
+          ),
+        }));
+      } else if (requestId === null && (job.notified || job.notifiedRequestId != null)) {
+        yield* change(bot, (b) => ({
+          ...b,
+          jobs: b.jobs.map((j) =>
+            j.update === job.update ? { ...j, notified: false, notifiedRequestId: null } : j,
+          ),
         }));
       }
       return yield* Effect.sleep("2 seconds");
     }
-    const { messages } = yield* threads.getThreadRecords(bot.thread, ["messages"], {
-      messageRunIds: [job.run],
-      messageRoles: ["assistant"],
-      recentMessageLimit: 1,
-    });
-    const message = messages.findLast((m) => m.runId === job.run && m.role === "assistant");
+    let messageText = "";
+    if (!threadMissing && run?.status === "completed") {
+      const messagesResult = yield* threads
+        .getThreadRecords(bot.thread, ["messages"], {
+          messageRunIds: [job.run],
+          messageRoles: ["assistant"],
+        })
+        .pipe(Effect.result);
+      if (messagesResult._tag === "Failure" && !isThreadMissingError(messagesResult.failure)) {
+        return yield* messagesResult.failure;
+      }
+      if (messagesResult._tag === "Success") {
+        const message = messagesResult.success.messages.findLast(
+          (m) => m.runId === job.run && m.role === "assistant" && m.text.trim().length > 0,
+        );
+        if (message) messageText = message.text.trimEnd();
+      }
+    }
     const reply =
-      run?.status === "completed" && message?.text
-        ? message.text
+      run?.status === "completed" && messageText.length > 0
+        ? messageText
         : "CheCode: " + (run?.status ?? "thread unavailable");
-    const part = replyChunk(reply, job.sent);
-    if (part && stillPaired()) yield* send(bot, bot.chat, part);
-    const sent = job.sent + part.length;
+    // Skip whitespace-only slices so Telegram never rejects an empty chunk with HTTP 400.
+    let offset = job.sent;
+    while (offset < reply.length) {
+      const part = replyChunk(reply, offset);
+      if (part.length === 0) break;
+      offset += part.length;
+      if (part.trim().length === 0) continue;
+      if (stillPaired()) yield* send(bot, bot.chat, part);
+      break;
+    }
     yield* change(bot, (b) => ({
       ...b,
       jobs:
-        sent >= reply.length
+        offset >= reply.length
           ? b.jobs.filter((j) => j.update !== job.update)
-          : b.jobs.map((j) => (j.update === job.update ? { ...j, sent } : j)),
+          : b.jobs.map((j) => (j.update === job.update ? { ...j, sent: offset } : j)),
     }));
   });
   const launch = Effect.fn("TelegramBots.launch")(function* (id: string, generation: string) {
@@ -362,13 +479,13 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
     if (!readable) return yield* fail("Stored Telegram bot bindings are unavailable.");
     let pairingLink: string | undefined;
     if (command.action === "disconnect") {
-      yield* FiberMap.remove(registry, command.botId);
       yield* save((all) => all.filter((b) => b.id !== command.botId));
+      yield* FiberMap.remove(registry, command.botId);
     } else if (command.action === "pair") {
       const shell = yield* threads
         .getThreadShell(command.threadId)
         .pipe(Effect.mapError(() => fail("Could not read the selected thread.")));
-      if (!shell || shell.archivedAt !== null) return yield* fail("Choose an active thread.");
+      if (!isBindableThread(shell)) return yield* fail("Choose an active thread.");
       const identity = yield* request(command.credential, "getMe", {}).pipe(
         Effect.flatMap(readIdentity),
         Effect.mapError(() => fail("Check the server's Telegram bot credential and connection.")),
@@ -376,25 +493,36 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
       if (!identity.is_bot || !/^[a-zA-Z0-9_]+$/.test(identity.username))
         return yield* fail("Invalid Telegram bot identity.");
       const id = String(identity.id);
-      if (entries.some((b) => b.id === id && b.chat !== null))
-        return yield* fail("Disconnect the paired bot before assigning it to a different thread.");
       const code = base64UrlEncode(yield* random.randomBytes(24).pipe(Effect.orDie));
-      const bot: Bot = {
-        id,
-        username: identity.username,
-        thread: command.threadId,
-        credential: command.credential,
-        model: command.pinModel ? shell.modelSelection : null,
-        generation: base64UrlEncode(yield* random.randomBytes(12).pipe(Effect.orDie)),
-        codeHash: yield* pairingDigest(code).pipe(Effect.provideService(Digest.Digest, digester)),
-        expires: (yield* Clock.currentTimeMillis) + 600_000,
-        chat: null,
-        cursor: entries.find((b) => b.id === id)?.cursor ?? 0,
-        jobs: [],
-      };
-      yield* FiberMap.remove(registry, id);
-      yield* save((all) => [...all.filter((b) => b.id !== id), bot]);
-      yield* launch(id, bot.generation);
+      const generation = base64UrlEncode(yield* random.randomBytes(12).pipe(Effect.orDie));
+      const codeHash = yield* pairingDigest(code).pipe(
+        Effect.provideService(Digest.Digest, digester),
+      );
+      const expires = (yield* Clock.currentTimeMillis) + 600_000;
+      // Check pairing state and snapshot the latest cursor atomically under the disk lock.
+      yield* save((all) => {
+        const existing = all.find((b) => b.id === id);
+        if (existing && existing.chat !== null) {
+          return Effect.fail(
+            fail("Disconnect the paired bot before assigning it to a different thread."),
+          );
+        }
+        const bot: Bot = {
+          id,
+          username: identity.username,
+          thread: command.threadId,
+          credential: command.credential,
+          model: command.pinModel ? shell.modelSelection : null,
+          generation,
+          codeHash,
+          expires,
+          chat: null,
+          cursor: existing?.cursor ?? 0,
+          jobs: [],
+        };
+        return [...all.filter((b) => b.id !== id), bot];
+      });
+      yield* launch(id, generation);
       pairingLink = "https://t.me/" + identity.username + "?start=" + code;
     }
     return {

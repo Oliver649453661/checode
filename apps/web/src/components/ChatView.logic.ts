@@ -212,14 +212,16 @@ export function resolveProactiveSubagentsOfferRevision(input: {
   readonly currentUserActionRevision: number;
 }): number {
   if (
-    input.previousSubagentsKey == null ||
+    input.previousSubagentsKey === undefined ||
     input.panelIsOpen ||
     input.activeSubagentsKey === null ||
     input.nextSubagentsKey === input.previousSubagentsKey
   ) {
     return input.observedUserActionRevision;
   }
-  const previousIds = new Set(input.previousSubagentsKey.split(",").filter((id) => id.length > 0));
+  const previousIds = new Set(
+    (input.previousSubagentsKey ?? "").split(",").filter((id) => id.length > 0),
+  );
   const activeIds = new Set(input.activeSubagentsKey.split(",").filter((id) => id.length > 0));
   const hasNewActiveId = input.nextSubagentsKey
     .split(",")

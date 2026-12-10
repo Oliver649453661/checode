@@ -1,6 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { DesktopSnapShotId } from "@cheche/contracts";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  DesktopSnapShotId,
+  type QuitConfirmationMode,
+} from "@cheche/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -43,8 +47,9 @@ import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
-import { SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
+import { QUIT_SHORTCUT_CHANNEL, SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
+import { holdBackgroundThrottlingOff } from "./backgroundThrottling.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
 import {
   PASSKEY_BRIDGE_ARGUMENT,
@@ -113,6 +118,7 @@ function makeFakeBrowserWindow() {
 
   const window = {
     close: vi.fn(),
+    destroy: vi.fn(),
     focus: vi.fn(),
     getBackgroundColor: vi.fn(() => "#000000"),
     getBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
@@ -144,6 +150,7 @@ function makeFakeBrowserWindow() {
 
   return {
     window: window as unknown as Electron.BrowserWindow,
+    destroy: window.destroy,
     getBounds: window.getBounds,
     getNormalBounds: window.getNormalBounds,
     isDestroyed: window.isDestroyed,
@@ -257,6 +264,7 @@ function layerTest(input: {
   }>;
   readonly primaryPasteEnabled?: boolean;
   readonly previewPasskeyBridgeEnabled?: boolean;
+  readonly confirmQuit?: QuitConfirmationMode;
 }) {
   let desktopSettings = input.desktopSettings ?? DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS;
   const layerDesktopAppSettings = Layer.succeed(DesktopAppSettings.DesktopAppSettings, {
@@ -339,7 +347,14 @@ function layerTest(input: {
           ? layerDesktopEnvironment
           : layerDesktopEnvironmentFor(input.platform),
         layerDesktopAppSettings,
-        layerDesktopClientSettings,
+        input.confirmQuit === undefined
+          ? layerDesktopClientSettings
+          : Layer.mock(DesktopClientSettings.DesktopClientSettings)({
+              get: Effect.succeedSome({
+                ...DEFAULT_CLIENT_SETTINGS,
+                confirmQuit: input.confirmQuit,
+              }),
+            }),
         layerDesktopServerExposure,
         DesktopState.layer,
         layerElectronApp,
@@ -1035,5 +1050,131 @@ describe("DesktopWindow", () => {
           assert.equal(overlay.height, expectedHeight);
         }
       }),
+  );
+
+  it.effect(
+    "keeps background throttling disabled across show and quit-shortcut while thread-popouts or frame-capture holds are active",
+    () =>
+      Effect.gen(function* () {
+        const fakeWindow = makeFakeBrowserWindow();
+        const popout = makeFakeBrowserWindow();
+        const layer = layerTest({
+          window: fakeWindow.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+          confirmQuit: "hold",
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+
+          // Complete initial reveal so only explicit holds can keep throttling off.
+          fakeWindow.windowListeners.get("ready-to-show")?.();
+          yield* Effect.promise(() => Promise.resolve());
+          assert.isTrue(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
+
+          const didCreateWindow = fakeWindow.webContentsListeners.get("did-create-window");
+          if (!didCreateWindow) {
+            return yield* Effect.die("did-create-window listener was not registered");
+          }
+          didCreateWindow(popout.window, { frameName: "che-thread-popout:1" });
+          assert.isTrue(desktopWindow.isThreadPopout?.(popout.window));
+          assert.isFalse(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
+
+          // Showing the main window must not override the active thread-popouts hold.
+          fakeWindow.windowListeners.get("show")?.();
+          assert.isFalse(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
+
+          // Holding and releasing Cmd+Q in the pop-out must not re-enable throttling while the pop-out is open.
+          const popoutBeforeInput = popout.webContentsListeners.get("before-input-event");
+          if (!popoutBeforeInput) {
+            return yield* Effect.die("popout before-input-event listener was not registered");
+          }
+          popoutBeforeInput(
+            { preventDefault: () => {} },
+            {
+              type: "keyDown",
+              isAutoRepeat: false,
+              key: "q",
+              meta: true,
+              control: false,
+              alt: false,
+              shift: false,
+            },
+          );
+          yield* Effect.promise(() => Promise.resolve().then(() => Promise.resolve()));
+          assert.deepEqual(fakeWindow.send.mock.lastCall, [
+            QUIT_SHORTCUT_CHANNEL,
+            { state: "down", mode: "hold" },
+          ]);
+          assert.isFalse(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
+
+          // Blurring the pop-out cancels the quit hold without dropping the thread-popouts hold.
+          popout.windowListeners.get("blur")?.();
+          assert.deepEqual(fakeWindow.send.mock.lastCall, [QUIT_SHORTCUT_CHANNEL, { state: "up" }]);
+          assert.isFalse(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
+
+          // Holding frame-capture keeps throttling off even after the pop-out closes and show fires.
+          holdBackgroundThrottlingOff(fakeWindow.window.webContents, "frame-capture", true);
+          popout.windowListeners.get("closed")?.();
+          assert.isFalse(desktopWindow.isThreadPopout?.(popout.window));
+          assert.isFalse(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
+          fakeWindow.windowListeners.get("show")?.();
+          assert.isFalse(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
+
+          // Releasing the final hold restores background throttling.
+          holdBackgroundThrottlingOff(fakeWindow.window.webContents, "frame-capture", false);
+          assert.isTrue(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("clears pop-out tickets and skips destroyed pop-outs on navigate and zoom", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      const destroyedPopout = makeFakeBrowserWindow();
+      destroyedPopout.isDestroyed.mockReturnValue(true);
+      const livePopout = makeFakeBrowserWindow();
+      const layer = layerTest({
+        window: fakeWindow.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+
+        const didCreateWindow = fakeWindow.webContentsListeners.get("did-create-window");
+        const openHandler = vi.mocked(fakeWindow.window.webContents.setWindowOpenHandler).mock
+          .lastCall?.[0];
+        if (!didCreateWindow || !openHandler) {
+          return yield* Effect.die("popout handlers were not registered");
+        }
+
+        didCreateWindow(destroyedPopout.window, { frameName: "che-thread-popout:1" });
+        didCreateWindow(livePopout.window, { frameName: "che-thread-popout:2" });
+        destroyedPopout.setZoomLevel.mockClear();
+        livePopout.setZoomLevel.mockClear();
+
+        yield* desktopWindow.zoomMain("in");
+        assert.equal(destroyedPopout.setZoomLevel.mock.calls.length, 0);
+        assert.equal(livePopout.setZoomLevel.mock.calls.length, 1);
+
+        yield* desktopWindow.allowThreadPopout("che-thread-popout:3");
+        fakeWindow.webContentsListeners.get("did-navigate")?.();
+
+        assert.equal(destroyedPopout.destroy.mock.calls.length, 0);
+        assert.equal(livePopout.destroy.mock.calls.length, 1);
+        assert.deepEqual(
+          openHandler({
+            url: "about:blank",
+            frameName: "che-thread-popout:3",
+          } as Electron.HandlerDetails),
+          { action: "deny" },
+        );
+      }).pipe(Effect.provide(layer));
+    }),
   );
 });

@@ -5,7 +5,7 @@ import type { CSSProperties } from "react";
 import { cn } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
 import { ControlledOpenContext, renderRetainedPopup } from "~/components/ui/dialog";
-import { usePortalContainer } from "./portal-container";
+import { PortalContainerContext, usePortalContainer } from "./portal-container";
 
 function Sheet<Payload>(props: SheetPrimitive.Root.Props<Payload>) {
   return (
@@ -15,8 +15,16 @@ function Sheet<Payload>(props: SheetPrimitive.Root.Props<Payload>) {
   );
 }
 
-function SheetPortal(props: SheetPrimitive.Portal.Props) {
-  return <SheetPrimitive.Portal container={usePortalContainer()} {...props} />;
+function SheetPortal({ children, container, ...props }: SheetPrimitive.Portal.Props) {
+  const inheritedContainer = usePortalContainer();
+  return (
+    <SheetPrimitive.Portal
+      container={container === undefined ? inheritedContainer : container}
+      {...props}
+    >
+      <PortalContainerContext value={undefined}>{children}</PortalContainerContext>
+    </SheetPrimitive.Portal>
+  );
 }
 
 function SheetBackdrop({ className, ...props }: SheetPrimitive.Backdrop.Props) {

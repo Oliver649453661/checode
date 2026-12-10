@@ -14,6 +14,7 @@ import {
 } from "@cheche/client-runtime/connection";
 import { errorDisplayMessage } from "@cheche/client-runtime/errors";
 import {
+  isAtomCommandInterrupted,
   runAtomCommand,
   squashAtomCommandFailure,
   type AtomCommandResult,
@@ -58,7 +59,7 @@ function failureText(
   result: AtomCommandResult<unknown, unknown>,
   resolve: MessageResolver,
 ): string | null {
-  if (result._tag === "Success") return null;
+  if (result._tag === "Success" || isAtomCommandInterrupted(result)) return null;
   const failure = squashAtomCommandFailure(result);
   return failure instanceof Error
     ? (errorDisplayMessage(failure, resolve) ?? failure.message)
@@ -164,7 +165,7 @@ export function RoutesSection(props: { readonly environmentId: EnvironmentId }) 
                     onPress={pairing === null ? () => pairDirectly(route) : () => undefined}
                     layout={{ padding: 6 }}
                   >
-                    <Text fontSize={15} color={pairing === id ? theme.tertiary : theme.primary}>
+                    <Text fontSize={15} color={pairing !== null ? theme.tertiary : theme.primary}>
                       {pairing === id ? m(msg("Pairing…")) : m(msg("Pair directly"))}
                     </Text>
                   </Pressable>

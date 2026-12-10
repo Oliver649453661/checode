@@ -31,11 +31,13 @@ import * as DesktopManagedPolicy from "../../app/DesktopManagedPolicy.ts";
 import * as DesktopWslEnvironment from "../../wsl/DesktopWslEnvironment.ts";
 import * as ElectronDialog from "../../electron/ElectronDialog.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
+import * as DesktopWindow from "../../window/DesktopWindow.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import {
   getLocalEnvironmentBootstraps,
   installRelayTelemetryEnabled,
+  pasteAsText,
   pickFolder,
   probeRemoteEditors,
   readMedia,
@@ -449,6 +451,55 @@ describe("syncHtmlFullscreen", () => {
       assert.strictEqual(setFullScreen.mock.calls.length, 0);
     }).pipe(Effect.provide(layer));
   });
+});
+
+describe("pasteAsText", () => {
+  it.effect("pastes into the main window or a thread pop-out, but not unrelated popups", () =>
+    Effect.gen(function* () {
+      const mainWindow = {
+        webContents: { id: 1 },
+        isDestroyed: () => false,
+      } as unknown as Electron.BrowserWindow;
+      const popoutWindow = {
+        webContents: { id: 2 },
+        isDestroyed: () => false,
+      } as unknown as Electron.BrowserWindow;
+      const foreignPopup = {
+        webContents: { id: 3 },
+        isDestroyed: () => false,
+      } as unknown as Electron.BrowserWindow;
+      const pasteMain = vi.fn();
+      const pastePopout = vi.fn();
+      const pasteForeign = vi.fn();
+      const layer = Layer.mergeAll(
+        Layer.mock(ElectronWindow.ElectronWindow)({ main: Effect.succeedSome(mainWindow) }),
+        Layer.mock(DesktopWindow.DesktopWindow)({
+          isThreadPopout: (candidate) => candidate === popoutWindow,
+        }),
+      );
+      const fromMainRenderer = { sender: { id: 1 } };
+
+      try {
+        focusedWebContents.mockReturnValue({ isDestroyed: () => false, paste: pasteMain });
+        ownerWindow.mockReturnValue(mainWindow);
+        yield* pasteAsText.handler(undefined, fromMainRenderer).pipe(Effect.provide(layer));
+        assert.strictEqual(pasteMain.mock.calls.length, 1);
+
+        focusedWebContents.mockReturnValue({ isDestroyed: () => false, paste: pastePopout });
+        ownerWindow.mockReturnValue(popoutWindow);
+        yield* pasteAsText.handler(undefined, fromMainRenderer).pipe(Effect.provide(layer));
+        assert.strictEqual(pastePopout.mock.calls.length, 1);
+
+        focusedWebContents.mockReturnValue({ isDestroyed: () => false, paste: pasteForeign });
+        ownerWindow.mockReturnValue(foreignPopup);
+        yield* pasteAsText.handler(undefined, fromMainRenderer).pipe(Effect.provide(layer));
+        assert.strictEqual(pasteForeign.mock.calls.length, 0);
+      } finally {
+        focusedWebContents.mockReset();
+        ownerWindow.mockReset();
+      }
+    }),
+  );
 });
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(

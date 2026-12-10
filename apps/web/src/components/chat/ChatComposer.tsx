@@ -4,6 +4,7 @@ import { useComposerTypingGuard } from "./useComposerTypingGuard";
 import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
 import type { ComposerAttachmentInsertion } from "../composerAttachmentInsertion";
 import { DESKTOP_PASTE_AS_TEXT_EVENT } from "../../lib/desktopPasteAsText";
+import { isElementOfAnyWindow, isNodeOfAnyWindow, useOwnerWindow } from "../../lib/ownerWindow";
 import { BackgroundThreadContext, HiddenThreadContext } from "./backgroundThread";
 import {
   draftRuntimeModeLimitsInstance,
@@ -1277,12 +1278,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isRevertingCheckpointRef.current = isRevertingCheckpoint;
   });
 
+  const ownerWindow = useOwnerWindow();
   const backgroundThread = use(BackgroundThreadContext);
   const hiddenThread = use(HiddenThreadContext);
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- subscribes to keydown, window blur and the desktop paste-as-text event to arm plain-text paste
   useEffect(() => {
     // A background composer listens on its own form, so it never hears the main composer's keys.
-    const target: EventTarget | null = backgroundThread ? composerFormRef.current : window;
+    const target: EventTarget | null = backgroundThread ? composerFormRef.current : ownerWindow;
     if (target === null) return;
     const armPasteAsTextShortcut = () => {
       // Electron's menu action can precede paste; browsers deliver keydown first.
@@ -1290,10 +1292,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     };
     const onKeyDown = (event: Event) => {
       // A thread pop-out's keys are `KeyboardEvent`s of its own window.
-      const formWindow = composerFormRef.current?.ownerDocument.defaultView ?? window;
+      const formWindow =
+        composerFormRef.current?.ownerDocument.defaultView ?? (ownerWindow as typeof window);
       if (
         event instanceof formWindow.KeyboardEvent &&
-        event.target instanceof Node &&
+        isNodeOfAnyWindow(event.target) &&
         composerFormRef.current?.contains(event.target) &&
         isPasteAsTextShortcut(event, isMacPlatform(navigator.platform))
       ) {
@@ -1304,15 +1307,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       pasteAsTextShortcutUntilRef.current = 0;
     };
     const onDesktopPasteAsText = () => {
-      const activeElement = document.activeElement;
+      const activeElement = ownerWindow.document.activeElement;
       const blocksPasteToFocus =
-        activeElement instanceof Element &&
+        isElementOfAnyWindow(activeElement) &&
         activeElement.closest(
           'input, textarea, select, button, a[href], summary, [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"], [role="button"], [role="menuitem"], [role="option"]',
         ) !== null;
       // A background composer takes no paste-to-focus, so it arms only for its own focus.
       if (
-        (activeElement instanceof Node && composerFormRef.current?.contains(activeElement)) ||
+        (isNodeOfAnyWindow(activeElement) && composerFormRef.current?.contains(activeElement)) ||
         (!blocksPasteToFocus && !backgroundThread)
       ) {
         armPasteAsTextShortcut();
@@ -1321,13 +1324,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     target.addEventListener(DESKTOP_PASTE_AS_TEXT_EVENT, onDesktopPasteAsText);
     target.addEventListener("keydown", onKeyDown, true);
     // An arm lasts a second, so a background composer can skip the window blur reset.
-    if (!backgroundThread) window.addEventListener("blur", onBlur);
+    if (!backgroundThread) ownerWindow.addEventListener("blur", onBlur);
     return () => {
       target.removeEventListener(DESKTOP_PASTE_AS_TEXT_EVENT, onDesktopPasteAsText);
       target.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("blur", onBlur);
+      ownerWindow.removeEventListener("blur", onBlur);
     };
-  }, [backgroundThread]);
+  }, [backgroundThread, ownerWindow]);
 
   const composerSendState = deriveComposerSendState({
     prompt,
@@ -3734,7 +3737,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (!dataTransferHasComposerMention(event.dataTransfer.types)) return;
     event.stopPropagation();
     const nextTarget = event.relatedTarget;
-    if (nextTarget instanceof Node && event.currentTarget.contains(nextTarget)) return;
+    if (isNodeOfAnyWindow(nextTarget) && event.currentTarget.contains(nextTarget)) return;
     setIsDragOverComposer(false);
   };
 
@@ -3745,9 +3748,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const onWindowDragEnd = () => {
       setIsDragOverComposer(false);
     };
-    window.addEventListener("dragend", onWindowDragEnd);
-    return () => window.removeEventListener("dragend", onWindowDragEnd);
-  }, [isDragOverComposer]);
+    ownerWindow.addEventListener("dragend", onWindowDragEnd);
+    return () => ownerWindow.removeEventListener("dragend", onWindowDragEnd);
+  }, [isDragOverComposer, ownerWindow]);
   const handleInterruptPrimaryAction = () => {
     void onInterrupt();
   };

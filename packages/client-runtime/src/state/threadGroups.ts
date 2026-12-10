@@ -122,23 +122,38 @@ const DIFFERENCES: readonly GroupDifferences[] = Array.from({ length: 16 }, (_, 
 
 export function groupDifferences<T extends GroupMember>(
   members: readonly T[],
-  projectKey: (thread: T) => string,
+  projectKey?: (thread: T) => string,
 ): GroupDifferences {
-  const first = members[0]!;
-  const pullRequest = pullRequestIdentity(first);
-  const differs = (same: (thread: T) => boolean) => members.some((thread) => !same(thread));
-  return DIFFERENCES[
-    (differs((t) => t.environmentId === first.environmentId) ? 1 : 0) |
-      (differs(
-        (t) =>
-          t.modelSelection.model === first.modelSelection.model &&
-          t.modelSelection.instanceId === first.modelSelection.instanceId,
-      )
-        ? 2
-        : 0) |
-      (differs((t) => pullRequestIdentity(t) === pullRequest) ? 4 : 0) |
-      (differs((t) => projectKey(t) === projectKey(first)) ? 8 : 0)
-  ]!;
+  const first = members[0];
+  if (first === undefined || members.length < 2) return DIFFERENCES[0]!;
+  let mask = 0;
+  const firstEnv = first.environmentId;
+  const firstModel = first.modelSelection.model;
+  const firstInstance = first.modelSelection.instanceId;
+  const firstPullRequest = pullRequestIdentity(first);
+  const firstProjectId = first.projectId;
+  const firstProject = projectKey !== undefined ? projectKey(first) : "";
+  for (let index = 1; index < members.length; index += 1) {
+    const thread = members[index]!;
+    if ((mask & 1) === 0 && thread.environmentId !== firstEnv) mask |= 1;
+    if (
+      (mask & 2) === 0 &&
+      (thread.modelSelection.model !== firstModel ||
+        thread.modelSelection.instanceId !== firstInstance)
+    ) {
+      mask |= 2;
+    }
+    if ((mask & 4) === 0 && pullRequestIdentity(thread) !== firstPullRequest) mask |= 4;
+    if ((mask & 8) === 0) {
+      const projectDiffers =
+        projectKey !== undefined
+          ? projectKey(thread) !== firstProject
+          : thread.projectId !== firstProjectId || thread.environmentId !== firstEnv;
+      if (projectDiffers) mask |= 8;
+    }
+    if (mask === 15) break;
+  }
+  return DIFFERENCES[mask]!;
 }
 
 export interface ThreadGroupRow {
@@ -157,16 +172,17 @@ export function groupRowsEqual(a: ThreadGroupRow | undefined, b: ThreadGroupRow 
 export function threadGroupRows(
   threads: readonly EnvironmentThreadShell[],
   loaded: readonly EnvironmentThreadShell[] = threads,
+  projectKey?: (thread: EnvironmentThreadShell) => string,
 ) {
   const rows = new Map<EnvironmentThreadShell, ThreadGroupRow>();
   const loadedGroups = loaded === threads ? null : threadGroups(loaded);
   for (const [id, members] of threadGroups(threads)) {
-    const differences = groupDifferences(members, (t) => `${t.environmentId}:${t.projectId}`);
+    const differences = groupDifferences(members, projectKey);
     const more = (loadedGroups?.get(id)?.length ?? 0) > members.length ? "+" : "";
-    for (const thread of members) {
+    for (let index = 0; index < members.length; index += 1) {
+      const thread = members[index]!;
       rows.set(thread, {
-        heading:
-          thread === members[0] ? `${thread.group!.name}  ·  ${members.length}${more}` : null,
+        heading: index === 0 ? `${thread.group!.name}  ·  ${members.length}${more}` : null,
         differences,
       });
     }

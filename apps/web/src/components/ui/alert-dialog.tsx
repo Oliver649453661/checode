@@ -13,7 +13,7 @@ import {
   renderRetainedPopup,
   useDialogActionInitialFocus,
 } from "~/components/ui/dialog";
-import { usePortalContainer } from "./portal-container";
+import { PortalContainerContext, usePortalContainer } from "./portal-container";
 
 function AlertDialog<Payload>(props: AlertDialogPrimitive.Root.Props<Payload>) {
   return (
@@ -23,7 +23,17 @@ function AlertDialog<Payload>(props: AlertDialogPrimitive.Root.Props<Payload>) {
   );
 }
 
-const AlertDialogPortal = AlertDialogPrimitive.Portal;
+function AlertDialogPortal({ children, container, ...props }: AlertDialogPrimitive.Portal.Props) {
+  const inheritedContainer = usePortalContainer();
+  return (
+    <AlertDialogPrimitive.Portal
+      container={container === undefined ? inheritedContainer : container}
+      {...props}
+    >
+      <PortalContainerContext value={undefined}>{children}</PortalContainerContext>
+    </AlertDialogPrimitive.Portal>
+  );
+}
 
 function AlertDialogBackdrop({ className, ...props }: AlertDialogPrimitive.Backdrop.Props) {
   return (
@@ -58,7 +68,6 @@ function AlertDialogPopup({
   bottomStickOnMobile?: boolean;
   portalContainer?: AlertDialogPrimitive.Portal.Props["container"];
 }) {
-  const inheritedContainer = usePortalContainer();
   const { popupRef, initialFocus } = useDialogActionInitialFocus();
   const popup = useRender({
     ref: popupRef,
@@ -78,7 +87,7 @@ function AlertDialogPopup({
     ),
   });
   return (
-    <AlertDialogPortal container={portalContainer ?? inheritedContainer}>
+    <AlertDialogPortal container={portalContainer}>
       <AlertDialogBackdrop />
       <AlertDialogViewport
         className={cn(bottomStickOnMobile && "max-sm:grid-rows-[1fr_auto] max-sm:p-0 max-sm:pt-12")}

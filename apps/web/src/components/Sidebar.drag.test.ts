@@ -403,6 +403,45 @@ describe("sidebar drag projection", () => {
     const lifted = preview(input, "heading", "a");
     expect(["a", "g1", "g2"].map((id) => lifted.get(id)?.y)).toEqual([111, -83, -83]);
   });
+
+  it("preserves bottom shelf spacing when a collapsed group sits at the end of Active", () => {
+    const items: SidebarListItem[] = [
+      thread("a", "active"),
+      { kind: "group", key: "heading", section: "active", group: "G" },
+      { kind: "thread", key: "g1", section: "active", group: "G", hidden: true },
+      settledHeader,
+      thread("s1", "settled"),
+    ];
+    const strategy = createSidebarSortingStrategy({
+      items,
+      settledOrder: ["s1"],
+      settledExpanded: true,
+    });
+    const rect = (top: number, height: number) => ({
+      top,
+      bottom: top + height,
+      height,
+      left: 0,
+      right: 260,
+      width: 260,
+    });
+    // Hidden member g1 is unmounted (undefined rect) and settledHeader sits pushed down by mt-auto.
+    const rects = [
+      rect(0, 82),
+      rect(83, 28),
+      undefined as unknown as ReturnType<typeof rect>,
+      rect(300, 28),
+      rect(329, 32),
+    ];
+    const transform = strategy({
+      rects,
+      activeIndex: 0,
+      overIndex: 0,
+      index: 3,
+      activeNodeRect: rects[0]!,
+    });
+    expect(transform?.y).toBe(0);
+  });
 });
 
 describe("lifted card clearance", () => {

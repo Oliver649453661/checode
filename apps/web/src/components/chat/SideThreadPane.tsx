@@ -7,6 +7,7 @@ import { formatSubagentDisplayTitle } from "@cheche/client-runtime/state/subagen
 import { selectLatestSubagentsByChildThread } from "@cheche/client-runtime/state/thread-relationships";
 import {
   normalizeSubagentStatus,
+  partitionProjectionSubagents,
   reconcileProjectedSubagentWithShell,
 } from "@cheche/client-runtime/state/thread-subagents";
 import {
@@ -203,9 +204,12 @@ export default function SideThreadPane(props: {
       ? scopeThreadRef(parentRef.environmentId, ownerParentId)
       : parentRef;
   const ownerParentProjection = useQuietThreadProjection(ownerParentRef)?.projection;
-  // A tab opens for side chats and subagents only, so an unloaded one is still one of them.
-  const kind = sideThreadKindOf(threadMeta) ?? "subagent";
-  const isSideChat = kind === "side-chat";
+  // Defer choosing the subagent header until thread metadata arrives, so a reloading side chat
+  // does not flash a subagent header before its shell loads.
+  const resolvedKind = sideThreadKindOf(threadMeta);
+  const isSideChat = resolvedKind === "side-chat";
+  const showSubagentHeader =
+    !isSideChat && (threadMeta !== null || renderState === "missing" || loadFailure !== null);
   const canOperate = useEnvironmentScope(parentRef.environmentId, AuthOrchestrationOperateScope);
   const canOperateWorkflow = useAtomValue(
     orchestrationEnvironment.stopWorkflow.permissionAtom(parentRef.environmentId),
@@ -282,7 +286,9 @@ export default function SideThreadPane(props: {
 
   const matchedSubagent = isSideChat
     ? undefined
-    : selectLatestSubagentsByChildThread(ownerParentProjection?.subagents ?? []).get(threadId);
+    : selectLatestSubagentsByChildThread(
+        ownerParentProjection ? partitionProjectionSubagents(ownerParentProjection).eligible : [],
+      ).get(threadId);
   const timingSource = shell?.source ?? projectionToTimingSource(projection);
   const reconciledSubagent =
     matchedSubagent === undefined
@@ -428,7 +434,7 @@ export default function SideThreadPane(props: {
             <XIcon />
           </Button>
         </div>
-      ) : (
+      ) : showSubagentHeader ? (
         <SubagentPaneHeader
           title={title}
           onBackToSubagents={props.onBackToSubagents}
@@ -498,7 +504,7 @@ export default function SideThreadPane(props: {
             </>
           }
         />
-      )}
+      ) : null}
       {renderState === "missing" ? (
         <p className="p-3 text-xs text-muted-foreground">
           {isSideChat ? (
