@@ -140,6 +140,7 @@ import {
   type ProviderOperateAccess,
   resolveRemoteOperateAccess,
   resolveSelectedProviderEnvironmentId,
+  usesManagedCliSetupSection,
 } from "./ProviderSettingsPanel.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
@@ -1446,28 +1447,7 @@ function ProviderInstanceRow({
               })
             }
           />
-        ) : mode === "editor" && !readOnly && liveProvider?.setup?.canInstall ? (
-          // The server offers install only for the default command, so no binary path is custom here.
-          <ProviderSetupSection
-            environmentId={environmentId}
-            environmentLabel={environmentLabel}
-            instanceId={instanceId}
-            provider={liveProvider}
-            enabled={resolveProviderInstanceEnabled(instance)}
-            readOnly={readOnly}
-            onEnable={() => actions.enableInstance(instanceId, { ...instance, enabled: true })}
-            displayName={driverOption?.label ?? liveProvider.displayName ?? String(driver)}
-          />
-        ) : mode === "editor" &&
-          driver !== "codex" &&
-          (liveProvider?.setup?.canInstall === true ||
-            (liveProvider?.setup?.canInstall !== false &&
-              (driver === "claudeAgent" ||
-                driver === "kiro" ||
-                driver === "muse" ||
-                driver === "opencode" ||
-                driver === "pi" ||
-                driver === "fx"))) ? (
+        ) : mode === "editor" && usesManagedCliSetupSection(driver, liveProvider) ? (
           <ManagedCliSetupSection
             key={`${environmentId}:${instanceId}:managed-cli`}
             cliLabel={
@@ -1475,15 +1455,15 @@ function ProviderInstanceRow({
                 ? gt`Claude Code CLI`
                 : driver === "kiro"
                   ? gt`Kiro CLI`
-                    : driver === "muse"
-                      ? gt`Muse Code CLI`
-                      : driver === "opencode"
-                        ? gt`OpenCode CLI`
-                        : driver === "pi"
-                          ? gt`Pi CLI`
-                          : driver === "fx"
-                            ? gt`fx CLI`
-                            : (driverOption?.label ?? driver)
+                  : driver === "muse"
+                    ? gt`Muse Code CLI`
+                    : driver === "opencode"
+                      ? gt`OpenCode CLI`
+                      : driver === "pi"
+                        ? gt`Pi CLI`
+                        : driver === "fx"
+                          ? gt`fx CLI`
+                          : (driverOption?.label ?? driver)
             }
             driver={driver}
             environmentId={environmentId}

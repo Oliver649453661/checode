@@ -13,6 +13,7 @@ import { act, render } from "../../../test/render";
 
 const setup = vi.hoisted(() => ({
   auth: null as ProviderAuthState | null,
+  authError: null as string | null,
   installation: null as ProviderInstallState | null,
   authState: vi.fn(() => "auth"),
   installState: vi.fn(() => "installation"),
@@ -59,11 +60,11 @@ vi.mock(import("../../state/query"), async (original) => {
   };
   return {
     ...(await original()),
-    useEnvironmentQuery: ((atom: string) => ({
+    useEnvironmentQuery: ((atom: string | null) => ({
       data: useSyncExternalStore(subscribe, () =>
-        atom === "auth" ? setup.auth : setup.installation,
+        atom === null ? null : atom === "auth" ? setup.auth : setup.installation,
       ),
-      error: null,
+      error: atom === "auth" ? setup.authError : null,
       isPending: false,
       refresh: vi.fn(),
     })) as never,
@@ -157,6 +158,7 @@ async function renderSetup(options: SectionOptions = {}) {
 function resetSetup() {
   vi.clearAllMocks();
   setup.auth = authState();
+  setup.authError = null;
   setup.installation = {
     driver: ProviderDriverKind.make("antigravity"),
     operationId: null,
@@ -207,5 +209,26 @@ describe("Antigravity setup", () => {
       }),
     );
     expect(screen.occurrences("Signed in.")).toBe(1);
+  });
+
+  it("keeps installation enabled and skips providerAuthState when sign-in is unsupported", async () => {
+    resetSetup();
+    setup.auth = null;
+    setup.authError = "This provider does not support sign-in in CheCode.";
+    const openCodeId = ProviderInstanceId.make("opencode");
+    await using screen = await renderSetup({
+      provider: {
+        ...provider,
+        instanceId: openCodeId,
+        driver: ProviderDriverKind.make("opencode"),
+        installed: false,
+        setup: { canAuthenticate: false, canInstall: true },
+      },
+    });
+
+    expect(setup.authState).not.toHaveBeenCalled();
+    expect(screen.occurrences("This provider does not support sign-in in CheCode.")).toBe(0);
+    await screen.click("Install Antigravity");
+    expect(setup.startInstall).toHaveBeenCalledOnce();
   });
 });

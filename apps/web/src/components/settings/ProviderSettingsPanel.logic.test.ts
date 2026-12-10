@@ -2,6 +2,7 @@ import {
   AuthProvidersManageScope,
   EnvironmentId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   type ServerSettings,
 } from "@cheche/contracts";
@@ -12,6 +13,8 @@ import {
   buildProviderInstanceOverridePatch,
   resolveRemoteOperateAccess,
   resolveSelectedProviderEnvironmentId,
+  supportsProviderAuthQuery,
+  usesManagedCliSetupSection,
 } from "./ProviderSettingsPanel.logic";
 
 describe("buildProviderInstanceOverridePatch", () => {
@@ -124,5 +127,78 @@ describe("buildProviderEnvironmentOptions", () => {
     expect(ordered.map((env) => env.environmentId)).toEqual([beta, zeta, primary, alpha]);
     // Implicit selection ignores pin order so pinning does not silently switch the active server.
     expect(resolveSelectedProviderEnvironmentId(ordered, null, null)).toBe(alpha);
+  });
+});
+
+describe("provider setup routing and auth query guards", () => {
+  it("routes managed third-party CLIs to ManagedCliSetupSection while preserving Antigravity and Codex", () => {
+    for (const driver of ["opencode", "pi", "kiro", "muse", "claudeAgent"] as const) {
+      expect(
+        usesManagedCliSetupSection(driver, {
+          setup: { canAuthenticate: driver === "claudeAgent", canInstall: true },
+        }),
+      ).toBe(true);
+    }
+    expect(
+      usesManagedCliSetupSection("fx", { setup: { canAuthenticate: false, canInstall: true } }),
+    ).toBe(true);
+    expect(
+      usesManagedCliSetupSection("fx", { setup: { canAuthenticate: false, canInstall: false } }),
+    ).toBe(false);
+    expect(
+      usesManagedCliSetupSection("muse", { setup: { canAuthenticate: false, canInstall: false } }),
+    ).toBe(false);
+    expect(
+      usesManagedCliSetupSection("antigravity", {
+        setup: { canAuthenticate: true, canInstall: true },
+      }),
+    ).toBe(false);
+    expect(
+      usesManagedCliSetupSection("codex", { setup: { canAuthenticate: true, canInstall: true } }),
+    ).toBe(false);
+  });
+
+  it("skips providerAuthState queries when a provider does not advertise in-app sign-in", () => {
+    expect(supportsProviderAuthQuery(undefined)).toBe(false);
+    expect(
+      supportsProviderAuthQuery({
+        driver: ProviderDriverKind.make("opencode"),
+        installed: false,
+        auth: { status: "unknown" },
+        setup: { canAuthenticate: false, canInstall: true },
+      }),
+    ).toBe(false);
+    expect(
+      supportsProviderAuthQuery({
+        driver: ProviderDriverKind.make("pi"),
+        installed: false,
+        auth: { status: "unknown" },
+        setup: { canAuthenticate: false, canInstall: true },
+      }),
+    ).toBe(false);
+    expect(
+      supportsProviderAuthQuery({
+        driver: ProviderDriverKind.make("claudeAgent"),
+        installed: false,
+        auth: { status: "unauthenticated" },
+        setup: { canAuthenticate: true, canInstall: true },
+      }),
+    ).toBe(true);
+    expect(
+      supportsProviderAuthQuery({
+        driver: ProviderDriverKind.make("acpRegistry"),
+        installed: true,
+        auth: { status: "unknown" },
+        setup: { canAuthenticate: false, canInstall: false },
+      }),
+    ).toBe(true);
+    expect(
+      supportsProviderAuthQuery({
+        driver: ProviderDriverKind.make("acpRegistry"),
+        installed: false,
+        auth: { status: "unknown" },
+        setup: { canAuthenticate: false, canInstall: false },
+      }),
+    ).toBe(false);
   });
 });

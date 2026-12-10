@@ -6,7 +6,9 @@ import { useEnvironmentQuery } from "../../state/query";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
 import { WizardFooter, WizardPanel } from "../ui/wizard";
+import { ManagedCliSetupSection } from "./ManagedCliSetupSection";
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
+import { supportsProviderAuthQuery } from "./ProviderSettingsPanel.logic";
 import { ProviderSetupSection } from "./ProviderSetupSection";
 import { SettingsGroup } from "./SettingsGroup";
 import { SettingsRow } from "./settingsLayout";
@@ -26,8 +28,11 @@ export function ProviderWizardAuthenticationStep({
   const providers =
     useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS;
   const provider = providers.find((candidate) => candidate.instanceId === instanceId);
+  const supportsAuthQuery = supportsProviderAuthQuery(provider);
   const query = useEnvironmentQuery(
-    serverEnvironment.providerAuthState({ environmentId, input: { instanceId } }),
+    supportsAuthQuery
+      ? serverEnvironment.providerAuthState({ environmentId, input: { instanceId } })
+      : null,
     useMessages(),
   );
   const auth = query.data;
@@ -36,25 +41,40 @@ export function ProviderWizardAuthenticationStep({
   const signedIn =
     provider?.auth.status === "authenticated" ||
     (provider?.auth.status === "unknown" && auth?.phase === "succeeded");
-  const isDiscovering = !signedIn && !query.error && auth?.methods === undefined;
-  const canAuthenticate = (auth?.methods?.length ?? 0) > 0;
+  const isDiscovering =
+    provider === undefined ||
+    (supportsAuthQuery && !signedIn && !query.error && auth?.methods === undefined);
+  const canAuthenticate = supportsAuthQuery && (auth?.methods?.length ?? 0) > 0;
 
   return (
     <>
       <WizardPanel className="min-h-72">
         <SettingsGroup variant="plain">
           {provider?.setup?.canInstall ? (
-            // Installs the provider's CLI first when it is missing, then signs in.
-            <ProviderSetupSection
-              environmentId={environmentId}
-              environmentLabel={environmentLabel}
-              instanceId={instanceId}
-              provider={provider}
-              enabled={provider.enabled}
-              readOnly={false}
-              onEnable={() => undefined}
-              displayName={provider.displayName ?? provider.driver}
-            />
+            provider.driver === "antigravity" ? (
+              // Installs the provider's CLI first when it is missing, then signs in.
+              <ProviderSetupSection
+                environmentId={environmentId}
+                environmentLabel={environmentLabel}
+                instanceId={instanceId}
+                provider={provider}
+                enabled={provider.enabled}
+                readOnly={false}
+                onEnable={() => undefined}
+                displayName={provider.displayName ?? provider.driver}
+                managedRuntime
+              />
+            ) : (
+              <ManagedCliSetupSection
+                cliLabel={provider.displayName ?? provider.driver}
+                driver={provider.driver}
+                environmentId={environmentId}
+                environmentLabel={environmentLabel}
+                instanceId={instanceId}
+                provider={provider}
+                readOnly={false}
+              />
+            )
           ) : provider && (canAuthenticate || signedIn) ? (
             <ProviderAuthenticationSection
               environmentId={environmentId}

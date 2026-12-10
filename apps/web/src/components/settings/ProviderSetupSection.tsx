@@ -24,6 +24,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { SettingsRow } from "./settingsLayout";
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
+import { supportsProviderAuthQuery } from "./ProviderSettingsPanel.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 interface ProviderSetupSectionProps {
@@ -123,7 +124,11 @@ function ProviderSetupActions({
 }) {
   const gt = useGT();
   const target = { environmentId, input: { instanceId } };
-  const authQuery = useEnvironmentQuery(serverEnvironment.providerAuthState(target), useMessages());
+  const supportsAuth = supportsProviderAuthQuery(provider);
+  const authQuery = useEnvironmentQuery(
+    supportsAuth ? serverEnvironment.providerAuthState(target) : null,
+    useMessages(),
+  );
   const installQuery = useEnvironmentQuery(
     serverEnvironment.providerInstallState(target),
     useMessages(),
@@ -149,8 +154,8 @@ function ProviderSetupActions({
   const usesCustomBinary = Boolean(binaryPath?.trim());
   const installed =
     provider.installed || (!usesCustomBinary && installation?.installedVersion != null);
-  const queryError = authQuery.error ?? installQuery.error;
-  const actionsDisabled = pendingLabel !== null || queryError !== null;
+  const queryError = installQuery.error ?? authQuery.error;
+  const actionsDisabled = pendingLabel !== null || installQuery.error !== null;
   const installationStatusMessage =
     installation === null
       ? gt`Checking ${{ name }}.`
@@ -359,7 +364,7 @@ function ProviderSetupActions({
               variant="outline"
               className="w-fit"
               onClick={() => {
-                authQuery.refresh();
+                if (supportsAuth) authQuery.refresh();
                 installQuery.refresh();
               }}
             >

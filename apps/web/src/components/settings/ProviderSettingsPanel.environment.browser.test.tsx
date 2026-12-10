@@ -20,6 +20,7 @@ import { act, render } from "../../../test/render";
 const state = vi.hoisted(() => ({
   providers: null as unknown as Atom.Writable<ReadonlyArray<ServerProvider>>,
   providerAuthQuery: null as unknown,
+  providerAuthSubscribed: vi.fn(),
   providerAuth: null as ProviderAuthState | null,
   installQuery: null as unknown,
   installState: null as ProviderInstallState | null,
@@ -72,7 +73,10 @@ vi.mock(import("../../state/server"), async (original) => {
       ...actual.serverEnvironment,
       ...labelled,
       configValueAtom: (() => config) as never,
-      providerAuthState: (() => providerAuth) as never,
+      providerAuthState: ((target: unknown) => {
+        state.providerAuthSubscribed(target);
+        return providerAuth;
+      }) as never,
       providerInstallState: (() => install) as never,
       providersValueAtom: (() => providers) as never,
     } as never,
@@ -246,6 +250,7 @@ async function setup() {
   state.canManageProviders = true;
   state.canWriteSettings = true;
   state.searchTargetId = null;
+  state.providerAuthSubscribed.mockReset();
   state.providerAuth = null;
   state.installState = null;
   state.startInstall.mockReset().mockResolvedValue(AsyncResult.success(undefined));
@@ -302,6 +307,7 @@ describe("EnvironmentProviderSettings routing", () => {
     const download = screen.getByRole("button", { name: "Download & install CLI" });
     await expect.element(download).toBeVisible();
     await download.click();
+    expect(state.providerAuthSubscribed).not.toHaveBeenCalled();
     expect(state.startInstall).toHaveBeenCalledWith({ environmentId, input: { instanceId: piId } });
   });
 

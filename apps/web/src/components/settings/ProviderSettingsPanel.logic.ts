@@ -7,6 +7,7 @@ import {
   type ProviderInstanceConfig,
   type ProviderInstanceId,
   sessionGrantsScope,
+  type ServerProvider,
   type ServerSettings,
   type SessionGrantInput,
 } from "@cheche/contracts";
@@ -162,4 +163,28 @@ export function classifyProviderEnvironmentAccess(input: {
     return { kind: "read-only" };
   }
   return { kind: "editable" };
+}
+
+const MANAGED_CLI_SETUP_DRIVERS = new Set(["claudeAgent", "kiro", "muse", "opencode", "pi", "fx"]);
+
+export function usesManagedCliSetupSection(
+  driver: string,
+  liveProvider: Pick<ServerProvider, "setup"> | undefined,
+): boolean {
+  if (driver === "antigravity" || driver === "codex") return false;
+  return (
+    liveProvider?.setup?.canInstall === true ||
+    (liveProvider?.setup?.canInstall !== false && MANAGED_CLI_SETUP_DRIVERS.has(driver))
+  );
+}
+
+export function supportsProviderAuthQuery(
+  provider: Pick<ServerProvider, "driver" | "installed" | "auth" | "setup"> | undefined,
+): boolean {
+  if (provider === undefined) return false;
+  return (
+    provider.setup?.canAuthenticate !== false ||
+    provider.auth.canLogout === true ||
+    (provider.driver === "acpRegistry" && provider.installed)
+  );
 }
