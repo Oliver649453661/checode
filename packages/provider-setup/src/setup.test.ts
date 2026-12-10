@@ -243,7 +243,7 @@ NodeTest.describe("kiro & opencode & claude asset selection", () => {
         platform: "linux",
         arch: "x64",
       });
-      NodeAssert.equal(urls[1], "https://mirror.example/npm/opencode-linux-x64");
+      NodeAssert.equal(urls[1], "https://mirror.example/npm/@opencode%2Fcli-linux-x64");
 
       const codexAsset = await resolveLatest(CODEX_RECIPE, runtime, {
         baseUrlOverride: "https://mirror.example/npm/",

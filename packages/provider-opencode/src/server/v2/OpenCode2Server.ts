@@ -180,7 +180,9 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
           : Effect.die(new Error("OpenCode 2 server was lent before verification.")),
       );
     }),
-    forget: Effect.void,
+    forget: Effect.sync(() => {
+      latest = undefined;
+    }).pipe(Effect.andThen(owner.closeIdle ?? Effect.void)),
     connections,
   });
 });

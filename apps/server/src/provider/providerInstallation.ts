@@ -267,6 +267,9 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
         if (Option.isNone(config) || config.value.binaryPath) continue;
         yield* instance.refreshModels().pipe(Effect.ignore({ log: true }));
       }
+      if (instance.invalidateCaches) {
+        yield* instance.invalidateCaches.pipe(Effect.ignore({ log: true }));
+      }
       yield* providers.refreshInstance(instance.instanceId).pipe(Effect.ignore({ log: true }));
     }
   });
@@ -375,7 +378,11 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     const allInstances = yield* instances.listInstances;
     yield* Effect.forEach(
       allInstances.filter((instance) => instance.driverKind === driver),
-      (instance) => providers.refreshInstance(instance.instanceId),
+      (instance) =>
+        (instance.invalidateCaches ?? Effect.void).pipe(
+          Effect.ignore({ log: true }),
+          Effect.andThen(providers.refreshInstance(instance.instanceId)),
+        ),
       { discard: true },
     );
     const nextState = yield* installation.state;

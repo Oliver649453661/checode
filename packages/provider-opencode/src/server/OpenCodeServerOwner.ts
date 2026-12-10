@@ -23,6 +23,8 @@ export class OpenCodeServerOwner extends Context.Service<
     readonly withServer: <A, E, R>(
       use: (server: OpenCodeRuntime.OpenCodeServerProcess) => Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | OpenCodeRuntime.OpenCodeRuntimeError, R>;
+    /** Closes an idle managed server immediately so upgrades or new logins take effect without waiting for TTL. */
+    readonly closeIdle?: Effect.Effect<void>;
   }
 >()("@cheche/provider-opencode/server/OpenCodeServerOwner") {}
 
@@ -166,6 +168,16 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
     ),
   );
 
+  const closeIdle = mutex.withPermit(
+    Effect.gen(function* () {
+      if (state.borrowers > 0) {
+        return;
+      }
+      yield* cancelIdleClose();
+      yield* closeServer();
+    }),
+  );
+
   return OpenCodeServerOwner.of({
     withServer: Effect.fn("OpenCodeServerOwner.withServer")(function (use) {
       return Effect.uninterruptibleMask((restore) =>
@@ -176,6 +188,7 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
         ),
       );
     }),
+    closeIdle,
   });
 });
 

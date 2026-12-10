@@ -206,3 +206,33 @@ it.effect("cleans up an interrupted startup and allows a retry", () =>
     ).pipe(Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime));
   }),
 );
+
+it.effect("closeIdle closes an idle server immediately without disrupting active borrowers", () =>
+  Effect.gen(function* () {
+    const testRuntime = yield* makeRuntime;
+    const release = yield* Deferred.make<void>();
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const owner = yield* OpenCodeServerOwner.make({
+          binaryPath: "opencode",
+          directory: "/project",
+        });
+        const borrower = yield* owner
+          .withServer((server) => Deferred.await(release).pipe(Effect.as(server.url)))
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(testRuntime.started);
+        yield* owner.closeIdle!;
+        expect(yield* Ref.get(testRuntime.closes)).toBe(0);
+
+        yield* Deferred.succeed(release, undefined);
+        expect(yield* Fiber.join(borrower)).toBe("http://127.0.0.1:1");
+        yield* owner.closeIdle!;
+        expect(yield* Ref.get(testRuntime.closes)).toBe(1);
+        expect(yield* owner.withServer((server) => Effect.succeed(server.url))).toBe(
+          "http://127.0.0.1:2",
+        );
+        expect(yield* Ref.get(testRuntime.starts)).toBe(2);
+      }),
+    ).pipe(Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, testRuntime.runtime));
+  }).pipe(Effect.provide(TestClock.layer())),
+);

@@ -342,9 +342,9 @@ function opencodePlatformPackage(
   arch: string = hostArch(),
 ): string {
   const normalizedArch = arch === "arm64" ? "arm64" : "x64";
-  if (platform === "win32") return `opencode-windows-${normalizedArch}`;
-  if (platform === "darwin") return `opencode-darwin-${normalizedArch}`;
-  return `opencode-linux-${normalizedArch}`;
+  if (platform === "win32") return `@opencode%2Fcli-windows-${normalizedArch}`;
+  if (platform === "darwin") return `@opencode%2Fcli-darwin-${normalizedArch}`;
+  return `@opencode%2Fcli-linux-${normalizedArch}`;
 }
 
 export const OPENCODE_RECIPE: CliRecipe = {
