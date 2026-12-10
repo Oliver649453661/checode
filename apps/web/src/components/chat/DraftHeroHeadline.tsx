@@ -4,7 +4,7 @@ import { resolveEnvironmentMachineKind, type ScopedProjectRef } from "@cheche/co
 import { scopedProjectKey, scopeProjectRef } from "@cheche/client-runtime/environment";
 import { isScratchProject } from "@cheche/client-runtime/state/projects";
 import { T, useGT, Var } from "gt-react";
-import { FolderPlusIcon } from "lucide-react";
+import { FolderPlusIcon, ListTreeIcon } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
 import { useRef, useState } from "react";
 
@@ -79,6 +79,13 @@ export function DraftHeroHeadline({
   const isTriageDraftPrompt = useComposerDraftStore((store) =>
     draftId ? isTriagePrompt(store.getComposerDraft(draftId)?.prompt ?? "") : false,
   );
+  const groupName = useComposerDraftStore((store) =>
+    draftId ? (store.getDraftSession(draftId)?.group?.name ?? null) : null,
+  );
+  // A machine with Thread groups off starts the thread ungrouped, so the draft names no group.
+  const sendsToGroup =
+    environments.find((entry) => entry.environmentId === activeProjectRef?.environmentId)
+      ?.serverConfig?.settings.threadGroupsEnabled === true;
   const openAddProject = () => openCommandPalette({ open: "add-project", draftId });
   const { scratchEnvironmentId, scratchWorkspaceRootFor, openScratchProject } = useScratchProject();
   const openProjectDraft = useNewThreadHandler();
@@ -388,6 +395,12 @@ export function DraftHeroHeadline({
       {scratchWorkspaceRoot === null ? null : (
         <p className="mt-2 flex h-6 w-full items-center justify-center text-sm">
           {isScratchDraft ? projectSelector : orStartWithoutProject}
+        </p>
+      )}
+      {groupName === null || !sendsToGroup ? null : (
+        <p className="mt-2 flex max-w-full items-center justify-center gap-1.5 text-muted-foreground text-sm">
+          <ListTreeIcon aria-hidden className="size-4 shrink-0" />
+          <span className="min-w-0 truncate">{gt`In group ${{ name: groupName }}`}</span>
         </p>
       )}
     </div>

@@ -2239,7 +2239,10 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
   return yield* makeCodexAdapterV2({
     instanceId,
     settings,
-    environment: config.setupMode === "managed" ? adapterEnvironment : yield* withVendorCliInstallPath(adapterEnvironment),
+    environment:
+      config.setupMode === "managed"
+        ? adapterEnvironment
+        : yield* withVendorCliInstallPath(adapterEnvironment),
     clientFactory,
     digest,
     fileSystem,
@@ -4602,11 +4605,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   (yield* Ref.get(completedFinalAnswerTextsByTurn)).get(update.turnId) ??
                   new Set<string>();
                 const firstFinalAnswerItemId = finalAnswerItemIds?.values().next().value;
+                // Non-OpenAI models leave every message untagged; only a tagged final answer can be a retry.
+                const taggedFinalAnswer =
+                  context.messagePhases.get(update.itemId) === "final_answer";
                 const duplicateCompletion =
                   update.completed &&
                   completedTexts.size > 0 &&
-                  (update.text.length === 0 || completedTexts.has(update.text));
+                  (update.text.length === 0 ||
+                    (taggedFinalAnswer && completedTexts.has(update.text)));
                 const deferredStreamingUpdate =
+                  taggedFinalAnswer &&
                   !update.completed &&
                   (completedTexts.size > 0 || firstFinalAnswerItemId !== update.itemId);
                 if (deferredStreamingUpdate || duplicateCompletion) {
@@ -6644,7 +6652,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const emitted =
               !finalAnswer ||
               completedTextsBefore.size === 0 ||
-              (text.length > 0 && !completedTextsBefore.has(text));
+              (text.length > 0 &&
+                (payload.item.phase !== "final_answer" || !completedTextsBefore.has(text)));
             const retried = context.retriedFinalAnswers;
             if (retried) {
               retried.delete(payload.item.id);

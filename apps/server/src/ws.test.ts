@@ -3174,8 +3174,7 @@ it.effect(
               Effect.sync(() => seen.push(options.projectCommands)).pipe(
                 Effect.as({ worktree: { path: "/repo-worktrees/feature", refName: "feature" } }),
               ),
-            removeIfTaskFolder: (input) =>
-              Effect.sync(() => seen.push(input.projectCommands)).pipe(Effect.as(true)),
+            removeWorktree: (input) => Effect.sync(() => seen.push(input.projectCommands)),
           }),
           Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({
             refreshStatus: () => Effect.die("unused"),
@@ -3268,7 +3267,10 @@ it.effect(
             layoutCommands: () => Effect.succeed({ commands: [{ ...approval, approved: true }] }),
           }),
           Layer.mock(LayoutCommandApprovalWrites.LayoutCommandApprovalWrites)({
-            set: (input) => Effect.sync(() => void recorded.push(input)),
+            setMany: ({ projectId, approvals }) =>
+              Effect.sync(() => {
+                recorded.push(...approvals.map((item) => ({ projectId, ...item })));
+              }),
           }),
           Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
           Layer.mock(ExternalLauncher.ExternalLauncher)({}),

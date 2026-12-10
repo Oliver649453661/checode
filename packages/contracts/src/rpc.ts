@@ -1,3 +1,4 @@
+import { TelegramBotCommand, TelegramBotError, TelegramBotResult } from "./telegram.ts";
 import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
@@ -664,6 +665,7 @@ export const WS_METHODS = {
   fanoutRecordFailure: "fanout.recordFailure",
   fanoutResults: "fanout.results",
   serverPreviewWorktreeCleanup: "server.previewWorktreeCleanup",
+  serverTelegramBots: "server.telegramBots",
   serverApplyWorktreeCleanup: "server.applyWorktreeCleanup",
   serverRunStorageCleanup: "server.runStorageCleanup",
   serverGetStorageCleanupReport: "server.getStorageCleanupReport",
@@ -1073,6 +1075,11 @@ const WsServerPreviewWorktreeCleanupRpc = Rpc.make(WS_METHODS.serverPreviewWorkt
   payload: Schema.Struct({}),
   success: WorktreeCleanupPreview,
   error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+});
+const WsServerTelegramBotsRpc = Rpc.make(WS_METHODS.serverTelegramBots, {
+  payload: TelegramBotCommand,
+  success: TelegramBotResult,
+  error: Schema.Union([TelegramBotError, EnvironmentAuthorizationError]),
 });
 const WsServerApplyWorktreeCleanupRpc = Rpc.make(WS_METHODS.serverApplyWorktreeCleanup, {
   payload: ApplyWorktreeCleanup,
@@ -2828,6 +2835,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsFanoutRecordFailureRpc,
   WsFanoutResultsRpc,
   WsServerPreviewWorktreeCleanupRpc,
+  WsServerTelegramBotsRpc,
   WsServerApplyWorktreeCleanupRpc,
   WsServerRunStorageCleanupRpc,
   WsServerGetStorageCleanupReportRpc,

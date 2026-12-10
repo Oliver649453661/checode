@@ -4,6 +4,12 @@ Use a separate thread for each task. Choose **New worktree** when a task needs i
 
 ## Start a thread
 
+In **Settings → Labs**, **Thread groups** groups related threads across projects and connected machines. **Thread pop-out windows** opens a separate desktop window for a thread. Both controls start disabled. The subagents panel shows children, pending requests and links back to the parent.
+
+Set **Default worktree host** to preselect a machine with one matching repository checkout for new worktrees. The draft shows the selected machine before you send. An existing worktree or a branch-specific action retains its original target.
+
+To use a private Telegram conversation with a thread, see [Telegram bots](telegram-bots.md).
+
 - **Web and desktop**: **New thread** opens the project picker when you have multiple open projects (unless the sidebar is filtered to one project). `Shift`-click to start in the current project. To reuse an existing worktree, choose **New thread in this worktree** from the branch toolbar.
 - **Mobile**: **New thread** uses the current, filtered, or last-opened project. Disable **Settings → General → Use last project** to pick every time.
 - **Defaults**: New threads inherit your last model and mode unless the project sets its own model default.

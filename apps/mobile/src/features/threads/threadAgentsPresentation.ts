@@ -12,23 +12,12 @@ import {
 } from "@cheche/client-runtime/state/subagentRuntime";
 import { REASONING_EFFORT_OPTION_IDS } from "@cheche/client-runtime/state/thread-execution";
 import type { OrchestrationV2Subagent, ServerProvider } from "@cheche/contracts";
-import { copySorted } from "@cheche/shared/Array";
 import { resolveSelectableModel } from "@cheche/shared/model";
 import { msg } from "gt-react-native";
 
 import { m, type MessageResolver } from "../../i18n/messages";
 
 export type SubagentRowTone = "working" | "completed" | "failed" | "stopped";
-
-export function orderAgentsSheetRows<T extends Pick<OrchestrationV2Subagent, "status">>(
-  subagents: ReadonlyArray<T>,
-): ReadonlyArray<T> {
-  return copySorted(
-    subagents,
-    (left, right) =>
-      Number(isActiveSubagentStatus(right.status)) - Number(isActiveSubagentStatus(left.status)),
-  );
-}
 
 export interface SubagentRowPresentation {
   readonly title: string;

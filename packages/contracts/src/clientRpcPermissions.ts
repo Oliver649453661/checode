@@ -35,6 +35,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.fanoutRegister]: AuthOrchestrationOperateScope,
   [WS_METHODS.fanoutRecordFailure]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverPreviewWorktreeCleanup]: AuthSettingsWriteScope,
+  [WS_METHODS.serverTelegramBots]: AuthAccessWriteScope,
   [WS_METHODS.serverApplyWorktreeCleanup]: AuthSettingsWriteScope,
   [WS_METHODS.serverRunStorageCleanup]: AuthSettingsWriteScope,
   // Restarts the server, as an update does.
@@ -131,6 +132,8 @@ export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
+  if (method === WS_METHODS.serverTelegramBots)
+    return [AuthAccessWriteScope, AuthOrchestrationReadScope, AuthOrchestrationOperateScope];
   if (method === WS_METHODS.terminalForkCodex)
     return [AuthTerminalOperateScope, AuthOrchestrationOperateScope];
   if (method === WS_METHODS.gitPreparePullRequestThread && input !== undefined) {

@@ -216,6 +216,25 @@ export function deriveLogicalProjectKeyFromSettings(
   });
 }
 
+/** Cross-machine worktree defaults require one registered root checkout of the same repository. */
+export function preferredWorktreeProject<T extends EnvironmentProject>(
+  source: T,
+  projects: ReadonlyArray<T>,
+  preferred: EnvironmentId,
+): T | undefined {
+  const key = source.repositoryIdentity && repositoryGroupingKeyOf(source.repositoryIdentity);
+  if (!key) return undefined;
+  const candidates = projects.filter(
+    (p) =>
+      p.archivedAt == null &&
+      p.environmentId === preferred &&
+      isRepositoryRootProject(p) &&
+      p.repositoryIdentity != null &&
+      repositoryGroupingKeyOf(p.repositoryIdentity) === key,
+  );
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
 /** The checkout a new thread in `project`'s group starts in on its environment: the group's root. */
 export function resolveGroupDefaultProject<TProject extends EnvironmentProject>(
   project: TProject,

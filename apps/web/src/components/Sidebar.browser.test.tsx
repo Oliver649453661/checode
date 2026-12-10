@@ -68,7 +68,21 @@ vi.mock("../state/environments", { spy: true });
 vi.mock("../hooks/useHandleNewThread", { spy: true });
 vi.mock("../hooks/useNowMinute", { spy: true });
 vi.mock("../hooks/useThreadRouteTarget", { spy: true });
-vi.mock("./sidebar/SidebarThreadRow", { spy: true });
+type RenderedThreadRow = import("react").MemoExoticComponent<
+  import("react").FunctionComponent<import("react").ComponentProps<typeof SortableThreadRow>>
+>;
+vi.mock(import("./sidebar/SidebarThreadRow"), async (original) => {
+  const actual = await original();
+  const row = actual.SortableThreadRow as RenderedThreadRow;
+  // React.memo exports an object. Observe its real render function while retaining its comparator.
+  return {
+    ...actual,
+    SortableThreadRow: {
+      ...row,
+      type: vi.fn(row.type),
+    } as unknown as typeof actual.SortableThreadRow,
+  };
+});
 vi.mock("../state/session", { spy: true });
 vi.mock("../state/use-orchestration-command", { spy: true });
 vi.mock("../localApi", { spy: true });
@@ -268,7 +282,8 @@ describe("sidebar render isolation", () => {
       </SidebarProvider>,
     );
     await expect.element(screen.getByText("Thread 4").first()).toBeInTheDocument();
-    const rowRenders = () => vi.mocked(SortableThreadRow).mock.calls.length;
+    const rowRenders = () =>
+      vi.mocked((SortableThreadRow as RenderedThreadRow).type).mock.calls.length;
 
     using _timers = fakeTimers();
     const modifier = isMacPlatform(navigator.platform) ? "Meta" : "Control";
@@ -285,7 +300,7 @@ describe("sidebar render isolation", () => {
 
     const jumpLabelsSince = (start: number) =>
       vi
-        .mocked(SortableThreadRow)
+        .mocked((SortableThreadRow as RenderedThreadRow).type)
         .mock.calls.slice(start)
         .map(([props]) => props.jumpLabel)
         .filter((label) => label !== null);
@@ -1074,5 +1089,75 @@ describe("sidebar thread card layout", () => {
     expect(badge).not.toBeNull();
     expect(badge?.textContent).toBe("4");
     expect(withoutBadgeRow.querySelector('[role="img"][aria-label*="subagent"]')).toBeNull();
+  });
+});
+
+describe("sidebar thread group collapse", () => {
+  // regression: #51884 toggling a group in Snoozed collapsed the same group in Active above it
+  it("collapses a group in Snoozed without collapsing it in Active", async () => {
+    using stack = new DisposableStack();
+    for (const key of ["checode:sidebar:collapsed-groups", "checode:sidebar:snoozed-expanded"]) {
+      const previous = window.localStorage.getItem(key);
+      stack.defer(() =>
+        previous === null
+          ? window.localStorage.removeItem(key)
+          : window.localStorage.setItem(key, previous),
+      );
+    }
+    window.localStorage.removeItem("checode:sidebar:collapsed-groups");
+    window.localStorage.setItem("checode:sidebar:snoozed-expanded", "true");
+
+    const proj = project("checode");
+    const group = { id: "shared-group", name: "Shared Group" };
+    const thread = (id: string, snoozed: boolean) =>
+      makeThreadFixture({
+        environmentId: proj.environmentId,
+        id: ThreadId.make(id),
+        projectId: proj.id,
+        title: id,
+        group,
+        ...(snoozed
+          ? { snoozedAt: "2026-01-01T00:00:00.000Z", snoozedUntil: "2099-01-01T00:00:00.000Z" }
+          : {}),
+      });
+
+    vi.mocked(useProjects).mockReturnValue([proj]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      thread("active-1", false),
+      thread("active-2", false),
+      thread("snoozed-1", true),
+      thread("snoozed-2", true),
+    ]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [proj.environmentId, { environment: { environmentId: proj.environmentId } } as never],
+      ]),
+    );
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: { environmentId: proj.environmentId, projectId: proj.id },
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+
+    await using screen = await render(
+      <SidebarProvider>
+        <div className="flex w-64 min-w-0 flex-col overflow-hidden">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>,
+    );
+
+    const heading = (section: string) =>
+      screen.container.querySelector<HTMLButtonElement>(
+        `button[data-sidebar-row="group:${section}:shared-group"]`,
+      )!;
+    await userEvent.click(heading("snoozed"));
+    await expect.element(heading("snoozed")).toHaveAttribute("aria-expanded", "false");
+    expect(heading("active").getAttribute("aria-expanded")).toBe("true");
   });
 });

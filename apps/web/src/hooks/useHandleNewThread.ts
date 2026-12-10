@@ -1,3 +1,5 @@
+import { msg } from "gt-react";
+import { m } from "../i18n/messages";
 import {
   scopedProjectKey,
   scopeProjectRef,
@@ -7,6 +9,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   type ScopedProjectRef,
   type CheProjectFile,
+  type ThreadGroup,
   type ThreadId,
 } from "@cheche/contracts";
 import { type AnyRouter, useRouter } from "@tanstack/react-router";
@@ -24,6 +27,7 @@ import {
   deriveLogicalProjectKeyFromSettings,
   getProjectOrderKey,
   resolveGroupDefaultProject,
+  preferredWorktreeProject,
   selectProjectGroupingSettings,
   type ProjectGroupingSettings,
 } from "@cheche/client-runtime/state/project-grouping";
@@ -113,12 +117,87 @@ export function createNewThreadHandler(router: AnyRouter) {
       replace?: boolean;
       /** Composer text for the draft, set before it shows. A draft with user text keeps it. */
       prompt?: string;
+      /**
+       * Opens the project's draft for this thread group, which joins the group when sent. It is
+       * never the project's ordinary draft, and an ordinary call never opens or changes it.
+       */
+      group?: ThreadGroup;
     },
   ): Promise<{ draftId: DraftId; threadId: ThreadId } | null> => {
     const projects = readProjects();
     const projectGroupingSettings = selectProjectGroupingSettings(getClientSettings());
     // Read at call time; status pushes replace the config map and would recreate every sidebar handler.
     const environmentServerConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
+    const preferred = getClientSettings().defaultWorktreeEnvironmentId;
+    const source = projects.find(
+      (p) => p.environmentId === projectRef.environmentId && p.id === projectRef.projectId,
+    );
+    const priorDraft =
+      preferred && source
+        ? useComposerDraftStore
+            .getState()
+            .getDraftSessionByLogicalProjectKey(
+              deriveLogicalProjectKeyFromSettings(source, projectGroupingSettings),
+              options?.group?.id,
+            )
+        : null;
+    const preserveDraftHost =
+      priorDraft?.environmentSelection === "manual" ||
+      (priorDraft != null &&
+        composerDraftHasUserContent(
+          useComposerDraftStore.getState().getComposerDraft(priorDraft.draftId),
+        ));
+    if (
+      preferred &&
+      source &&
+      !preserveDraftHost &&
+      preferred !== source.environmentId &&
+      options?.branch === undefined &&
+      options?.worktreePath === undefined &&
+      !options?.group
+    ) {
+      const sourceSettings =
+        environmentServerConfigs.get(source.environmentId)?.settings ?? DEFAULT_SERVER_SETTINGS;
+      const configured = resolveProjectSettings(
+        sourceSettings,
+        source.id,
+        source,
+        peekCheProjectFile(source.environmentId, source.workspaceRoot) ?? null,
+      );
+      const mode =
+        options?.envMode ??
+        resolveNewThreadEnvMode({
+          projectSettings: configured,
+          workspaceRoot: source.workspaceRoot,
+          newProjectsRoot: environmentServerConfigs.get(source.environmentId)?.newProjectsRoot,
+          projectHasThreads:
+            readThreadShells().some(
+              (thread) =>
+                thread.environmentId === source.environmentId && thread.projectId === source.id,
+            ) ||
+            readUnloadedThreadCount([{ environmentId: source.environmentId, id: source.id }], []) >
+              0,
+        });
+      if (mode === "worktree") {
+        const target = preferredWorktreeProject(source, projects, preferred);
+        if (
+          target &&
+          appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom).includes(preferred)
+        ) {
+          projectRef = scopeProjectRef(target.environmentId, target.id);
+          options = { ...options, envMode: "worktree" };
+        } else {
+          void import("../components/ui/toast").then(({ toastManager }) =>
+            toastManager.add({
+              title: m(
+                msg`The preferred worktree host is unavailable for this repository. Check the host in the draft before sending.`,
+              ),
+              type: "warning",
+            }),
+          );
+        }
+      }
+    }
     const targetServerSettings =
       environmentServerConfigs.get(projectRef.environmentId)?.settings ?? DEFAULT_SERVER_SETTINGS;
     const {
@@ -267,7 +346,8 @@ export function createNewThreadHandler(router: AnyRouter) {
     const hasWorktreePathOption = options?.worktreePath !== undefined;
     const hasEnvModeOption = options?.envMode !== undefined;
     const hasStartFromOriginOption = options?.startFromOrigin !== undefined;
-    const storedDraftThread = getDraftSessionByLogicalProjectKey(logicalProjectKey);
+    const group = options?.group;
+    const storedDraftThread = getDraftSessionByLogicalProjectKey(logicalProjectKey, group?.id);
     const storedDraftThreadRef = storedDraftThread
       ? scopeThreadRef(storedDraftThread.environmentId, storedDraftThread.threadId)
       : null;
@@ -344,6 +424,8 @@ export function createNewThreadHandler(router: AnyRouter) {
             ...workspaceContext,
             ...(!isDraftAlreadyOpen ? { runtimeMode: defaultRuntimeMode } : {}),
             ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
+            // Also takes the group's current name.
+            ...(group ? { group } : {}),
           },
         );
         const opened = {
@@ -372,6 +454,8 @@ export function createNewThreadHandler(router: AnyRouter) {
       latestActiveDraftThread &&
       currentRouteTarget?.kind === "draft" &&
       latestActiveDraftThread.logicalProjectKey === logicalProjectKey &&
+      // An open group draft stays that group's draft; an ordinary draft does not become one.
+      latestActiveDraftThread.group?.id === group?.id &&
       latestActiveDraftThread.promotedTo == null &&
       !composerDraftHasUserContent(getComposerDraft(currentRouteTarget.draftId))
     ) {
@@ -415,6 +499,7 @@ export function createNewThreadHandler(router: AnyRouter) {
           : {}),
         runtimeMode: defaultRuntimeMode,
         ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
+        ...(group ? { group } : {}),
       });
       applyStickyState(draftId);
       const modelSelectionOverride = resolveModelSelectionOverride(draftId);

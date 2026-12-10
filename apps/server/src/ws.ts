@@ -1,3 +1,4 @@
+import { TelegramBots } from "./telegram/TelegramBots.ts";
 import * as Digest from "effect/crypto/Digest";
 import {
   AgentToolsListError,
@@ -47,6 +48,7 @@ import {
   AuthAccessStreamError,
   type AuthAccessStreamEvent,
   AuthOrchestrationOperateScope,
+  TelegramBotError,
   AuthTerminalOperateScope,
   AuthProvidersManageScope,
   type AuthEnvironmentScope,
@@ -2039,6 +2041,7 @@ export const layerWsRpc = (
       const commandOutputHub = yield* CommandOutputHub.CommandOutputHub;
       const threadViewers = yield* ThreadViewers.ThreadViewers;
       const providerSessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const telegramBots = yield* Effect.serviceOption(TelegramBots);
       const scheduledTasks = yield* ScheduledTasks.ScheduledTaskService;
       const workflows = yield* Workflows.Workflows;
       const workflowDefinitions = yield* WorkflowRuntime.WorkflowDefinitions;
@@ -2587,7 +2590,7 @@ export const layerWsRpc = (
         function* (
           options:
             | { readonly location: "active"; readonly familyOf: ThreadId }
-            | { readonly worktreePath: string },
+            | { readonly worktreePath: string; readonly insideWorktreePath: true },
           message: string,
         ) {
           const { threads, snapshotSequence } = yield* loadShellSnapshotParts({
@@ -2849,9 +2852,10 @@ export const layerWsRpc = (
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: (input) =>
-          // Archived threads still own their checkout, so they keep the worktree too.
+          // Archived threads still own their checkout, and a thread in a folder inside the worktree
+          // loses its files with it, so both keep the worktree too.
           readOmittableShellRows(
-            { worktreePath: input.worktreePath },
+            { worktreePath: input.worktreePath, insideWorktreePath: true },
             "Failed to load the worktree's threads",
           ).pipe(Effect.map(({ threads }) => ({ threadIds: threads.map((thread) => thread.id) }))),
         [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) => {
@@ -2996,6 +3000,7 @@ export const layerWsRpc = (
                         runtimeMode: input.runtimeMode,
                         interactionMode: input.interactionMode,
                         workspaceStrategy,
+                        ...(input.group === undefined ? {} : { group: input.group }),
                         ...(input.initialMessage === undefined
                           ? {}
                           : {
@@ -3580,6 +3585,12 @@ export const layerWsRpc = (
         [WS_METHODS.fanoutRegister]: fanout.register,
         [WS_METHODS.fanoutRecordFailure]: fanout.recordFailure,
         [WS_METHODS.fanoutResults]: (input) => fanout.results(input.threadId),
+        [WS_METHODS.serverTelegramBots]: (input) =>
+          Option.isSome(telegramBots)
+            ? telegramBots.value.manage(input)
+            : Effect.fail(
+                new TelegramBotError({ message: "Telegram is unavailable on this server." }),
+              ),
         [WS_METHODS.serverPreviewWorktreeCleanup]: () => storageCleanup.previewWorktrees,
         [WS_METHODS.serverApplyWorktreeCleanup]: (input) => storageCleanup.applyWorktrees(input),
         [WS_METHODS.serverRunStorageCleanup]: (input) =>
@@ -4263,21 +4274,23 @@ export const layerWsRpc = (
             Effect.tap(() => refreshGitStatus(input.cwd)),
           ),
         [WS_METHODS.vcsRemoveWorktree]: (input) =>
-          // A thread's worktree may be a task folder: its repositories' worktrees go with it.
           taskFolders
-            .removeIfTaskFolder({ path: input.path, force: input.force === true, projectCommands })
+            .removeWorktree({
+              cwd: input.cwd,
+              path: input.path,
+              force: input.force === true,
+              projectCommands,
+            })
             .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new GitCommandError({
-                    operation: "TaskFolders.remove",
-                    command: "git worktree remove",
-                    cwd: input.cwd,
-                    detail: cause.detail,
-                  }),
-              ),
-              Effect.flatMap((removed) =>
-                removed ? Effect.void : gitWorkflow.removeWorktree(input),
+              Effect.mapError((cause) =>
+                cause._tag === "TaskFolderError"
+                  ? new GitCommandError({
+                      operation: "TaskFolders.remove",
+                      command: "git worktree remove",
+                      cwd: input.cwd,
+                      detail: cause.detail,
+                    })
+                  : cause,
               ),
               // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
               // second refresh would queue behind this one and reread an unchanged repository.

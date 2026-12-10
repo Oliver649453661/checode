@@ -7,6 +7,7 @@ import {
   buildProjectGroups,
   derivePhysicalProjectKey,
   resolveGroupDefaultProject,
+  preferredWorktreeProject,
   resolveScratchProjectScopeKey,
   type ProjectGroupingSettings,
 } from "./projectGrouping.ts";
@@ -316,4 +317,26 @@ describe("project pins and archives", () => {
     expect(partial).toMatchObject({ pinned: true, archived: false });
     expect(group({ ...local, archivedAt: at }, { ...other, archivedAt: at }).archived).toBe(true);
   });
+});
+
+it("preselects only a unique checkout of the same repository on the chosen host", () => {
+  const target = EnvironmentId.make("ssh-host");
+  const source = makeProject("source", "/source", {
+    repositoryIdentity: { ...repositoryIdentity, rootPath: "/source" },
+  });
+  const copy = makeProject("copy", "/copy", {
+    environmentId: target,
+    repositoryIdentity: { ...repositoryIdentity, rootPath: "/copy" },
+  });
+  const sibling = {
+    ...copy,
+    id: ProjectId.make("sibling"),
+    workspaceRoot: "/other",
+    repositoryIdentity: { ...copy.repositoryIdentity!, rootPath: "/other" },
+  };
+  expect(preferredWorktreeProject(source, [source, copy], target)).toBe(copy);
+  expect(preferredWorktreeProject(source, [source, copy, sibling], target)).toBeUndefined();
+  expect(
+    preferredWorktreeProject(source, [{ ...copy, repositoryIdentity: null }], target),
+  ).toBeUndefined();
 });

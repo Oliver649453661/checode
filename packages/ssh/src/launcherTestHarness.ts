@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Executes the generated remote launcher in an isolated shell with fake commands and clock.
+import * as HostProcess from "@cheche/shared/HostProcess";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
@@ -179,11 +180,11 @@ if [ "$*" = "-ww -o args= -p $TEST_SERVER_PID" ]; then
   printf '/bin/sh %s/.che/ssh-launch/test-target/run-che.sh serve --host 127.0.0.1 --port 5999\\n' "$HOME"
   exit 0
 fi
-if [ -n "$TEST_SERVER_STAT" ] && [ "$*" = "-o stat= -p $TEST_SERVER_PID" ]; then
-  printf '%s\\n' "$TEST_SERVER_STAT"
+if [ "$*" = "-o stat= -p $TEST_SERVER_PID" ]; then
+  printf '%s\\n' "\${TEST_SERVER_STAT:-S}"
   exit 0
 fi
-if [ -n "$TEST_SERVER_UID$TEST_SERVER_RUID" ] && [ "$*" = "-o ruid= -o uid= -p $TEST_SERVER_PID" ]; then
+if [ "$*" = "-o ruid= -o uid= -p $TEST_SERVER_PID" ]; then
   printf '%s %s\\n' "\${TEST_SERVER_RUID:-$(id -u)}" "\${TEST_SERVER_UID:-$(id -u)}"
   exit 0
 fi
@@ -210,7 +211,7 @@ PATH=/usr/bin:/bin exec ps "$@"`,
 import * as Effect from "effect/Effect";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Command } from "effect/cli";
-import { sshHelperCommand } from ${JSON.stringify(NodePath.join(root, "apps/server/src/cli/sshHelper.ts"))};
+import { sshHelperCommand } from ${JSON.stringify(NodeURL.pathToFileURL(NodePath.join(root, "apps/server/src/cli/sshHelper.ts")).href)};
 await Effect.runPromise(Command.runWith(sshHelperCommand, { version: "1.2.3" })(process.argv.slice(2)).pipe(Effect.provide(NodeServices.layer)));
 `,
       );
@@ -233,9 +234,22 @@ esac
     using _serving = options.serviceServing
       ? holdLock(NodePath.join(runtime, "service-serving.lock"))
       : undefined;
-    const result = NodeChildProcess.spawnSync("/bin/sh", ["-s", "--", "test-target"], {
+    // Git for Windows supplies the POSIX shell for this simulated remote host.
+    const gitExec =
+      HostProcess.Platform.defaultValue() === "win32"
+        ? NodeChildProcess.execFileSync("git", ["--exec-path"], {
+            encoding: "utf8",
+            windowsHide: true,
+          }).trim()
+        : "";
+    const shell = gitExec ? NodePath.resolve(gitExec, "../../../usr/bin/sh.exe") : "/bin/sh";
+    const searchPath =
+      HostProcess.Platform.defaultValue() === "win32"
+        ? [bin, NodePath.dirname(shell)].join(NodePath.delimiter)
+        : `${bin}:/usr/bin:/bin`;
+    const result = NodeChildProcess.spawnSync(shell, ["-s", "--", "test-target"], {
       input: `kill() {
-  if [ "$1" = -0 ]; then command kill "$@"; else
+  if [ "$1" = -0 ]; then [ "$2" = "$TEST_SERVER_PID" ]; else
     printf 'kill %s\\n' "$*" >> "$HOME/events"
     return 1
   fi
@@ -246,8 +260,8 @@ ${script}`,
       env: {
         ...process.env,
         HOME: home,
-        PATH: `${bin}:/usr/bin:/bin`,
-        TEST_REAL_NODE: process.execPath,
+        PATH: searchPath,
+        TEST_REAL_NODE: process.execPath.replaceAll("\\", "/"),
         TEST_CLEAR_MARKER: options.clearMarkerOnReady ? "1" : "0",
         TEST_CLOCK_JUMP: options.clockJump === undefined ? "" : String(options.clockJump),
         TEST_SERVER_PID: String(process.pid),

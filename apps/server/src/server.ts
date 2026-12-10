@@ -1,3 +1,4 @@
+import * as TelegramBots from "./telegram/TelegramBots.ts";
 import * as ProviderEventLoggers from "@cheche/provider-core/server/ProviderEventLoggers";
 import * as DatabaseMigrationProgress from "./persistence/DatabaseMigrationProgress.ts";
 import type { RelayManagedEndpointRuntimeConfig } from "@cheche/contracts/relay";
@@ -772,6 +773,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   HeldHooksWaker.layer,
   layerThreadSettlementWorker,
   layerIdleCompactionWorker,
+  TelegramBots.layer.pipe(Layer.provide(ServerSecretStore.layer)),
   StorageCleanup.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
   DatabaseStorage.layer.pipe(
     Layer.provide(ProjectionMaintenance.layer),

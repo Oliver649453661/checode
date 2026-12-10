@@ -690,6 +690,7 @@ private constructor(
         "checkmark" -> "ic_che_check"
         "arrow.clockwise" -> "ic_che_refresh"
         "folder" -> "ic_che_folder"
+        "person.2" -> "ic_che_users"
         "globe" -> "ic_che_globe"
         "xmark" -> "ic_che_close"
         "sidebar.right" -> "ic_che_sidebar_right"

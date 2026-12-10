@@ -78,6 +78,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.fanoutRecordFailure]: "server",
   [WS_METHODS.fanoutResults]: "server",
   [WS_METHODS.serverPreviewWorktreeCleanup]: "server",
+  [WS_METHODS.serverTelegramBots]: "server",
   [WS_METHODS.serverApplyWorktreeCleanup]: "server",
   [WS_METHODS.serverRunStorageCleanup]: "server",
   [WS_METHODS.serverGetStorageCleanupReport]: "server",

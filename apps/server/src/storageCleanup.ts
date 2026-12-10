@@ -1539,7 +1539,8 @@ const make = Effect.gen(function* () {
     ];
     for (const thread of candidates) {
       const settings = resolveWorktreeCleanup(serverSettings, thread.projectId);
-      if (!manual && !worktreeCleanupEnabled(settings) || isWslSharePath(thread.worktreePath!)) continue;
+      if ((!manual && !worktreeCleanupEnabled(settings)) || isWslSharePath(thread.worktreePath!))
+        continue;
       const worktreePath = path.resolve(thread.worktreePath!);
       const worktreeKey = yield* canonical(worktreePath);
       const selected = manual?.mode === "apply" ? manual.selected.get(thread.id) : undefined;
@@ -1641,13 +1642,11 @@ const make = Effect.gen(function* () {
             () => Effect.succeed(false),
           ),
         );
-        // Threads bound to another checkout in this task folder share it, since removal takes the whole folder.
+        // Threads bound to another checkout or a subdirectory inside the removed folder share it.
         const threadsElsewhereInFolder = (keys: ReadonlyArray<string>) =>
-          taskFolder === null
-            ? Effect.succeed(0)
-            : Effect.filter(keys, (key) =>
-                key === worktreeKey ? Effect.succeed(false) : occupies(guardedPaths, key),
-              ).pipe(Effect.map((nested) => nested.length));
+          Effect.filter(keys, (key) =>
+            key === worktreeKey ? Effect.succeed(false) : occupies(guardedPaths, key),
+          ).pipe(Effect.map((nested) => nested.length));
         if (!exists) return;
         if (!worktreeCleanupEnabled(settings)) return keep("no cleanup rules enabled");
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
@@ -2097,7 +2096,11 @@ const make = Effect.gen(function* () {
           if (!eligible && remote !== null && settings.worktreeOnMerge && thread.branch !== null) {
             const pullRequest = yield* gitManager.branchPullRequest(
               { cwd: worktreePath, branch: thread.branch },
-              { refresh: manual?.mode !== "preview", retryFailure: trigger === "manual", includeHeadRepository: true },
+              {
+                refresh: manual?.mode !== "preview",
+                retryFailure: trigger === "manual",
+                includeHeadRepository: true,
+              },
             );
             eligible = storageCleanupPullRequestMerged(pullRequest, {
               branch: thread.branch,
@@ -2120,7 +2123,11 @@ const make = Effect.gen(function* () {
               if (parent.branch === null || parent.branch === thread.branch) continue;
               const pullRequest = yield* gitManager.branchPullRequest(
                 { cwd: worktreePath, branch: parent.branch },
-                { refresh: manual?.mode !== "preview", retryFailure: trigger === "manual", includeHeadRepository: true },
+                {
+                  refresh: manual?.mode !== "preview",
+                  retryFailure: trigger === "manual",
+                  includeHeadRepository: true,
+                },
               );
               const headSha = pullRequest?.headSha;
               if (

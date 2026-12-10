@@ -40,6 +40,43 @@ import {
 import * as RpcAuthorization from "./RpcAuthorization.ts";
 
 describe("RPC authorization scopes", () => {
+  it.effect(
+    "requires both thread capabilities and access administration for a Telegram binding",
+    () =>
+      Effect.gen(function* () {
+        const tag = WS_METHODS.serverTelegramBots;
+        const group = WsRpcGroup.omit(
+          ...[...WsRpcGroup.requests.keys()].filter(
+            (other): other is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof tag> =>
+              other !== tag,
+          ),
+        );
+        let handled = 0;
+        const handler = group.toLayerHandler(tag, () =>
+          Effect.sync(() => {
+            handled++;
+            return { bots: [] };
+          }),
+        );
+        const scopes = [
+          AuthAccessWriteScope,
+          AuthOrchestrationReadScope,
+          AuthOrchestrationOperateScope,
+        ] as const;
+        const call = (held: Parameters<typeof RpcAuthorization.layer>[0]) =>
+          RpcTest.makeClient(group).pipe(
+            Effect.flatMap((client) => client[tag]({ action: "disconnect", botId: "fixture" })),
+            Effect.provide(Layer.merge(handler, RpcAuthorization.layer(held))),
+          );
+        for (const missing of scopes) {
+          const denial = yield* Effect.flip(call(scopes.filter((scope) => scope !== missing)));
+          expect(denial).toMatchObject({ requiredPermission: missing });
+        }
+        expect(handled).toBe(0);
+        yield* call(scopes);
+        expect(handled).toBe(1);
+      }),
+  );
   it("declares exactly one scope for every RPC in the server group", () => {
     expect(new Set(Object.keys(RPC_REQUIRED_SCOPES))).toEqual(new Set(WsRpcGroup.requests.keys()));
   });
