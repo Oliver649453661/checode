@@ -4,10 +4,12 @@ import { LayersIcon } from "lucide-react";
 
 import { Alert, AlertDescription } from "../ui/alert";
 
-const PROVIDER_NAMES = new Map<string, { readonly name: string; readonly dirKey: string }>([
+const PROVIDER_NAMES = new Map<
+  string,
+  { readonly name: string; readonly dirKey: "codex" | "claude" }
+>([
   ["codex", { name: "Codex", dirKey: "codex" }],
   ["claudeAgent", { name: "Claude", dirKey: "claude" }],
-  ["kiro", { name: "Kiro", dirKey: "kiro" }],
 ]);
 
 /** Explains CheCode's automatic per-instance multi-account credential isolation. */
@@ -25,20 +27,31 @@ export function MultipleAccountsNote({
   const profileDir =
     meta.dirKey === "codex"
       ? `<stateDir>/providers/codex/${accountSlot}/shadow`
-      : `~/.che/accounts/${meta.dirKey}/${accountSlot}`;
+      : `<stateDir>/accounts/claude/${accountSlot}`;
   return (
     <Alert variant="info" role="note">
       <LayersIcon aria-hidden />
       <AlertDescription>
         <p>
-          <T>
-            Multi-account isolation enabled: this <Var>{meta.name}</Var> account uses an independent
-            profile directory (
-            <code className="select-text">
-              <Var>{profileDir}</Var>
-            </code>
-            ) so multiple accounts can stay signed in simultaneously and switch mid-thread.
-          </T>
+          {meta.dirKey === "codex" ? (
+            <T>
+              Multi-account isolation enabled: this <Var>{meta.name}</Var> account uses a shadow
+              profile directory (
+              <code className="select-text">
+                <Var>{profileDir}</Var>
+              </code>
+              ) so multiple accounts can stay signed in simultaneously and switch mid-thread.
+            </T>
+          ) : (
+            <T>
+              Multi-account isolation enabled: this <Var>{meta.name}</Var> account uses an
+              independent config directory (
+              <code className="select-text">
+                <Var>{profileDir}</Var>
+              </code>
+              ) so multiple accounts can stay signed in simultaneously without sharing credentials.
+            </T>
+          )}
         </p>
       </AlertDescription>
     </Alert>

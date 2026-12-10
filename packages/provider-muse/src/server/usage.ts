@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 
 import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
+import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
 import { providerProbeEnvironment } from "@cheche/provider-core/server/snapshotProbe";
 import {
   tokenCount,
@@ -13,6 +14,10 @@ import {
   type TranscriptUsageFormat,
   type UsageRecord,
 } from "@cheche/provider-core/server/usage";
+import {
+  resolveEffectiveProviderBinary,
+  withInAppProviderEnvironment,
+} from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import type { MuseSettings } from "../settings.ts";
 import { makeMuseEnvironment } from "./sdk.ts";
@@ -128,14 +133,30 @@ export const museUsageReader: ProviderUsageReader<
   ) {
     const path = yield* Path.Path;
     const home = yield* HostProcess.HomeDirectory;
+    const platform = yield* HostProcess.Platform;
+    const hostOption = yield* Effect.serviceOption(ProviderHost.ProviderHost);
     const usageHome = yield* MuseUsageHome.MuseUsageHome;
-    const processEnvironment = yield* mergeProviderInstanceEnvironment(
+    const mergedEnvironment = yield* mergeProviderInstanceEnvironment(
       Object.entries(environment).flatMap(([name, value]) =>
         value === undefined ? [] : [{ name, value, sensitive: false }],
       ),
       yield* HostProcess.Environment,
     );
-    const binaryPath = expandHomePath(config?.binaryPath ?? "muse", home);
+    const processEnvironment = Option.isSome(hostOption)
+      ? withInAppProviderEnvironment(hostOption.value.paths.baseDir, mergedEnvironment)
+      : mergedEnvironment;
+    const configuredBinary = config?.binaryPath?.trim() ?? "";
+    const binaryPath = Option.isSome(hostOption)
+      ? resolveEffectiveProviderBinary({
+          configuredPath: configuredBinary,
+          defaultCommand: "muse",
+          cliId: "muse",
+          baseDir: hostOption.value.paths.baseDir,
+          env: processEnvironment,
+          homeDirectory: home,
+          platform,
+        })
+      : expandHomePath(configuredBinary || "muse", home);
     const museHome = yield* usageHome.resolve({
       binaryPath,
       environment: providerProbeEnvironment(makeMuseEnvironment(processEnvironment)),

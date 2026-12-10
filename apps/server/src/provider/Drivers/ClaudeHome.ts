@@ -1,4 +1,8 @@
-import type { ClaudeSettings, ProviderInstanceEnvironment } from "@cheche/contracts";
+import type {
+  ClaudeSettings,
+  ProviderInstanceEnvironment,
+  ProviderInstanceId,
+} from "@cheche/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -16,15 +20,36 @@ import { readClaudeSettingsEnv } from "./ClaudeSkills.ts";
 
 const quotePath = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 
+export const resolveAutoIsolatedClaudeHomePath = Effect.fn("resolveAutoIsolatedClaudeHomePath")(
+  function* (
+    stateDir: string | undefined,
+    instanceId: ProviderInstanceId,
+    config: Pick<ClaudeSettings, "homePath">,
+    environment?: NodeJS.ProcessEnv,
+  ): Effect.fn.Return<string, never, Path.Path> {
+    const path = yield* Path.Path;
+    if (
+      stateDir &&
+      instanceId !== "claudeAgent" &&
+      config.homePath.trim().length === 0 &&
+      !environment?.CLAUDE_CONFIG_DIR?.trim()
+    ) {
+      return path.join(stateDir, "accounts", "claude", instanceId);
+    }
+    return config.homePath;
+  },
+);
+
 export const resolveClaudeHomePath = Effect.fn("resolveClaudeHomePath")(function* (
   config: Pick<ClaudeSettings, "homePath">,
   environment?: NodeJS.ProcessEnv,
+  baseDir?: string,
 ): Effect.fn.Return<string, never, Path.Path> {
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
   const homePath = config.homePath.trim();
   if (homePath.length > 0) {
-    return path.resolve(expandHomePath(homePath, home));
+    return path.resolve(expandHomePath(homePath, home, baseDir));
   }
   // Inherited env vars are not shell-expanded, so a literal `~` stays literal.
   const inherited = environment?.CLAUDE_CONFIG_DIR?.trim() ?? "";
@@ -74,6 +99,10 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
   config: Pick<ClaudeSettings, "homePath" | "enabled">,
   instanceEnvironment: ProviderInstanceEnvironment | undefined,
   hostEnvironment: NodeJS.ProcessEnv,
+  options?: {
+    readonly instanceId?: ProviderInstanceId;
+    readonly stateDir?: string;
+  },
 ) {
   const baseEnvironment: NodeJS.ProcessEnv = {
     ...hostEnvironment,
@@ -88,8 +117,20 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
   );
   // A turned-off Claude never runs, so its settings stay unread.
   if (!config.enabled) return environment;
-  const settingsEntrypoint = (yield* readClaudeSettingsEnv(config, undefined, environment))
-    .CLAUDE_CODE_ENTRYPOINT;
+  const effectiveHomePath =
+    options?.instanceId !== undefined
+      ? yield* resolveAutoIsolatedClaudeHomePath(
+          options.stateDir,
+          options.instanceId,
+          config,
+          environment,
+        )
+      : config.homePath;
+  const settingsEntrypoint = (yield* readClaudeSettingsEnv(
+    { ...config, homePath: effectiveHomePath },
+    undefined,
+    environment,
+  )).CLAUDE_CODE_ENTRYPOINT;
   return settingsEntrypoint
     ? { ...environment, CLAUDE_CODE_ENTRYPOINT: settingsEntrypoint }
     : environment;

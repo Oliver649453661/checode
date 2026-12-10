@@ -5359,11 +5359,11 @@
   "8fd193dc021bfb86": "Claude、GPT 和 Gemini 等第三方模型的用量额度。",
   "0f3a7823d6ec8641": [["environment"], " 上的 ", ["provider"]],
   "ee4696ff17b7ca25": "在 Kiro CLI 中输入 /usage 可查看此账户的点数。",
-  "867b2d0b9acd00d5": "Antigravity 未能读取此账户的额度。",
   "91b5e485c2265076": "Antigravity CLI 查询剩余额度时提示地区受限。",
-  "ea4ac291ff18816b": "请更新 Antigravity CLI，以便通过 agy usage --json 读取额度。",
-  "ac26aa8cd6e3115a": "Antigravity CLI 可查询个人 Google 账号的套餐额度。",
-  "a77ef4c2ce0951f4": "未能启动 Antigravity CLI 来查询此账户的额度。",
+  "f9ecb0c6a92e4467": "请将 Antigravity 更新至 1.5.22 或更高版本以查看额度。",
+  "e06e5bd5f6109ff3": "请登录 Google 账号以查看 Antigravity 额度。",
+  "ebd46cc549c29786": "未能读取 Antigravity 额度，请刷新提供方状态重试。",
+  "fb45786cece0bdf7": "Antigravity 未返回可用的额度信息。",
   "a21dbd7ae29bb35d": "fx 未能读取当前提供方的账户用量。",
   "68bb47025e56123f": "当前 fx 连接未提供账户额度。",
   "f1c98a63bc0316eb": "此 fx 账户未报告周期额度或消费上限。",
@@ -16630,13 +16630,13 @@
   "111dbc8f88feacff": "没有匹配的语言。",
   "003aa9115365f752": "排序方式",
   "736406a96ddadcd8": "仅已下载",
-  "0040bbee24eefe0b": [
-    "Multi-account isolation enabled: this ",
+  "4e998e2ab6b42917": [
+    "已启用多账号隔离：此 ",
     {
       "i": 1,
       "v": "v"
     },
-    " account uses an independent profile directory (",
+    " 账号使用影子配置目录（",
     {
       "t": "code",
       "i": 2,
@@ -16645,7 +16645,24 @@
         "v": "v"
       }
     },
-    ") so multiple accounts can stay signed in simultaneously and switch mid-thread."
+    "），多个账号可同时保持登录并在同一会话中途切换。"
+  ],
+  "dab9040af14f6f03": [
+    "已启用多账号隔离：此 ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " 账号使用独立配置目录（",
+    {
+      "t": "code",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
+    },
+    "），多个账号可同时保持登录且不共享凭据。"
   ],
   "b8ab62b9a12a592f": "会话完成、失败或需要输入或批准时发送系统提醒。仅在此设备上打开 CheCode 时生效。",
   "8f3543ce0f2efc8f": "通知功能需要通过 HTTPS 访问的受支持浏览器，或使用桌面应用。仍可选择“仅声音”。",

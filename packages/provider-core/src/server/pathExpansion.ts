@@ -12,6 +12,13 @@ const HOME_PATH_VARIABLES = new Set([
   "GROK_HOME",
   "KIRO_HOME",
   "GEMINI_CLI_HOME",
+  "PI_CODING_AGENT_DIR",
+  "PI_CODING_AGENT_SESSION_DIR",
+  "OPENCODE_CONFIG_DIR",
+  "OPENCODE_DATA_DIR",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
 ]);
 
 export function expandHomeVariable(

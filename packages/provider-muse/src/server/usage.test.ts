@@ -245,4 +245,64 @@ describe("Muse history discovery", () => {
       expect(create).toHaveBeenCalledTimes(1);
     }).pipe(Effect.provide([NodeServices.layer, NodeCrypto.layer]), onPath),
   );
+
+  it.effect("falls back to the managed Muse binary when ProviderHost is available", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "muse-managed-base-" });
+      const platform = yield* HostProcess.Platform;
+      const exeName = platform === "win32" ? "muse.exe" : "muse";
+      const managedExe = path.join(
+        baseDir,
+        "providers",
+        "bin",
+        "muse",
+        "versions",
+        "1.0.0",
+        exeName,
+      );
+      yield* fileSystem.makeDirectory(path.dirname(managedExe), { recursive: true });
+      yield* fileSystem.writeFileString(managedExe, "");
+      yield* fileSystem.writeFileString(
+        path.join(baseDir, "providers", "setup.json"),
+        JSON.stringify({ muse: { version: "1.0.0" } }),
+      );
+      const hostLayer = Layer.succeed(ProviderHost, {
+        paths: { baseDir, stateDir: path.join(baseDir, "userdata") },
+      } as unknown as ProviderHost["Service"]);
+
+      using create = vi.spyOn(MuseSdk, "createMuseSdkHostEffect").mockReturnValue(
+        Effect.succeed({
+          initializeResult: { museHome: "/managed/muse-home" },
+          close: async () => {},
+        } as unknown as MuseSdk.MuseSdkHost),
+      );
+      if (museUsageReader.kind !== "transcripts") throw new Error("Expected a transcript reader");
+      const directories = yield* museUsageReader
+        .directories(
+          {
+            instanceId: ProviderInstanceId.make("muse"),
+            configured: true,
+            config: decodeSettings({ binaryPath: "" }),
+            environment: {},
+          },
+          AWAIT_REFRESH,
+        )
+        .pipe(
+          Effect.provide(
+            Layer.merge(hostLayer, Layer.fresh(MuseUsageHome.layer).pipe(Layer.provide(hostLayer))),
+          ),
+        );
+      expect(directories).toEqual([
+        { dir: path.join("/managed/muse-home", "sessions"), fileName: "session.jsonl" },
+      ]);
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ binaryPath: managedExe }));
+    }).pipe(
+      Effect.provide([NodeServices.layer, NodeCrypto.layer]),
+      onPath,
+      Effect.provideService(HostProcess.HomeDirectory, "/test-home"),
+      Effect.provideService(HostProcess.Environment, {}),
+    ),
+  );
 });

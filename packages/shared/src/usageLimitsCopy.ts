@@ -64,11 +64,11 @@ export function collectExternalUsageLinks(
 const cliQuotaNotices = new Map(
   [
     msg("Open /usage in Kiro CLI to view this account's credits."),
-    msg("Antigravity could not read this account's quota."),
     msg("Antigravity CLI reported a regional restriction while checking the remaining quota."),
-    msg("Update Antigravity CLI to read quotas with agy usage --json."),
-    msg("Antigravity CLI reports plan quotas for personal Google sign-ins."),
-    msg("Could not start Antigravity CLI to read this account's quota."),
+    msg("Update Antigravity to 1.5.22 or newer to see limits."),
+    msg("Sign in with Google to see Antigravity limits."),
+    msg("Could not read Antigravity limits. Refresh provider status to retry."),
+    msg("Antigravity did not return usable quota information."),
     msg("fx could not read the selected provider's account usage."),
     msg("The selected fx connection does not report an account quota."),
     msg("This fx account reports no plan window or spend cap."),

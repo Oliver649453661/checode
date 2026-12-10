@@ -21,6 +21,7 @@ import {
   makeAntigravityStderrHandler,
   makeAntigravityStdoutTransform,
   antigravityLoginResponse,
+  antigravityUsageEnvironment,
   parseAntigravityAuthorizationUrl,
   prepareAntigravityProfile,
 } from "./antigravityAuthSupport.ts";
@@ -98,6 +99,30 @@ describe("Antigravity process environment", () => {
         PYTHONUNBUFFERED: "1",
         ELECTRON_RUN_AS_NODE: "1",
       },
+    });
+  });
+
+  it("forces file-based token storage in `antigravityUsageEnvironment` so multi-account quota probes stay isolated", () => {
+    const env = antigravityUsageEnvironment(
+      {
+        PATH: "/usr/bin",
+        HTTP_PROXY: "http://127.0.0.1:7897",
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "0",
+        GEMINI_HOME: "/shared-gemini",
+      },
+      "/che/userdata/providers/antigravity/acct-2/usage-home",
+      undefined,
+    );
+
+    expect(env).toEqual({
+      PATH: "/usr/bin",
+      HTTP_PROXY: "http://127.0.0.1:7897",
+      HOME: "/che/userdata/providers/antigravity/acct-2/usage-home",
+      USERPROFILE: "/che/userdata/providers/antigravity/acct-2/usage-home",
+      SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
+      AGY_ACP_FORCE_FILE_STORAGE: "1",
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
     });
   });
 

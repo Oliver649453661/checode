@@ -1,5 +1,6 @@
 import * as NodeOS from "node:os";
 
+import { ProviderInstanceId } from "@cheche/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -97,6 +98,30 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
           (yield* mergeClaudeProcessEnvironment({ homePath, enabled: false }, instance, host))
             .CLAUDE_CODE_ENTRYPOINT,
         ).toBe("instance");
+      }),
+  );
+
+  it.effect(
+    "reads entrypoint settings from the auto-isolated directory for secondary Claude instances",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const stateDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-claude-state-" });
+        const isolatedDir = path.join(stateDir, "accounts", "claude", "claude-work");
+        yield* fileSystem.makeDirectory(isolatedDir, { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(isolatedDir, "settings.json"),
+          JSON.stringify({ env: { CLAUDE_CODE_ENTRYPOINT: "isolated-work" } }),
+        );
+
+        const merged = yield* mergeClaudeProcessEnvironment(
+          { homePath: "", enabled: true },
+          undefined,
+          {},
+          { instanceId: ProviderInstanceId.make("claude-work"), stateDir },
+        );
+        expect(merged.CLAUDE_CODE_ENTRYPOINT).toBe("isolated-work");
       }),
   );
 });

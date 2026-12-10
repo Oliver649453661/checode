@@ -5824,11 +5824,11 @@
   "8fd193dc021bfb86": "Usage allowance for third-party models such as Claude, GPT, and Gemini.",
   "0f3a7823d6ec8641": [["provider"], " on ", ["environment"]],
   "ee4696ff17b7ca25": "Open /usage in Kiro CLI to view this account's credits.",
-  "867b2d0b9acd00d5": "Antigravity could not read this account's quota.",
   "91b5e485c2265076": "Antigravity CLI reported a regional restriction while checking the remaining quota.",
-  "ea4ac291ff18816b": "Update Antigravity CLI to read quotas with agy usage --json.",
-  "ac26aa8cd6e3115a": "Antigravity CLI reports plan quotas for personal Google sign-ins.",
-  "a77ef4c2ce0951f4": "Could not start Antigravity CLI to read this account's quota.",
+  "f9ecb0c6a92e4467": "Update Antigravity to 1.5.22 or newer to see limits.",
+  "e06e5bd5f6109ff3": "Sign in with Google to see Antigravity limits.",
+  "ebd46cc549c29786": "Could not read Antigravity limits. Refresh provider status to retry.",
+  "fb45786cece0bdf7": "Antigravity did not return usable quota information.",
   "a21dbd7ae29bb35d": "fx could not read the selected provider's account usage.",
   "68bb47025e56123f": "The selected fx connection does not report an account quota.",
   "f1c98a63bc0316eb": "This fx account reports no plan window or spend cap.",
@@ -17685,13 +17685,13 @@
   "111dbc8f88feacff": "No languages match.",
   "003aa9115365f752": "Sort by",
   "736406a96ddadcd8": "Downloaded only",
-  "0040bbee24eefe0b": [
+  "4e998e2ab6b42917": [
     "Multi-account isolation enabled: this ",
     {
       "i": 1,
       "v": "v"
     },
-    " account uses an independent profile directory (",
+    " account uses a shadow profile directory (",
     {
       "t": "code",
       "i": 2,
@@ -17701,6 +17701,23 @@
       }
     },
     ") so multiple accounts can stay signed in simultaneously and switch mid-thread."
+  ],
+  "dab9040af14f6f03": [
+    "Multi-account isolation enabled: this ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " account uses an independent config directory (",
+    {
+      "t": "code",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
+    },
+    ") so multiple accounts can stay signed in simultaneously without sharing credentials."
   ],
   "b8ab62b9a12a592f": "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while CheCode is open.",
   "8f3543ce0f2efc8f": "Notifications need a supported browser over HTTPS, or the desktop app. Sound only is still available.",

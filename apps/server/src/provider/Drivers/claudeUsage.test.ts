@@ -1,7 +1,15 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ClaudeSettings, ProviderInstanceId } from "@cheche/contracts";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
+import * as ServerConfig from "../../config.ts";
 import { parseRateTable, priceUsage } from "../../usage/usagePricing.ts";
-import { claudeUsageFormat, parseClaudeLine } from "./claudeUsage.ts";
+import { claudeUsageFormat, claudeUsageReader, parseClaudeLine } from "./claudeUsage.ts";
 
 function claudeLine(overrides: {
   messageId: string;
@@ -182,4 +190,63 @@ describe("Claude cache write pricing", () => {
     // 0.4M x $6.25/M + 0.6M x $10/M
     expect(priceUsage(rates, record).costUsd).toBeCloseTo(8.5, 9);
   });
+});
+
+describe("claudeUsageReader.directories", () => {
+  const decodeSettings = Schema.decodeSync(ClaudeSettings);
+
+  it.effect("scans the auto-isolated account directory for secondary Claude instances", () =>
+    Effect.gen(function* () {
+      if (claudeUsageReader.kind !== "transcripts") throw new Error("Expected a transcript reader");
+      const path = yield* Path.Path;
+      const serverConfig = yield* ServerConfig.ServerConfig;
+
+      const primary = yield* claudeUsageReader.directories(
+        {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          config: decodeSettings({}),
+          environment: {},
+          configured: true,
+        },
+        { awaitRefresh: false },
+      );
+      expect(primary).toEqual([{ dir: path.resolve("/home/ada", ".claude", "projects") }]);
+
+      const secondary = yield* claudeUsageReader.directories(
+        {
+          instanceId: ProviderInstanceId.make("claude-work"),
+          config: decodeSettings({}),
+          environment: {},
+          configured: true,
+        },
+        { awaitRefresh: false },
+      );
+      expect(secondary).toEqual([
+        {
+          dir: path.resolve(serverConfig.stateDir, "accounts", "claude", "claude-work", "projects"),
+        },
+      ]);
+
+      const explicit = yield* claudeUsageReader.directories(
+        {
+          instanceId: ProviderInstanceId.make("claude-custom"),
+          config: decodeSettings({ homePath: "~/.claude_custom" }),
+          environment: {},
+          configured: true,
+        },
+        { awaitRefresh: false },
+      );
+      expect(explicit).toEqual([{ dir: path.resolve("/home/ada", ".claude_custom", "projects") }]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          Layer.succeed(HostProcess.HomeDirectory, "/home/ada"),
+          ServerConfig.ServerConfig.layerTest("/workspace", { prefix: "che-claude-usage-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
+    ),
+  );
 });

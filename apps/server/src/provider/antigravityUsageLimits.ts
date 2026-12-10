@@ -19,10 +19,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { collectUint8StreamText } from "@cheche/provider-core/server/collectStreamText";
-import {
-  clampPercent,
-  makeUnavailableUsageLimits,
-} from "@cheche/provider-core/server/usageLimits";
+import { clampPercent, makeUnavailableUsageLimits } from "@cheche/provider-core/server/usageLimits";
 
 import {
   antigravityUsageEnvironment,
@@ -36,8 +33,12 @@ const ANTIGRAVITY_USAGE_MIN_VERSION = "1.5.22";
 const UPDATE_MESSAGE = `Update Antigravity to ${ANTIGRAVITY_USAGE_MIN_VERSION} or newer to see limits.`;
 const SIGN_IN_MESSAGE = "Sign in with Google to see Antigravity limits.";
 const FAILED_MESSAGE = "Could not read Antigravity limits. Refresh provider status to retry.";
+const EMPTY_QUOTA_MESSAGE = "Antigravity did not return usable quota information.";
 const REGIONAL_RESTRICTION_MESSAGE =
   "Antigravity CLI reported a regional restriction while checking the remaining quota.";
+
+const REGIONAL_RESTRICTION_PATTERN =
+  /not eligible for Antigravity,\s+because it is not (?:currently )?available in your (?:location|country|region)|not (?:currently )?available in your (?:location|country|region)|unsupported (?:location|country|region)/i;
 
 const UsageBucket = Schema.Struct({
   id: Schema.String,
@@ -45,6 +46,7 @@ const UsageBucket = Schema.Struct({
   window: Schema.optional(Schema.String),
   remaining_fraction: Schema.optional(Schema.Number),
   reset_time: Schema.optional(Schema.String),
+  disabled: Schema.optional(Schema.Boolean),
 });
 
 const UsageOutput = Schema.Struct({
@@ -72,7 +74,7 @@ const WINDOWS: Record<
 };
 
 /** Maps `agy usage --json` output; groups such as Gemini and Claude/GPT are metered apart. */
-function antigravityUsageOutputToLimits(
+export function parseAntigravityUsageOutput(
   stdout: string,
   checkedAt: string,
 ): ServerProviderUsageLimits {
@@ -87,6 +89,7 @@ function antigravityUsageOutputToLimits(
   const windows: ServerProviderUsageWindow[] = [];
   for (const group of decoded.value.command.data.groups) {
     for (const bucket of group.buckets ?? []) {
+      if (bucket.disabled) continue;
       const fraction = bucket.remaining_fraction;
       if (fraction === undefined || !Number.isFinite(fraction)) continue;
       const window = WINDOWS[bucket.window ?? ""];
@@ -111,8 +114,50 @@ function antigravityUsageOutputToLimits(
     : makeUnavailableUsageLimits({
         checkedAt,
         reason: "probeFailed",
-        message: "Antigravity did not return usable quota information.",
+        message: EMPTY_QUOTA_MESSAGE,
       });
+}
+
+export function classifyAntigravityUsageFailure(
+  stderr: string,
+  checkedAt: string,
+): ServerProviderUsageLimits | undefined {
+  if (/please sign in/i.test(stderr)) {
+    return makeUnavailableUsageLimits({
+      checkedAt,
+      reason: "unsupported",
+      message: SIGN_IN_MESSAGE,
+    });
+  }
+  if (REGIONAL_RESTRICTION_PATTERN.test(stderr)) {
+    return makeUnavailableUsageLimits({
+      checkedAt,
+      reason: "probeFailed",
+      message: REGIONAL_RESTRICTION_MESSAGE,
+    });
+  }
+  // An unversioned custom or PATH executable has no known version until it rejects the subcommand.
+  if (
+    /unexpected argument "usage"|unknown command|flag provided but not defined|unknown flag/i.test(
+      stderr,
+    )
+  ) {
+    return makeUnavailableUsageLimits({
+      checkedAt,
+      reason: "unsupported",
+      message: UPDATE_MESSAGE,
+    });
+  }
+  return undefined;
+}
+
+function summarizeUsageStderr(stderr: string): string | undefined {
+  const firstLine = stderr
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return undefined;
+  return firstLine.replace(/Bearer\s+\S+/giu, "Bearer [redacted]").slice(0, 200);
 }
 
 export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(function* (input: {
@@ -192,35 +237,13 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       ],
       { concurrency: "unbounded" },
     );
-    if (Number(exitCode) === 0) return antigravityUsageOutputToLimits(stdout.text, checkedAt);
-    if (/please sign in/i.test(stderr.text)) {
-      return makeUnavailableUsageLimits({
-        checkedAt,
-        reason: "unsupported",
-        message: SIGN_IN_MESSAGE,
-      });
-    }
-    if (
-      /not eligible for Antigravity,\s+because it is not (?:currently )?available in your location/i.test(
-        stderr.text,
-      )
-    ) {
-      return makeUnavailableUsageLimits({
-        checkedAt,
-        reason: "probeFailed",
-        message: REGIONAL_RESTRICTION_MESSAGE,
-      });
-    }
-    // An unversioned custom or PATH executable has no known version until it rejects the subcommand.
-    if (/unexpected argument "usage"|unknown command|flag provided but not defined|unknown flag/i.test(stderr.text)) {
-      return makeUnavailableUsageLimits({
-        checkedAt,
-        reason: "unsupported",
-        message: UPDATE_MESSAGE,
-      });
-    }
+    if (Number(exitCode) === 0) return parseAntigravityUsageOutput(stdout.text, checkedAt);
+    const classified = classifyAntigravityUsageFailure(stderr.text, checkedAt);
+    if (classified !== undefined) return classified;
+    const detail = summarizeUsageStderr(stderr.text);
     return yield* Effect.logWarning("Antigravity usage read failed.", {
       exitCode: Number(exitCode),
+      ...(detail === undefined ? {} : { detail }),
     }).pipe(
       Effect.as(
         makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed", message: FAILED_MESSAGE }),

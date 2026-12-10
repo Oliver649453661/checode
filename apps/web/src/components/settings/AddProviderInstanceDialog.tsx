@@ -397,14 +397,7 @@ export function AddProviderInstanceDialog({
             ...rawDraft,
             setupMode: "existing",
           }
-        : driver === "claudeAgent"
-          ? {
-              ...rawDraft,
-              ...(typeof rawDraft.homePath === "string" && rawDraft.homePath.trim().length > 0
-                ? {}
-                : { homePath: `~/.che/accounts/claude/${instanceId}` }),
-            }
-          : rawDraft;
+        : rawDraft;
     const hasConfig = Object.keys(config).length > 0;
     const normalizedAccentColor = normalizeProviderAccentColor(accentColor);
 

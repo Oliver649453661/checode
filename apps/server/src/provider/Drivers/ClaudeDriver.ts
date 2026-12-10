@@ -73,6 +73,7 @@ import {
   makeClaudeContinuationGroupKey,
   makeClaudeEnvironment,
   mergeClaudeProcessEnvironment,
+  resolveAutoIsolatedClaudeHomePath,
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
 import { makeClaudeAuth } from "../ClaudeAuth.ts";
@@ -139,24 +140,27 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const platform = yield* HostProcess.Platform;
     const processEnv = withInAppProviderEnvironment(
       host.paths.baseDir,
-      yield* mergeClaudeProcessEnvironment({ ...config, enabled }, environment, hostEnvironment),
+      yield* mergeClaudeProcessEnvironment({ ...config, enabled }, environment, hostEnvironment, {
+        instanceId,
+        stateDir,
+      }),
     );
     const fallbackContinuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
     });
     const homeDirectory = yield* HostProcess.HomeDirectory;
-    const autoIsolatedHome =
-      instanceId !== "claudeAgent" &&
-      config.homePath.trim().length === 0 &&
-      !processEnv.CLAUDE_CONFIG_DIR?.trim()
-        ? path.join(stateDir, "accounts", "claude", instanceId)
-        : config.homePath;
+    const autoIsolatedHome = yield* resolveAutoIsolatedClaudeHomePath(
+      stateDir,
+      instanceId,
+      config,
+      processEnv,
+    );
     const effectiveConfig = {
       ...config,
       enabled,
       homePath: autoIsolatedHome,
-      binaryPath: expandHomePath(config.binaryPath, homeDirectory),
+      binaryPath: expandHomePath(config.binaryPath, homeDirectory, host.paths.baseDir),
     } satisfies ClaudeSettings;
     const externalMaintenance = yield* makeClaudeMaintenanceResolution({
       binaryPath: effectiveConfig.binaryPath,

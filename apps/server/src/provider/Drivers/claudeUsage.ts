@@ -1,8 +1,8 @@
 import type { ClaudeSettings } from "@cheche/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
-import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
 import {
   parseTimestampMs,
   tokenCount,
@@ -10,7 +10,8 @@ import {
   type TranscriptUsageFormat,
   type UsageRecord,
 } from "@cheche/provider-core/server/usage";
-import * as HostProcess from "@cheche/shared/HostProcess";
+import * as ServerConfig from "../../config.ts";
+import { resolveAutoIsolatedClaudeHomePath, resolveClaudeHomePath } from "./ClaudeHome.ts";
 
 // Claude Code uses this model for local placeholders that never reached the API.
 export const CLAUDE_SYNTHETIC_MODEL = "<synthetic>";
@@ -136,14 +137,23 @@ export const claudeUsageReader: ProviderUsageReader<ClaudeSettings, Path.Path> =
   kind: "transcripts",
   provider: "claude",
   format: claudeUsageFormat,
-  directories: Effect.fn("claudeUsageReader.directories")(function* ({ config, environment }) {
+  directories: Effect.fn("claudeUsageReader.directories")(function* ({
+    instanceId,
+    config,
+    environment,
+  }) {
     if (config === undefined) return [];
     const path = yield* Path.Path;
-    const homeDirectory = yield* HostProcess.HomeDirectory;
-    const configured = config.homePath.trim();
-    const home = configured
-      ? expandHomePath(configured, homeDirectory)
-      : environment.CLAUDE_CONFIG_DIR?.trim() || path.join(homeDirectory, ".claude");
+    const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const stateDir = Option.isSome(serverConfig) ? serverConfig.value.stateDir : undefined;
+    const baseDir = Option.isSome(serverConfig) ? serverConfig.value.baseDir : undefined;
+    const homePath = yield* resolveAutoIsolatedClaudeHomePath(
+      stateDir,
+      instanceId,
+      config,
+      environment,
+    );
+    const home = yield* resolveClaudeHomePath({ homePath }, environment, baseDir);
     return [{ dir: path.resolve(home, "projects") }];
   }),
 };

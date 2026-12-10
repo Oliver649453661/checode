@@ -835,7 +835,8 @@ const resolveOpenCodeDataDirs = Effect.fn("resolveOpenCodeDataDirs")(function* (
     ?.split(",")
     .map((value) => value.trim())
     .filter(Boolean);
-  const dataHome = environment["XDG_DATA_HOME"]?.trim();
+  const rawDataHome = environment["XDG_DATA_HOME"]?.trim();
+  const dataHome = rawDataHome ? expandHomePath(rawDataHome, homeDirectory) : undefined;
   const defaults = [
     path.join(
       dataHome && path.isAbsolute(dataHome)

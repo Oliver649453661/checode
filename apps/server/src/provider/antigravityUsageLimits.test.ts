@@ -5,7 +5,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as HostProcess from "@cheche/shared/HostProcess";
 
-import { makeAntigravityUsageProbe } from "./antigravityUsageLimits.ts";
+import {
+  classifyAntigravityUsageFailure,
+  makeAntigravityUsageProbe,
+  parseAntigravityUsageOutput,
+} from "./antigravityUsageLimits.ts";
 
 // Recorded from `agy usage --json` 1.5.22 (descriptions trimmed).
 const USAGE_OUTPUT = {
@@ -221,4 +225,84 @@ describe("Antigravity usage limits", () => {
       expect(limits.unavailable?.message).toContain("regional restriction");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it("parses usage output and skips disabled buckets on every platform", () => {
+    const checkedAt = "2026-12-09T05:00:00.000Z";
+    const payload = {
+      ...USAGE_OUTPUT,
+      command: {
+        ...USAGE_OUTPUT.command,
+        data: {
+          groups: [
+            USAGE_OUTPUT.command.data.groups[0],
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                {
+                  id: "3p-weekly",
+                  name: "Weekly Limit Remaining",
+                  window: "weekly",
+                  remaining_fraction: 0,
+                  disabled: true,
+                },
+                {
+                  id: "3p-5h",
+                  name: "Five Hour Limit Remaining",
+                  window: "5h",
+                  remaining_fraction: 1,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    const limits = parseAntigravityUsageOutput(JSON.stringify(payload), checkedAt);
+    expect(limits.unavailable).toBeUndefined();
+    expect(limits.windows.map((window) => window.id)).toEqual([
+      "gemini-5h",
+      "gemini-weekly",
+      "3p-5h",
+    ]);
+  });
+
+  it.each([
+    {
+      stderr:
+        "Error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.",
+      reason: "probeFailed",
+      contains: "regional restriction",
+    },
+    {
+      stderr: "Error: Antigravity is not available in your country.",
+      reason: "probeFailed",
+      contains: "regional restriction",
+    },
+    {
+      stderr: "Error: unsupported region for this account",
+      reason: "probeFailed",
+      contains: "regional restriction",
+    },
+    {
+      stderr: "Error: Please sign in to view account usage.",
+      reason: "unsupported",
+      contains: "Sign in",
+    },
+    {
+      stderr: 'Error: unexpected argument "usage".',
+      reason: "unsupported",
+      contains: "1.5.22",
+    },
+  ])("classifies failure stderr across platforms: $stderr", ({ stderr, reason, contains }) => {
+    const classified = classifyAntigravityUsageFailure(stderr, "2026-12-09T05:00:00.000Z");
+    expect(classified?.windows).toEqual([]);
+    expect(classified?.unavailable?.reason).toBe(reason);
+    expect(classified?.unavailable?.message).toContain(contains);
+  });
+
+  it("leaves generic errors unclassified for fallback warning logging", () => {
+    expect(
+      classifyAntigravityUsageFailure("Error: network unreachable", "2026-12-09T05:00:00.000Z"),
+    ).toBeUndefined();
+  });
 });
