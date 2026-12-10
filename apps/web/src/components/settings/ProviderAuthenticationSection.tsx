@@ -113,7 +113,9 @@ export function ProviderAuthenticationSection({
   const draftId = `${auth?.flowId ?? ""}:${interaction?.id ?? ""}`;
   const values = draft.id === draftId ? draft.values : {};
   const url =
-    interaction?.type === "browser" || interaction?.type === "deviceCode"
+    interaction?.type === "browser" ||
+    interaction?.type === "deviceCode" ||
+    interaction?.type === "terminal"
       ? interaction.url
       : auth?.authorizationUrl;
 

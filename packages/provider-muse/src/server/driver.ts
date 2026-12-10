@@ -49,6 +49,10 @@ import {
   type ProviderSnapshotSettings,
 } from "@cheche/provider-core/server/snapshotSettings";
 import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdentity";
+import {
+  hasCliTerminalAuthRuntime,
+  makeCliTerminalAuthController,
+} from "@cheche/provider-core/server/cliTerminalAuth";
 
 const DRIVER_KIND = ProviderDriverKind.make("muse");
 const decodeMuseSettings = Schema.decodeSync(MuseSettings);
@@ -120,13 +124,24 @@ export const MuseDriver: ProviderDriver<
       driverKind: DRIVER_KIND,
       instanceId,
     });
-    const stampIdentity = withInstanceIdentity({
+    const canTerminalAuth = yield* hasCliTerminalAuthRuntime;
+    const stampInstanceIdentity = withInstanceIdentity({
       instanceId,
       driverKind: DRIVER_KIND,
       displayName,
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
+    const stampIdentity = (provider: Parameters<typeof stampInstanceIdentity>[0]) => {
+      const stamped = stampInstanceIdentity(provider);
+      return canTerminalAuth
+        ? {
+            ...stamped,
+            auth: { ...stamped.auth, canLogout: true },
+            setup: { canInstall: stamped.setup?.canInstall ?? false, canAuthenticate: true },
+          }
+        : stamped;
+    };
     // Only a running CLI reports usage; status probes cannot fetch it.
     const latestUsage = yield* Ref.make<ProviderUsageLimitsReport | undefined>(undefined);
     const usagePermit = yield* Semaphore.make(1);
@@ -272,6 +287,30 @@ export const MuseDriver: ProviderDriver<
       environment: processEnvironment,
       modelCatalog,
     });
+    const auth = canTerminalAuth
+      ? yield* makeCliTerminalAuthController({
+          instanceId,
+          displayName: displayName ?? "Muse Code",
+          credentialBinding: {
+            owner: "provider",
+            key: `muse:${processEnvironment.XDG_CONFIG_HOME?.trim() || "default"}`,
+          },
+          methods: [
+            {
+              id: "login",
+              name: "Muse Code login",
+              description: "Sign in with Muse Code in the terminal below.",
+              args: ["login"],
+            },
+          ],
+          defaultMethodId: "login",
+          logoutArgs: ["logout"],
+          resolveBinary: () => effectiveConfig.binaryPath,
+          cwd,
+          environment: () => processEnvironment,
+          onAfterAuth: snapshot.refresh,
+        })
+      : undefined;
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -279,6 +318,7 @@ export const MuseDriver: ProviderDriver<
       displayName,
       accentColor,
       enabled,
+      ...(auth ? { auth } : {}),
       snapshot: { ...snapshot, resolveMaintenance, refreshUsage: () => Effect.void },
       orchestrationAdapter,
       textGeneration,

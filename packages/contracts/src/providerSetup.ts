@@ -50,6 +50,7 @@ export const ProviderAuthInteraction = Schema.Union([
     id: SetupOperationId,
     output: Schema.String.check(Schema.isMaxLength(16_384)),
     outputOffset: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+    url: Schema.optionalKey(SignInUrl),
   }),
   Schema.Struct({
     type: Schema.Literal("credentials"),

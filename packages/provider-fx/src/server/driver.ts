@@ -32,6 +32,10 @@ import {
   type ProviderInstance,
 } from "@cheche/provider-core/server/driver";
 import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdentity";
+import {
+  hasCliTerminalAuthRuntime,
+  makeCliTerminalAuthController,
+} from "@cheche/provider-core/server/cliTerminalAuth";
 import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import { discoverFxSkills } from "./skills.ts";
 import {
@@ -115,13 +119,25 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
       driverKind: FX_DRIVER_KIND,
       instanceId,
     });
-    const stampIdentity = withInstanceIdentity({
+    const hasTerminalAuth = yield* hasCliTerminalAuthRuntime;
+    const stampInstanceIdentity = withInstanceIdentity({
       instanceId,
       driverKind: FX_DRIVER_KIND,
       displayName,
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
+    const stampIdentity = (provider: Parameters<typeof stampInstanceIdentity>[0]) => {
+      const stamped = stampInstanceIdentity(provider);
+      const canAuthenticate = hasTerminalAuth && (platform !== "win32" || stamped.installed);
+      return canAuthenticate
+        ? {
+            ...stamped,
+            auth: { ...stamped.auth, canLogout: false },
+            setup: { canInstall: stamped.setup?.canInstall ?? false, canAuthenticate: true },
+          }
+        : stamped;
+    };
     const effectiveConfig = {
       ...config,
       enabled,
@@ -249,6 +265,42 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
         ),
       );
 
+    const auth = hasTerminalAuth
+      ? yield* makeCliTerminalAuthController({
+          instanceId,
+          displayName: displayName ?? "fx",
+          credentialBinding: {
+            owner: "provider",
+            key: `fx:${processEnv.FX_HOME?.trim() || "default"}`,
+          },
+          methods: [
+            {
+              id: "gateway",
+              name: "Vercel AI Gateway (fx login)",
+              description: "Sign in to Vercel AI Gateway.",
+              args: ["login"],
+            },
+            {
+              id: "codex",
+              name: "Codex subscription (fx login codex)",
+              description: "Connect your Codex subscription to fx.",
+              args: ["login", "codex"],
+            },
+            {
+              id: "grok",
+              name: "Grok subscription (fx login grok)",
+              description: "Connect your Grok subscription to fx.",
+              args: ["login", "grok"],
+            },
+          ],
+          defaultMethodId: "gateway",
+          resolveBinary: () => effectiveConfig.binaryPath,
+          cwd: host.paths.cwd,
+          environment: () => processEnv,
+          onAfterAuth: snapshot.refresh,
+        })
+      : undefined;
+
     return {
       instanceId,
       driverKind: FX_DRIVER_KIND,
@@ -256,6 +308,7 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
       displayName,
       accentColor,
       enabled,
+      ...(auth ? { auth } : {}),
       snapshot,
       snapshotForCwd: (cwd) =>
         !effectiveConfig.enabled

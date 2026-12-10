@@ -40,6 +40,10 @@ import {
   resolveProviderMaintenanceCapabilitiesEffect,
 } from "@cheche/provider-core/server/maintenanceResolver";
 import {
+  hasCliTerminalAuthRuntime,
+  makeCliTerminalAuthController,
+} from "@cheche/provider-core/server/cliTerminalAuth";
+import {
   haveProviderSnapshotSettingsChanged,
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
@@ -110,12 +114,23 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
       driverKind: DRIVER_KIND,
       instanceId,
     });
-    const stampIdentity = withInstanceIdentity({
+    const canTerminalAuth = yield* hasCliTerminalAuthRuntime;
+    const stampInstanceIdentity = withInstanceIdentity({
       instanceId,
       displayName,
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
+    const stampIdentity = (provider: Parameters<typeof stampInstanceIdentity>[0]) => {
+      const stamped = stampInstanceIdentity(provider);
+      return canTerminalAuth
+        ? {
+            ...stamped,
+            auth: { ...stamped.auth, canLogout: false },
+            setup: { canInstall: stamped.setup?.canInstall ?? false, canAuthenticate: true },
+          }
+        : stamped;
+    };
     const homeDirectory = yield* HostProcess.HomeDirectory;
     const platform = yield* HostProcess.Platform;
     const effectiveConfig = {
@@ -229,6 +244,31 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
       ),
     );
 
+    const auth = canTerminalAuth
+      ? yield* makeCliTerminalAuthController({
+          instanceId,
+          displayName: displayName ?? "Pi",
+          credentialBinding: {
+            owner: "provider",
+            key: `pi:${processEnv.PI_CODING_AGENT_DIR?.trim() || "default"}`,
+          },
+          methods: [
+            {
+              id: "login",
+              name: "Pi terminal (/login)",
+              description: "Run /login in the terminal below, then type /exit or press Ctrl+C.",
+              args: [],
+              allowNonZeroExit: true,
+            },
+          ],
+          defaultMethodId: "login",
+          resolveBinary: () => effectiveConfig.binaryPath,
+          cwd: host.paths.cwd,
+          environment: () => processEnv,
+          onAfterAuth: snapshot.refresh,
+        })
+      : undefined;
+
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -236,6 +276,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
       displayName,
       accentColor,
       enabled,
+      ...(auth ? { auth } : {}),
       snapshot,
       snapshotForCwd: (workspaceCwd) =>
         !effectiveConfig.enabled

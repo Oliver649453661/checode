@@ -19,6 +19,10 @@ import {
 import { ProviderDriverError } from "@cheche/provider-core/server/errors";
 import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdentity";
+import {
+  hasCliTerminalAuthRuntime,
+  makeCliTerminalAuthController,
+} from "@cheche/provider-core/server/cliTerminalAuth";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@cheche/provider-core/server/maintenanceResolver";
 import { makeManagedServerProvider } from "@cheche/provider-core/server/managedProvider";
 import { withUsageAccess } from "@cheche/provider-core/server/usageLimits";
@@ -118,13 +122,24 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       driverKind: DRIVER_KIND,
       instanceId,
     });
-    const stampIdentity = withInstanceIdentity({
+    const canTerminalAuth = yield* hasCliTerminalAuthRuntime;
+    const stampInstanceIdentity = withInstanceIdentity({
       instanceId,
       driverKind: DRIVER_KIND,
       displayName,
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
+    const stampIdentity = (provider: Parameters<typeof stampInstanceIdentity>[0]) => {
+      const stamped = stampInstanceIdentity(provider);
+      return canTerminalAuth
+        ? {
+            ...stamped,
+            auth: { ...stamped.auth, canLogout: true },
+            setup: { canInstall: stamped.setup?.canInstall ?? false, canAuthenticate: true },
+          }
+        : stamped;
+    };
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(initialLive.config);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<KiroSettings>>({
       resolveMaintenance: () => Effect.succeed(MAINTENANCE),
@@ -183,6 +198,31 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
         ),
       );
 
+    const auth = canTerminalAuth
+      ? yield* makeCliTerminalAuthController({
+          instanceId,
+          displayName: displayName ?? "Kiro",
+          credentialBinding: {
+            owner: "provider",
+            key: `kiro:${initialLive.env.KIRO_HOME?.trim() || "default"}`,
+          },
+          methods: [
+            {
+              id: "login",
+              name: "Kiro CLI login",
+              description: "Sign in with Kiro CLI in the terminal below.",
+              args: ["login"],
+            },
+          ],
+          defaultMethodId: "login",
+          logoutArgs: ["logout"],
+          resolveBinary: () => resolveLiveKiro().config.binaryPath,
+          cwd: host.paths.cwd,
+          environment: () => resolveLiveKiro().env,
+          onAfterAuth: snapshot.refresh,
+        })
+      : undefined;
+
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -190,6 +230,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       displayName,
       accentColor,
       enabled,
+      ...(auth ? { auth } : {}),
       snapshot,
       orchestrationAdapter,
       textGeneration: unsupportedTextGeneration,

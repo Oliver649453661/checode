@@ -193,6 +193,10 @@
       "types": "./src/server/usageLimits.ts",
       "import": "./src/server/usageLimits.ts"
     },
+    "./server/cliTerminalAuth": {
+      "types": "./src/server/cliTerminalAuth.ts",
+      "import": "./src/server/cliTerminalAuth.ts"
+    },
     "./server/providerAuthTerminal": {
       "types": "./src/server/providerAuthTerminal.ts",
       "import": "./src/server/providerAuthTerminal.ts"

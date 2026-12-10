@@ -80,6 +80,10 @@ import {
   type ProviderInstance,
 } from "@cheche/provider-core/server/driver";
 import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdentity";
+import {
+  hasCliTerminalAuthRuntime,
+  makeCliTerminalAuthController,
+} from "@cheche/provider-core/server/cliTerminalAuth";
 import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import { providerProbeEnvironment } from "@cheche/provider-core/server/snapshotProbe";
 import {
@@ -299,13 +303,26 @@ export const OpenCodeDriver: ProviderDriver<
       driverKind: DRIVER_KIND,
       instanceId,
     });
-    const stampIdentity = withInstanceIdentity({
+    const canTerminalAuth =
+      (!config.serverUrl.trim() || isLocalOpenCodeServerUrl(config.serverUrl)) &&
+      (yield* hasCliTerminalAuthRuntime);
+    const stampInstanceIdentity = withInstanceIdentity({
       instanceId,
       driverKind: DRIVER_KIND,
       displayName,
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
+    const stampIdentity = (provider: Parameters<typeof stampInstanceIdentity>[0]) => {
+      const stamped = stampInstanceIdentity(provider);
+      return canTerminalAuth
+        ? {
+            ...stamped,
+            auth: { ...stamped.auth, canLogout: false },
+            setup: { canInstall: stamped.setup?.canInstall ?? false, canAuthenticate: true },
+          }
+        : stamped;
+    };
     const resolveLiveBinary = () =>
       resolveEffectiveProviderBinary({
         configuredPath: config.binaryPath,
@@ -870,6 +887,40 @@ export const OpenCodeDriver: ProviderDriver<
       ),
     );
 
+    const invalidateCaches = openCode2Server.forget.pipe(
+      Effect.andThen(serverOwner.closeIdle ?? Effect.void),
+    );
+    const auth = canTerminalAuth
+      ? yield* makeCliTerminalAuthController({
+          instanceId,
+          displayName: displayName ?? "OpenCode",
+          credentialBinding: {
+            owner: "provider",
+            key: `opencode:${processEnv.OPENCODE_DATA_DIR?.trim() || processEnv.XDG_DATA_HOME?.trim() || "default"}`,
+          },
+          methods: [
+            {
+              id: "login",
+              name: "Connect provider (opencode auth login)",
+              description:
+                "Sign in to Google AI Ultra, OpenAI, Anthropic, OpenCode Go, or add an API key.",
+              args: ["auth", "login"],
+            },
+            {
+              id: "logout",
+              name: "Disconnect provider (opencode auth logout)",
+              description: "Remove saved credentials for an OpenCode provider.",
+              args: ["auth", "logout"],
+            },
+          ],
+          defaultMethodId: "login",
+          resolveBinary: () => effectiveConfig.binaryPath,
+          cwd: host.paths.cwd,
+          environment: () => processEnv,
+          onAfterAuth: invalidateCaches.pipe(Effect.andThen(snapshot.refresh)),
+        })
+      : undefined;
+
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -877,6 +928,7 @@ export const OpenCodeDriver: ProviderDriver<
       displayName,
       accentColor,
       enabled,
+      ...(auth ? { auth } : {}),
       snapshot,
       // A scan never installs OpenCode: without an offline probe result it fails and keeps the
       // last inventory rather than guessing 1.x.
@@ -982,7 +1034,7 @@ export const OpenCodeDriver: ProviderDriver<
               ),
             ),
       workspaceRescans: Stream.merge(catalogWatch.rescans, Stream.fromQueue(skillRescans)),
-      invalidateCaches: openCode2Server.forget,
+      invalidateCaches,
       afterUpdate,
       orchestrationAdapter,
       textGeneration,
