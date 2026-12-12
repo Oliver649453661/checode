@@ -124,16 +124,18 @@ it.live.each(
             assert.equal(runtime.homeLayout.mode, "direct");
           } else {
             assert.include(effective.config.homePath, instanceId);
-            assert.include(effective.config.homePath, "userdata/providers/codex");
+            assert.include(effective.config.homePath, path.join("userdata", "providers", "codex"));
             assert.equal(runtime.homeLayout.mode, "authOverlay");
             assert.equal(
-              yield* fs.readLink(path.join(effective.config.homePath, "sessions")),
-              path.join(sharedHome, "sessions"),
+              yield* fs.realPath(path.join(effective.config.homePath, "sessions")),
+              yield* fs.realPath(path.join(sharedHome, "sessions")),
             );
-            assert.equal(
-              yield* fs.readLink(path.join(effective.config.homePath, "config.toml")),
-              path.join(sharedHome, "config.toml"),
-            );
+            const configPath = path.join(effective.config.homePath, "config.toml");
+            if ((yield* HostProcess.Platform) === "win32") {
+              assert.equal(yield* fs.readFileString(configPath), "# shared config\n");
+            } else {
+              assert.equal(yield* fs.readLink(configPath), path.join(sharedHome, "config.toml"));
+            }
             assert.isFalse(yield* fs.exists(path.join(effective.config.homePath, "auth.json")));
           }
           assert.isUndefined(effective.environment.ACCESS_TOKEN);

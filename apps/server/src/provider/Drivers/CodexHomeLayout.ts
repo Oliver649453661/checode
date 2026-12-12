@@ -34,15 +34,20 @@ const KNOWN_SHARED_DIRECTORIES = [
 
 // auth.lock guards the shadow home's private auth.json.
 const PRIVATE_ENTRY_NAMES = new Set(["auth.json", "auth.lock", "models_cache.json"]);
+const ACCOUNT_MEMORY_DIRECTORIES = new Set(["memories", "memories_v2"]);
 // Codex writes originator-partitioned catalogs as models_cache.<originator>.json.
 const PARTITIONED_MODELS_CACHE_PATTERN = /^models_cache\.[^.]+\.json$/;
 
 function isPrivateEntryName(entryName: string): boolean {
-  return PRIVATE_ENTRY_NAMES.has(entryName) || PARTITIONED_MODELS_CACHE_PATTERN.test(entryName);
+  return (
+    PRIVATE_ENTRY_NAMES.has(entryName) ||
+    ACCOUNT_MEMORY_DIRECTORIES.has(entryName) ||
+    PARTITIONED_MODELS_CACHE_PATTERN.test(entryName)
+  );
 }
 
 // Finder maintains metadata separately for each directory, including shadow homes.
-const SHADOW_LOCAL_ENTRY_NAMES = new Set(["log", "memories", "tmp", ".DS_Store"]);
+const SHADOW_LOCAL_ENTRY_NAMES = new Set(["log", "tmp", ".DS_Store"]);
 // Shadow homes may create local runtime locks first; replace them with shared links because they guard shared state.
 const REPLACEABLE_SHARED_RUNTIME_ENTRIES = new Set([
   "mcp-oauth-locks",
@@ -259,6 +264,15 @@ const removePrivateSymlink = Effect.fn("CodexHomeLayout.removePrivateSymlink")(f
     linkPath: privatePath,
   });
   if (state._tag === "Symlink") {
+    if (ACCOUNT_MEMORY_DIRECTORIES.has(input.entryName)) {
+      // Remove only a link left by the old shared-home layout. Keep custom storage paths.
+      const platform = yield* HostProcess.Platform;
+      const target = path.resolve(input.effectiveHomePath, state.target);
+      const shared = path.join(input.sharedHomePath, input.entryName);
+      if (normalizePathForCompare(target, platform) !== normalizePathForCompare(shared, platform)) {
+        return;
+      }
+    }
     yield* input.fileSystem.remove(privatePath).pipe(
       Effect.catchTags({
         PlatformError: (cause) =>

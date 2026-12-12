@@ -6,6 +6,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { CodexSettings } from "@cheche/contracts";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import {
   CodexShadowHomeEntryConflictError,
   CodexShadowHomePathConflictError,
@@ -100,9 +101,9 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
 
           yield* materializeCodexShadowHome(layout);
 
-          const sessionsTarget = yield* fileSystem.readLink(path.join(shadowHome, "sessions"));
-          const configTarget = yield* fileSystem.readLink(path.join(shadowHome, "config.toml"));
-          const mcpOauthLocksTarget = yield* fileSystem.readLink(
+          const sessionsTarget = yield* fileSystem.realPath(path.join(shadowHome, "sessions"));
+          const configFile = path.join(shadowHome, "config.toml");
+          const mcpOauthLocksTarget = yield* fileSystem.realPath(
             path.join(shadowHome, "mcp-oauth-locks"),
           );
           const modelsCacheExists = yield* fileSystem.exists(
@@ -116,9 +117,22 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
             .readLink(path.join(shadowHome, "auth.lock"))
             .pipe(Effect.result);
 
-          expect(sessionsTarget).toBe(path.join(sharedHome, "sessions"));
-          expect(configTarget).toBe(path.join(sharedHome, "config.toml"));
-          expect(mcpOauthLocksTarget).toBe(path.join(sharedHome, "mcp-oauth-locks"));
+          expect(sessionsTarget).toBe(
+            yield* fileSystem.realPath(path.join(sharedHome, "sessions")),
+          );
+          if ((yield* HostProcess.Platform) === "win32") {
+            expect(yield* fileSystem.readFileString(configFile)).toBe('model = "gpt-5-codex"\n');
+            expect((yield* fileSystem.readLink(configFile).pipe(Effect.result))._tag).toBe(
+              "Failure",
+            );
+          } else {
+            expect(yield* fileSystem.readLink(configFile)).toBe(
+              path.join(sharedHome, "config.toml"),
+            );
+          }
+          expect(mcpOauthLocksTarget).toBe(
+            yield* fileSystem.realPath(path.join(sharedHome, "mcp-oauth-locks")),
+          );
           expect(modelsCacheExists).toBe(false);
           expect(authLinkResult._tag).toBe("Failure");
           expect(authContents).toContain("shadow");
@@ -127,7 +141,7 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
     );
 
     it.effect.skipIf(!symlinksSupported)(
-      "replaces a Codex-created local sqlite maintenance lock with the shared lock",
+      "replaces a local sqlite maintenance lock on the POSIX file-symlink backend",
       () =>
         Effect.gen(function* () {
           const fileSystem = yield* FileSystem.FileSystem;
@@ -148,14 +162,15 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
             }),
           );
 
-          yield* materializeCodexShadowHome(layout);
-
+          yield* materializeCodexShadowHome(layout).pipe(
+            Effect.provideService(HostProcess.Platform, "linux"),
+          );
           expect(yield* fileSystem.readLink(shadowLock)).toBe(sharedLock);
         }),
     );
 
     it.effect.skipIf(!symlinksSupported)(
-      "accepts Codex-created shadow-local runtime directories",
+      "keeps both generations of account memories private across repeated starts",
       () =>
         Effect.gen(function* () {
           const fileSystem = yield* FileSystem.FileSystem;
@@ -165,12 +180,14 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           const shadowHome = path.join(shadowRoot, "shadow");
 
           yield* fileSystem.makeDirectory(path.join(sharedHome, "log"));
-          yield* fileSystem.makeDirectory(path.join(sharedHome, "memories"));
+          const sharedV2 = path.join(sharedHome, "memories_v2");
+          const shadowV2 = path.join(shadowHome, "memories_v2");
+          yield* writeTextFile(path.join(sharedHome, "memories", "note.md"), "main v1");
+          yield* writeTextFile(path.join(sharedV2, "note.md"), "main v2");
           yield* fileSystem.makeDirectory(path.join(sharedHome, "tmp"));
-          yield* writeTextFile(path.join(sharedHome, "config.toml"), 'model = "gpt-5-codex"\n');
           yield* writeTextFile(path.join(shadowHome, "auth.json"), '{"shadow":true}\n');
           yield* fileSystem.makeDirectory(path.join(shadowHome, "log"), { recursive: true });
-          yield* fileSystem.makeDirectory(path.join(shadowHome, "memories"), { recursive: true });
+          yield* writeTextFile(path.join(shadowHome, "memories", "note.md"), "shadow v1");
           yield* fileSystem.makeDirectory(path.join(shadowHome, "tmp"), { recursive: true });
 
           const layout = yield* resolveCodexHomeLayout(
@@ -182,21 +199,34 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
 
           yield* materializeCodexShadowHome(layout);
 
-          const configTarget = yield* fileSystem.readLink(path.join(shadowHome, "config.toml"));
-          const logLinkResult = yield* fileSystem
-            .readLink(path.join(shadowHome, "log"))
-            .pipe(Effect.result);
-          const memoriesLinkResult = yield* fileSystem
-            .readLink(path.join(shadowHome, "memories"))
-            .pipe(Effect.result);
-          const tmpLinkResult = yield* fileSystem
-            .readLink(path.join(shadowHome, "tmp"))
-            .pipe(Effect.result);
+          expect(yield* fileSystem.exists(shadowV2)).toBe(false);
+          // Older releases linked the v2 directory before it was treated as account-local.
+          yield* fileSystem.symlink(sharedV2, shadowV2);
+          yield* materializeCodexShadowHome(layout);
+          expect(yield* fileSystem.exists(shadowV2)).toBe(false);
+          expect(yield* fileSystem.readFileString(path.join(sharedV2, "note.md"))).toBe("main v2");
 
-          expect(configTarget).toBe(path.join(sharedHome, "config.toml"));
-          expect(logLinkResult._tag).toBe("Failure");
-          expect(memoriesLinkResult._tag).toBe("Failure");
-          expect(tmpLinkResult._tag).toBe("Failure");
+          const custom = path.join(shadowRoot, "custom-storage");
+          yield* fileSystem.makeDirectory(custom);
+          yield* fileSystem.symlink(custom, shadowV2);
+          yield* materializeCodexShadowHome(layout);
+          expect(yield* fileSystem.realPath(shadowV2)).toBe(yield* fileSystem.realPath(custom));
+          yield* fileSystem.remove(shadowV2);
+
+          yield* writeTextFile(path.join(shadowV2, "note.md"), "shadow v2");
+          yield* materializeCodexShadowHome(layout);
+          expect(yield* fileSystem.readFileString(path.join(shadowV2, "note.md"))).toBe(
+            "shadow v2",
+          );
+          expect(yield* fileSystem.readFileString(path.join(sharedV2, "note.md"))).toBe("main v2");
+          expect(
+            yield* fileSystem.readFileString(path.join(shadowHome, "memories", "note.md")),
+          ).toBe("shadow v1");
+          for (const name of ["log", "memories", "memories_v2", "tmp"]) {
+            const dir = path.join(shadowHome, name);
+            expect(yield* fileSystem.exists(dir)).toBe(true);
+            expect((yield* fileSystem.readLink(dir).pipe(Effect.result))._tag).toBe("Failure");
+          }
         }),
     );
 
@@ -224,7 +254,7 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
     );
 
     it.effect.skipIf(!symlinksSupported)(
-      "rejects shared entries that already exist in the shadow home as real files",
+      "rejects real shadow files on the POSIX file-symlink backend",
       () =>
         Effect.gen(function* () {
           const path = yield* Path.Path;
@@ -241,7 +271,10 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
             }),
           );
 
-          const error = yield* materializeCodexShadowHome(layout).pipe(Effect.flip);
+          const error = yield* materializeCodexShadowHome(layout).pipe(
+            Effect.provideService(HostProcess.Platform, "linux"),
+            Effect.flip,
+          );
 
           expect(error).toBeInstanceOf(CodexShadowHomeEntryConflictError);
           expect(error).toMatchObject({
