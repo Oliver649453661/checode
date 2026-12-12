@@ -75,6 +75,27 @@ async function dispatchEscape(input: { element(): Element }) {
 }
 
 describe("TypographySection", () => {
+  it("keeps the prompt preview editable when first opening Appearance delays effects", async () => {
+    const { PromptFontPreview } =
+      await vi.importActual<typeof import("./SettingsFontPreviews")>("./SettingsFontPreviews");
+    using _timers = fakeTimers();
+    await using screen = await render(
+      <div
+        ref={(node) => {
+          // Tiptap can reclaim an editor created during render before its mount effect runs.
+          if (node) vi.advanceTimersByTime(1);
+        }}
+      >
+        <PromptFontPreview />
+      </div>,
+      { router: false }, // the prompt editor has no route dependencies
+    );
+    const preview = screen.getByRole("textbox", { name: "Prompt font preview" });
+    expect(preview.element().textContent).toMatch(/\S/);
+    await preview.fill("Editing the preview");
+    await expect.element(preview).toHaveTextContent("Editing the preview");
+  });
+
   it("trims whitespace from font family input before saving", async () => {
     using _storage = setup(null);
     await using screen = await render(<TypographySection />);

@@ -182,6 +182,8 @@ export interface ComposerPromptEditorHandle {
 
 export interface ComposerPromptEditorProps {
   draftKey?: string;
+  /** Lazy previews can defer creating the editor until React commits their content. */
+  immediatelyRender?: boolean;
   /** The value is a question answer that temporarily replaces the draft. */
   answeringQuestion?: boolean;
   value: string;
@@ -1424,8 +1426,9 @@ function ComposerPromptEditorTiptapInner(
     return true;
   };
 
-  const editor = useEditor(
+  const editor: TiptapEditor | null = useEditor(
     {
+      immediatelyRender: props.immediatelyRender ?? true,
       extensions: richText ? RICH_TEXT_EXTENSIONS : PLAIN_TEXT_EXTENSIONS,
       editable: !disabled,
       // The composer parses pasted and dropped text itself; paste rules would restyle literal `*`.
