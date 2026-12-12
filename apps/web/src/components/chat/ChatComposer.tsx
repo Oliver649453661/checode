@@ -3943,8 +3943,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         flushSync(() => setIsComposerFocused(true));
         const shell = composerFormRef.current?.closest('[data-slot="composer-shell"]');
         const trigger = Array.from(
-          shell?.querySelectorAll<HTMLButtonElement>(
-            `button[data-composer-shortcut~="${command}"]:not(:disabled)`,
+          shell?.querySelectorAll<HTMLElement>(
+            `:is(button:enabled, [role="slider"])[data-composer-shortcut~="${command}"]:not([aria-disabled="true"])`,
           ) ?? [],
         ).find(
           (element) =>
@@ -3953,6 +3953,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         if (!trigger) return;
         if (trigger.getAttribute("aria-expanded") !== "true") closeOpenPopups();
         trigger.focus({ preventScroll: true });
+        if (trigger.getAttribute("role") === "slider") return;
         if (command === "composer.mode") markOpenToPermissions(trigger);
         if (command === "composer.effort") markOpenToEffort(trigger);
         trigger.click();

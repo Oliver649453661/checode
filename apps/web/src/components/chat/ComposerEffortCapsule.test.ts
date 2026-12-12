@@ -31,7 +31,7 @@ function makeTraitsInput(
 describe("ComposerEffortCapsule logic & B. Soft Pastel Aurora mapping", () => {
   it("keeps each supported level distinct on the four-color scale", () => {
     const stops = ["#A5B4FC", "#D8B4FE", "#F472B6", "#FDE68A"] as const;
-    for (const count of [2, 3, 4, 5, 6]) {
+    for (const count of [2, 3, 4, 5, 6, 7]) {
       const colors = Array.from({ length: count }, (_, i) =>
         effortStepColor(stops, i / (count - 1)),
       );
@@ -45,7 +45,7 @@ describe("ComposerEffortCapsule logic & B. Soft Pastel Aurora mapping", () => {
   it("tracks arbitrary positions along the rail and resolves supported levels on release", () => {
     const rectLeft = 100;
     const thumbInsetPx = 13;
-    for (const width of [108, 130, 152, 188]) {
+    for (const width of [96, 108, 130, 152, 174, 188, 216]) {
       const at = (ratio: number) =>
         computeCapsuleDragRatio(
           rectLeft + thumbInsetPx + ratio * (width - 2 * thumbInsetPx),
@@ -54,7 +54,7 @@ describe("ComposerEffortCapsule logic & B. Soft Pastel Aurora mapping", () => {
         );
       expect(at(0.37)).toBeCloseTo(0.37);
       expect(at(0.38)).toBeCloseTo(0.38);
-      for (const count of [2, 3, 4, 5, 6]) {
+      for (const count of [2, 3, 4, 5, 6, 7]) {
         for (let index = 0; index < count; index++) {
           expect(snapCapsuleRatioToIndex(at(index / (count - 1)), count)).toBe(index);
         }
@@ -67,8 +67,8 @@ describe("ComposerEffortCapsule logic & B. Soft Pastel Aurora mapping", () => {
   it("shows the capsule only when the model exposes a reasoning select with >= 2 selectable choices", () => {
     const models: ReadonlyArray<ServerProviderModel> = [
       {
-        slug: "gpt-5.4",
-        name: "GPT-5.4",
+        slug: "gpt-6.3-astra",
+        name: "GPT-6.3 Astra",
         isCustom: false,
         capabilities: createModelCapabilities({
           optionDescriptors: [
@@ -83,6 +83,9 @@ describe("ComposerEffortCapsule logic & B. Soft Pastel Aurora mapping", () => {
                 { id: "medium", label: "Medium" },
                 { id: "high", label: "High" },
                 { id: "xhigh", label: "Extra High" },
+                { id: "max", label: "Max" },
+                { id: "ultra", label: "Ultra" },
+                { id: "persistent", label: "Persistent" },
                 { id: "ultrathink", label: "Ultrathink" },
               ],
             },
@@ -121,8 +124,16 @@ describe("ComposerEffortCapsule logic & B. Soft Pastel Aurora mapping", () => {
 
     const stateFor = (model: string) =>
       resolveEffortCapsuleState(getTraitsSectionVisibility(makeTraitsInput(models, model)));
-    const state = stateFor("gpt-5.4");
-    expect(state?.choices.map((choice) => choice.id)).toEqual(["low", "medium", "high", "xhigh"]);
+    const state = stateFor("gpt-6.3-astra");
+    expect(state?.choices.map((choice) => choice.id)).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra",
+      "persistent",
+    ]);
     expect(stateFor("single-level")).toBeNull();
     expect(stateFor("no-reasoning")).toBeNull();
     expect(resolveEffortCapsuleState(null)).toBeNull();

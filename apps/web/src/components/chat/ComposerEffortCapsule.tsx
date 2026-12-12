@@ -2,7 +2,6 @@ import {
   isReasoningSelect,
   selectableProviderOptionChoices,
 } from "@cheche/client-runtime/model-traits";
-import type { EffortDisplay } from "@cheche/contracts/settings";
 import {
   memo,
   useState,
@@ -12,7 +11,7 @@ import {
 
 import { useRenderedAppearance } from "~/hooks/useTheme";
 import { cn } from "~/lib/utils";
-import { resolveEffortGlyph } from "./EffortGlyph";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
   type TraitsSectionVisibility,
   type TraitsSelectionInput,
@@ -40,7 +39,7 @@ const AURORA_PALETTES = {
   },
 } as const;
 
-const MAX_INLINE_CAPSULE_CHOICES = 6;
+const MAX_INLINE_CAPSULE_CHOICES = 7;
 const THUMB_INSET_PX = 13;
 
 export function effortStepColor(
@@ -84,11 +83,10 @@ export function resolveEffortCapsuleState(visibility: TraitsSectionVisibility | 
 export const ComposerEffortCapsule = memo(function ComposerEffortCapsule(props: {
   traits: TraitsSelectionInput;
   state: NonNullable<ReturnType<typeof resolveEffortCapsuleState>>;
-  display: EffortDisplay;
   disabled?: boolean;
 }) {
   const { descriptor, choices } = props.state;
-  const traits = useTraitsSelection(props.traits);
+  const traits = useTraitsSelection(props.traits, props.state.visibility);
   const appearance = useRenderedAppearance();
   const [dragState, setDragState] = useState<{ pointerId: number; ratio: number } | null>(null);
 
@@ -134,9 +132,7 @@ export const ComposerEffortCapsule = memo(function ComposerEffortCapsule(props: 
     event.stopPropagation();
     event.currentTarget.focus({ preventScroll: true });
     try {
-      try {
-        event.currentTarget.setPointerCapture(event.pointerId);
-      } catch {}
+      event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
       // Synthetic pointer events in unit/headless environments may not register an active pointer id.
     }
@@ -186,74 +182,53 @@ export const ComposerEffortCapsule = memo(function ComposerEffortCapsule(props: 
   };
 
   return (
-    <div
-      role="slider"
-      data-resting-controls-separator="true"
-      data-composer-effort-capsule="true"
-      data-composer-shortcut="composer.effort"
-      tabIndex={isLocked ? -1 : 0}
-      aria-label={descriptor.label}
-      aria-valuemin={0}
-      aria-valuemax={choices.length - 1}
-      aria-valuenow={visualIndex}
-      aria-valuetext={valueText}
-      aria-disabled={isLocked || undefined}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={finishPointerDrag}
-      onPointerCancel={cancelDrag}
-      onLostPointerCapture={cancelDrag}
-      onKeyDown={handleKeyDown}
-      className={cn(
-        "relative ms-1 inline-flex h-7 shrink-0 touch-none items-center rounded-full select-none outline-none [--effort-pitch:22px] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset pointer-coarse:h-9 pointer-coarse:[--effort-pitch:28px]",
-        isLocked ? "cursor-not-allowed opacity-60" : "cursor-grab active:cursor-grabbing",
-      )}
-      style={{ width: `calc(${Math.max(4, choices.length)} * var(--effort-pitch) + 20px)` }}
+    <SharedTooltipTrigger
+      label={valueText}
+      render={
+        <div
+          role="slider"
+          data-resting-controls-separator="true"
+          data-composer-effort-capsule="true"
+          data-composer-shortcut="composer.effort"
+          tabIndex={isLocked ? -1 : 0}
+          aria-label={descriptor.label}
+          aria-valuemin={0}
+          aria-valuemax={choices.length - 1}
+          aria-valuenow={visualIndex}
+          aria-valuetext={valueText}
+          aria-disabled={isLocked || undefined}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={finishPointerDrag}
+          onPointerCancel={cancelDrag}
+          onLostPointerCapture={cancelDrag}
+          onKeyDown={handleKeyDown}
+          className={cn(
+            "relative ms-1 inline-flex h-7 min-w-24 touch-none items-center rounded-full select-none outline-none [--effort-pitch:22px] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset pointer-coarse:h-9 pointer-coarse:[--effort-pitch:28px]",
+            isLocked ? "cursor-not-allowed opacity-60" : "cursor-grab active:cursor-grabbing",
+          )}
+          style={{ width: `calc(${Math.max(4, choices.length)} * var(--effort-pitch) + 20px)` }}
+        />
+      }
     >
       <span
         aria-hidden="true"
         className="pointer-events-none absolute inset-x-0 h-[26px] rounded-full border forced-colors:border-current!"
         style={{ backgroundColor: palette.track, borderColor: palette.edge }}
       />
-      {props.display === "bars" ? null : (
-        <span
-          aria-hidden="true"
-          data-effort-gradient=""
-          className="pointer-events-none absolute inset-x-[2.5px] top-1/2 h-[21px] -translate-y-1/2 rounded-full forced-colors:inset-x-[13px] forced-colors:h-[5px] forced-colors:forced-color-adjust-none forced-colors:bg-current! forced-colors:bg-none!"
-          style={{
-            backgroundImage: `linear-gradient(90deg in srgb, ${palette.stops.join(", ")})`,
-          }}
-        />
-      )}
+      <span
+        aria-hidden="true"
+        data-effort-gradient=""
+        className="pointer-events-none absolute inset-x-[2.5px] top-1/2 h-[21px] -translate-y-1/2 rounded-full forced-colors:inset-x-[13px] forced-colors:h-[5px] forced-colors:forced-color-adjust-none forced-colors:bg-current! forced-colors:bg-none!"
+        style={{
+          backgroundImage: `linear-gradient(90deg in srgb, ${palette.stops.join(", ")})`,
+        }}
+      />
       <span
         aria-hidden="true"
         className="pointer-events-none relative h-4 flex-1"
         style={{ marginInline: THUMB_INSET_PX }}
       >
-        {props.display === "bars"
-          ? choices.map((choice, index) => {
-              const position = index / (choices.length - 1);
-              const glyph = resolveEffortGlyph(descriptor, choice.id);
-              const bar = glyph && !glyph.special ? glyph : null;
-              return (
-                <span
-                  key={choice.id}
-                  data-effort-step={choice.id}
-                  data-effort-mark={bar ? "bar" : "swatch"}
-                  className={cn(
-                    "absolute -translate-x-1/2 rounded-full motion-safe:transition-opacity forced-colors:forced-color-adjust-none forced-colors:bg-current!",
-                    bar ? "bottom-0 w-1.5" : "top-1/2 size-1.5 -translate-y-1/2",
-                  )}
-                  style={{
-                    left: `${position * 100}%`,
-                    backgroundColor: effortStepColor(palette.stops, position),
-                    opacity: index <= visualIndex ? 1 : 0.65,
-                    ...(bar ? { height: 5 + Math.round((bar.filled / bar.count) * 11) } : {}),
-                  }}
-                />
-              );
-            })
-          : null}
         <span
           data-effort-thumb=""
           className={cn(
@@ -273,6 +248,6 @@ export const ComposerEffortCapsule = memo(function ComposerEffortCapsule(props: 
           />
         </span>
       </span>
-    </div>
+    </SharedTooltipTrigger>
   );
 });

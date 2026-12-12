@@ -373,7 +373,7 @@ export type ChatWidth = typeof ChatWidth.Type;
 export const HtmlPreviewWidth = Schema.Literals(["chat", "wide", "full"]);
 export type HtmlPreviewWidth = typeof HtmlPreviewWidth.Type;
 
-/** How the composer shows reasoning effort: the level's name, or rising bars. */
+/** "bars" is the stored value for the capsule slider, formerly the rising bars. */
 export const EffortDisplay = Schema.Literals(["label", "bars"]);
 export type EffortDisplay = typeof EffortDisplay.Type;
 

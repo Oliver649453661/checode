@@ -90,7 +90,7 @@ const HTML_PREVIEW_WIDTH_LABELS: Record<HtmlPreviewWidth, string | Msg> = {
 
 const EFFORT_DISPLAY_LABELS: Record<EffortDisplay, string | Msg> = {
   label: msg({ context: "show effort as a word" })`Word`,
-  bars: msg({ context: "show effort as bars" })`Bars`,
+  bars: msg({ context: "reasoning effort slider" })`Capsule`,
 };
 
 export function AppearanceSettingsPanel() {
@@ -346,7 +346,7 @@ export function AppearanceSettingsPanel() {
         <SidebarRowLayoutRow />
         <SettingsRow
           {...searchableSetting("effort-display")}
-          description={gt`Show reasoning effort in the composer as its name, such as High, or as bars.`}
+          description={gt`Show the reasoning level in the composer as a word, such as High, or adjust it with a capsule slider.`}
           resetAction={
             settings.effortDisplay !== DEFAULT_UNIFIED_SETTINGS.effortDisplay ? (
               <SettingResetButton

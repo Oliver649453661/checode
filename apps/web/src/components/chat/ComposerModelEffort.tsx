@@ -1,6 +1,5 @@
 import {
   buildTraitsTriggerDisplay,
-  getDescriptorStringValue,
   isReasoningControl,
   selectableProviderOptionChoices,
 } from "@cheche/client-runtime/model-traits";
@@ -8,7 +7,7 @@ import type { ProviderOptionDescriptor, RuntimeMode } from "@cheche/contracts";
 import type { EffortDisplay } from "@cheche/contracts/settings";
 import { getProviderOptionCurrentLabel } from "@cheche/shared/model";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { CheckIcon, ChevronRightIcon, ChevronUpIcon, WorkflowIcon } from "lucide-react";
+import { CheckIcon, ChevronRightIcon, ChevronUpIcon, WorkflowIcon, ZapIcon } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, use, useRef, useState } from "react";
 
 import { m, type MessageResolver } from "~/i18n/messages";
@@ -25,7 +24,7 @@ import { Switch } from "../ui/switch";
 import type { ComposerControlSize } from "./ComposerControl";
 import { ComposerPermissionsSection, type RuntimeModeOption } from "./ComposerFooterControls";
 import { composerFloatingLayerProps, focusCheckedPermission } from "./composerEventScope";
-import { EffortGlyph, FastBolt, resolveEffortGlyph } from "./EffortGlyph";
+import { resolveEffortCapsuleState } from "./ComposerEffortCapsule";
 import { DockedPickerContext } from "./ProviderModelPicker";
 import {
   getTraitsSectionVisibility,
@@ -89,90 +88,82 @@ function columnControls(
   };
 }
 
-export function hasVisibleEffortColumnControls(
-  visibility: ReturnType<typeof getTraitsSectionVisibility> | null,
-  hideReasoning = false,
-): boolean {
-  if (!visibility) return false;
-  if (visibility.modelIsUnavailable) return visibility.descriptors.length > 0;
-  const { effort, others } = columnControls(
-    visibility.selectDescriptors,
-    visibility.booleanDescriptors,
-    hideReasoning,
+/** One bolt for Fast. Ultrafast adds an outlined echo behind it, cut away by the surface color. */
+function FastBolt(props: { ultra: boolean }) {
+  if (!props.ultra) {
+    return (
+      <ZapIcon aria-hidden="true" data-composer-control-icon className="size-3 fill-current" />
+    );
+  }
+  return (
+    <span aria-hidden="true" className="relative h-3 w-3.75 shrink-0">
+      <ZapIcon className="absolute top-0 left-0.75 size-3" />
+      <ZapIcon
+        strokeWidth={4}
+        className="absolute top-0 left-0 size-3 fill-current stroke-(--chat-composer-glass-surface) [paint-order:stroke]"
+      />
+    </span>
   );
-  return effort !== null || others.length > 0;
 }
 
-/**
- * What the model trigger shows after the model name: the effort word (or bars, per the
- * Appearance setting), a bolt for Fast, a workflow icon for Ultracode, and other traits such as a
- * context window.
- */
+interface ComposerEffort {
+  suffix: ReactNode;
+  detail: string | null;
+  capsule: ReturnType<typeof resolveEffortCapsuleState>;
+  showColumn: boolean;
+}
+
+const NO_EFFORT: ComposerEffort = { suffix: null, detail: null, capsule: null, showColumn: false };
+
+/** Keep the level in the model picker whenever the inline slider is absent. */
 export function describeComposerEffort(
   traits: TraitsSelectionInput | null,
   effortDisplay: EffortDisplay,
   size: ComposerControlSize,
   resolve: MessageResolver = m,
-  options?: {
-    readonly omitReasoning?: boolean;
-    readonly visibility?: ReturnType<typeof getTraitsSectionVisibility> | null;
-  },
-): { suffix: ReactNode; detail: string | null } {
-  if (!traits) return { suffix: null, detail: null };
-  const omitReasoning = options?.omitReasoning === true;
-  const visibility = options?.visibility ?? getTraitsSectionVisibility({ ...traits, resolve });
-  if (!visibility.hasAnyControls) return { suffix: null, detail: null };
+): ComposerEffort {
+  if (!traits) return NO_EFFORT;
+  const visibility = getTraitsSectionVisibility({ ...traits, resolve });
+  if (!visibility.hasAnyControls) return NO_EFFORT;
+  const capsule =
+    effortDisplay === "bars" && size === "sm" ? resolveEffortCapsuleState(visibility) : null;
+  const { effort, others } = columnControls(
+    visibility.selectDescriptors,
+    visibility.booleanDescriptors,
+    capsule !== null,
+  );
+  const showColumn = visibility.modelIsUnavailable
+    ? visibility.descriptors.length > 0
+    : effort !== null || others.length > 0;
   const modelSelection =
     traits.instanceId && traits.model
       ? { instanceId: traits.instanceId, model: traits.model, options: traits.modelOptions ?? [] }
       : null;
   const primary = visibility.primarySelectDescriptor;
-  const rawReasoning =
-    columnControls(visibility.selectDescriptors, visibility.booleanDescriptors).effort
-      ?.descriptor ?? null;
-  const displayDescriptors =
-    omitReasoning && rawReasoning
-      ? visibility.descriptors.filter((descriptor) => descriptor !== rawReasoning)
-      : visibility.descriptors;
   const display = buildTraitsTriggerDisplay(
     {
-      descriptors: displayDescriptors,
-      primarySelectDescriptorId:
-        omitReasoning && primary === rawReasoning ? null : (primary?.id ?? null),
-      ultrathinkPromptControlled: omitReasoning ? false : visibility.ultrathinkPromptControlled,
+      descriptors: visibility.descriptors,
+      primarySelectDescriptorId: primary?.id ?? null,
+      ultrathinkPromptControlled: visibility.ultrathinkPromptControlled,
       modelSelection,
       reportedModelSelection: traits.reportedModelSelection,
     },
     resolve,
   );
-  // The same reasoning control the column lists, wherever the agent put it among its options.
-  const reasoning = omitReasoning ? null : rawReasoning;
-  const ultrathink = visibility.ultrathinkPromptControlled && reasoning === primary;
-  const glyph =
-    reasoning?.type === "select"
-      ? resolveEffortGlyph(
-          reasoning,
-          ultrathink
-            ? "ultrathink"
-            : getDescriptorStringValue(reasoning, modelSelection, traits.reportedModelSelection),
-        )
-      : null;
-  // Workflow levels such as Ultracode always show their name; the setting names every level.
-  const word = glyph
-    ? (glyph.special ?? (effortDisplay === "label" ? glyph.label : null))
-    : !reasoning
-      ? null
-      : reasoning.type === "boolean"
-        ? reasoning.currentValue === true
-          ? resolve(msg`${{ option: reasoning.label }} On`)
-          : resolve(msg`${{ option: reasoning.label }} Off`)
-        : ultrathink
-          ? "Ultrathink"
-          : (getProviderOptionCurrentLabel(
-              reasoning,
-              modelSelection,
-              traits.reportedModelSelection,
-            ) ?? (reasoning.id === "thinking" ? reasoning.label : null));
+  const reasoning = effort?.descriptor;
+  const word = !reasoning
+    ? null
+    : reasoning.type === "boolean"
+      ? reasoning.currentValue === true
+        ? resolve(msg`${{ option: reasoning.label }} On`)
+        : resolve(msg`${{ option: reasoning.label }} Off`)
+      : visibility.ultrathinkPromptControlled && reasoning === primary
+        ? "Ultrathink"
+        : (getProviderOptionCurrentLabel(
+            reasoning,
+            modelSelection,
+            traits.reportedModelSelection,
+          ) ?? (reasoning.id === "thinking" ? reasoning.label : null));
   const fast = display.speedLabel === "Fast" || display.speedLabel === "Ultrafast";
   // Agent options such as modes live in the picker; the trigger adds only the context window.
   const contextWindow =
@@ -182,41 +173,40 @@ export function describeComposerEffort(
       modelSelection,
       traits.reportedModelSelection,
     );
-  if (!word && !glyph && !fast && !display.ultracode && !contextWindow)
-    return { suffix: null, detail: display.label };
   return {
+    capsule,
+    showColumn,
     detail: display.label,
-    suffix: (
-      <span
-        className={cn(
-          "flex shrink-0 items-center gap-1.5 text-muted-foreground group-hover/model-trigger:text-foreground group-data-pressed/model-trigger:text-foreground group-data-popup-open/model-trigger:text-foreground",
-          // A word space after the model name: the regular trigger's gap is wider than one.
-          size === "sm" && "-ms-0.5",
-        )}
-      >
-        {word ? (
-          <span data-composer-control-label className="max-w-24 truncate">
-            {word}
-          </span>
-        ) : glyph ? (
-          <EffortGlyph count={glyph.count} filled={glyph.filled} size={size} />
-        ) : null}
-        {fast ? <FastBolt ultra={display.speedLabel === "Ultrafast"} /> : null}
-        {display.ultracode ? (
-          <WorkflowIcon aria-hidden="true" data-composer-control-icon className="size-3" />
-        ) : null}
-        {contextWindow ? (
-          <span
-            // A label, so icon-only footers drop it; compacted rows drop it before the model.
-            data-composer-control-label
-            data-composer-secondary-trait
-            className="max-w-24 truncate text-xs"
-          >
-            {contextWindow}
-          </span>
-        ) : null}
-      </span>
-    ),
+    suffix:
+      word || fast || display.ultracode || contextWindow ? (
+        <span
+          className={cn(
+            "flex shrink-0 items-center gap-1.5 text-muted-foreground group-hover/model-trigger:text-foreground group-data-pressed/model-trigger:text-foreground group-data-popup-open/model-trigger:text-foreground",
+            // A word space after the model name: the regular trigger's gap is wider than one.
+            size === "sm" && "-ms-0.5",
+          )}
+        >
+          {word ? (
+            <span data-composer-control-label className="max-w-24 truncate">
+              {word}
+            </span>
+          ) : null}
+          {fast ? <FastBolt ultra={display.speedLabel === "Ultrafast"} /> : null}
+          {display.ultracode ? (
+            <WorkflowIcon aria-hidden="true" data-composer-control-icon className="size-3" />
+          ) : null}
+          {contextWindow ? (
+            <span
+              // A label, so icon-only footers drop it; compacted rows drop it before the model.
+              data-composer-control-label
+              data-composer-secondary-trait
+              className="max-w-24 truncate text-xs"
+            >
+              {contextWindow}
+            </span>
+          ) : null}
+        </span>
+      ) : null,
   };
 }
 

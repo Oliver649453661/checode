@@ -4,6 +4,7 @@ import {
   type ProviderOptionSelection,
   type ServerProviderModel,
 } from "@cheche/contracts";
+import type { EffortDisplay } from "@cheche/contracts/settings";
 import { createModelCapabilities } from "@cheche/shared/model";
 import { useState } from "react";
 import { expect, it } from "vite-plus/test";
@@ -12,6 +13,8 @@ import { page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 
 import { render } from "../../../test/render";
+import type { ComposerControlSize } from "./ComposerControl";
+import { ComposerEffortCapsule } from "./ComposerEffortCapsule";
 import { ComposerEffortColumn, describeComposerEffort } from "./ComposerModelEffort";
 import type { TraitsSelectionInput } from "./TraitsPicker";
 
@@ -76,24 +79,29 @@ function traitsInput(
   };
 }
 
-function Column() {
+function Column(props: { display: EffortDisplay; size?: ComposerControlSize }) {
   const [options, setOptions] = useState<ReadonlyArray<ProviderOptionSelection>>([]);
   const traits = traitsInput(options, (next) => setOptions(next ?? []));
+  const effort = describeComposerEffort(traits, props.display, props.size ?? "sm");
   return (
     <>
-      <div data-model-picker-effort>
-        <ComposerEffortColumn traits={traits} />
-      </div>
-      <p role="status">{describeComposerEffort(traits, "bars", "sm").suffix}</p>
+      {effort.showColumn ? (
+        <div data-model-picker-effort>
+          <ComposerEffortColumn traits={traits} hideReasoning={effort.capsule !== null} />
+        </div>
+      ) : null}
+      <p role="status">{effort.suffix}</p>
+      {effort.capsule ? <ComposerEffortCapsule traits={traits} state={effort.capsule} /> : null}
     </>
   );
 }
 
-it("draws an agent's reasoning as bars and keeps its mode out of the levels", async () => {
-  await using screen = await render(<Column />, { router: false }); // no routes involved
+it("keeps the selected effort and independent agent options when switching between words and capsules", async () => {
+  await using screen = await render(<Column display="label" />, { router: false }); // no routes involved
   const status = screen.getByRole("status");
-  expect(status.element().querySelector("[data-composer-effort-glyph]")).not.toBeNull();
-  await expect.element(status).toHaveTextContent("");
+  const slider = screen.getByRole("slider", { name: "Thinking" });
+  await expect.element(status).toHaveTextContent("Medium");
+  await expect.element(slider).not.toBeInTheDocument();
 
   const levels = screen.getByRole("radiogroup", { name: "Thinking" });
   await expect.element(levels.getByRole("radio")).toHaveLength(3);
@@ -123,4 +131,19 @@ it("draws an agent's reasoning as bars and keeps its mode out of the levels", as
     .element(screen.getByRole("button", { name: "Session Mode: Plan" }))
     .toBeInTheDocument();
   await expect.element(page.getByRole("menuitemradio")).not.toBeInTheDocument();
+
+  await screen.rerender(<Column display="bars" />);
+  await expect.element(levels).not.toBeInTheDocument();
+  await expect.element(slider).toHaveAttribute("aria-valuetext", "Medium");
+  await userEvent.click(slider);
+  await userEvent.keyboard("{End}");
+  await expect.element(slider).toHaveAttribute("aria-valuetext", "High");
+  await expect.element(screen.getByRole("button", { name: "Session Mode: Plan" })).toBeVisible();
+
+  await screen.rerender(<Column display="bars" size="xs" />);
+  await expect.element(slider).not.toBeInTheDocument();
+  await expect.element(status).toHaveTextContent("High");
+  await expect
+    .element(levels.getByRole("radio", { name: "High" }))
+    .toHaveAttribute("aria-checked", "true");
 });

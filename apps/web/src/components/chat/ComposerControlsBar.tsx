@@ -1,5 +1,5 @@
 import type { ChatComposerProps } from "./ChatComposer";
-import { getTraitsSectionVisibility, type PromptUltrathink } from "./TraitsPicker";
+import type { PromptUltrathink } from "./TraitsPicker";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { type AppModelOption } from "../../modelSelection";
 import { useGT, useMessages } from "gt-react";
@@ -28,9 +28,8 @@ import {
   ComposerEffortColumn,
   ComposerPickerFooter,
   describeComposerEffort,
-  hasVisibleEffortColumnControls,
 } from "./ComposerModelEffort";
-import { ComposerEffortCapsule, resolveEffortCapsuleState } from "./ComposerEffortCapsule";
+import { ComposerEffortCapsule } from "./ComposerEffortCapsule";
 import type { useComposerProviderModel } from "./useComposerProviderModel";
 import { resolveComposerControlsOwnership } from "./composerControlsOwnership";
 
@@ -168,16 +167,7 @@ export function ComposerControlsBar(props: {
     promptUltrathink,
     onPromptEdit,
   });
-  const visibility = traitsInput
-    ? getTraitsSectionVisibility({ ...traitsInput, resolve: m })
-    : null;
-  const capsuleState = !composerControlsCollapsed ? resolveEffortCapsuleState(visibility) : null;
-  const showInlineEffortCapsule = capsuleState !== null && traitsInput !== null;
-  const effort = describeComposerEffort(traitsInput, props.effortDisplay, controlSize, m, {
-    omitReasoning: showInlineEffortCapsule,
-    visibility,
-  });
-  const showEffortColumn = hasVisibleEffortColumnControls(visibility, showInlineEffortCapsule);
+  const effort = describeComposerEffort(traitsInput, props.effortDisplay, controlSize, m);
   const restingBlockDefs = showModeBlock
     ? [
         {
@@ -234,7 +224,7 @@ export function ComposerControlsBar(props: {
       )}
       triggerSuffix={effort.suffix}
       triggerDetail={effort.detail}
-      {...(showInlineEffortCapsule
+      {...(effort.capsule
         ? pickerOwnsModeShortcut
           ? { triggerShortcuts: "composer.mode" }
           : {}
@@ -243,13 +233,10 @@ export function ComposerControlsBar(props: {
               ? "composer.effort composer.mode"
               : "composer.effort",
           })}
-      {...(showEffortColumn
+      {...(effort.showColumn
         ? {
             effortColumn: (
-              <ComposerEffortColumn
-                traits={traitsInput}
-                {...(showInlineEffortCapsule ? { hideReasoning: true } : {})}
-              />
+              <ComposerEffortColumn traits={traitsInput} hideReasoning={effort.capsule !== null} />
             ),
           }
         : {})}
@@ -295,11 +282,10 @@ export function ComposerControlsBar(props: {
   ) : (
     <>
       {composerModelPicker}
-      {showInlineEffortCapsule ? (
+      {effort.capsule && traitsInput ? (
         <ComposerEffortCapsule
           traits={traitsInput}
-          state={capsuleState}
-          display={props.effortDisplay}
+          state={effort.capsule}
           disabled={providerCatalogPending || isSendBusy}
         />
       ) : null}
