@@ -12,6 +12,7 @@ import {
   SecretRef,
   ThreadId,
 } from "@cheche/contracts";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -29,6 +30,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
@@ -194,7 +196,7 @@ it.effect(
       const releaseLast = yield* Deferred.make<void>();
       yield* Effect.scoped(
         Effect.gen(function* () {
-          yield* Layer.build(
+          const context = yield* Layer.build(
             Layer.provideMerge(
               ScheduledTaskService.layer,
               Layer.mergeAll(
@@ -231,6 +233,13 @@ it.effect(
           }>`SELECT last_run_status FROM scheduled_tasks WHERE task_id = 'due-third'`;
           assert.equal(inflight[0]?.last_run_status, "running");
           yield* Deferred.succeed(releaseLast, undefined);
+          const service = Context.get(context, ScheduledTaskService.ScheduledTaskService);
+          const listed = yield* service.list();
+          assert.isTrue(listed.hasUnreadableTasks);
+          assert.sameMembers(
+            listed.tasks.map((task) => String(task.id)),
+            ["due-healthy", "due-huge", "due-second", "due-third", "stuck-valid", "stuck-huge"],
+          );
         }),
       );
 
@@ -1023,77 +1032,102 @@ it.effect("checks a task's destination thread only when the destination changes"
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("a task paused while the scheduler checks for a queued run does not start", () =>
-  Effect.gen(function* () {
-    const dueWork = yield* Ref.make<Effect.Effect<void> | null>(null);
-    const lookupStarted = yield* Deferred.make<void>();
-    const releaseLookup = yield* Deferred.make<void>();
-    const sends = yield* Ref.make(0);
-    const threadId = ThreadId.make("thread:paused-during-lookup");
-    const layer = ScheduledTaskService.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          ManagedPolicy.layerTest(),
-          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
-            getThreadShell: () => Effect.succeed(threadShell(ProjectId.make("project:test"))),
-            getThreadRecords: () =>
-              Deferred.succeed(lookupStarted, undefined).pipe(
-                Effect.andThen(Deferred.await(releaseLookup)),
-                Effect.as({ runs: [], providerThreads: [], messages: [] } as never),
-              ),
-            sendToThread: () => Ref.update(sends, (n) => n + 1).pipe(Effect.as({} as never)),
-          }),
-          Layer.mock(SecretRequests.SecretRequests)({}),
-          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-            namedProjectsRoot: "/projects",
-            isScratchProject: () => Effect.succeed(false),
-          }),
-          NodeCrypto.layer,
-          Layer.succeed(Scheduler.Scheduler, {
-            register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
-              name === "scheduled-tasks"
-                ? Effect.context<R>().pipe(
-                    Effect.flatMap((context) =>
-                      Ref.set(dueWork, work.pipe(Effect.orDie, Effect.provideContext(context))),
-                    ),
-                  )
-                : Effect.void,
-          }),
+it.effect.each(["queue", "gate folder"])(
+  "a task paused during the %s lookup does not start",
+  (lookup) =>
+    Effect.gen(function* () {
+      const dueWork = yield* Ref.make<Effect.Effect<void> | null>(null);
+      const lookupStarted = yield* Deferred.make<void>();
+      const releaseLookup = yield* Deferred.make<void>();
+      const sends = yield* Ref.make(0);
+      const scripts = yield* Ref.make(0);
+      const threadId = ThreadId.make("thread:paused-during-lookup");
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ProcessRunner.ProcessRunner)({
+              run: () =>
+                Ref.update(scripts, (n) => n + 1).pipe(
+                  Effect.as({ code: 0, timedOut: false } as never),
+                ),
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: () => Effect.succeed(threadShell(ProjectId.make("project:test"))),
+              getThreadRecords: (_id, fields) =>
+                (lookup === "gate folder" && fields.length > 0
+                  ? Effect.void
+                  : Deferred.succeed(lookupStarted, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseLookup)),
+                    )
+                ).pipe(
+                  Effect.as({
+                    thread: {
+                      projectId: "project:test",
+                      worktreePath: "/repo",
+                      archivedAt: null,
+                      deletedAt: null,
+                    },
+                    runs: [],
+                    providerThreads: [],
+                    messages: [],
+                  } as never),
+                ),
+              sendToThread: () => Ref.update(sends, (n) => n + 1).pipe(Effect.as({} as never)),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Layer.succeed(Scheduler.Scheduler, {
+              register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+                name === "scheduled-tasks"
+                  ? Effect.context<R>().pipe(
+                      Effect.flatMap((context) =>
+                        Ref.set(dueWork, work.pipe(Effect.orDie, Effect.provideContext(context))),
+                      ),
+                    )
+                  : Effect.void,
+            }),
+          ),
         ),
-      ),
-    );
-    yield* Effect.gen(function* () {
-      const service = yield* ScheduledTaskService.ScheduledTaskService;
-      const { task } = yield* service.upsert({
-        id: ScheduledTaskId.make("task:paused-during-lookup"),
-        title: "Check progress",
-        prompt: "Check progress",
-        enabled: true,
-        schedule: { type: "interval", everyMs: 60_000 },
-        projectId: ProjectId.make("project:test"),
-        threadId,
-        workspaceStrategy: { type: "root" },
-        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
-        runtimeMode: "full-access",
-        interactionMode: "default",
-      });
-      yield* TestClock.adjust("61 seconds");
-      const work = yield* Ref.get(dueWork);
-      assert.isNotNull(work);
-      yield* work!;
-      yield* Deferred.await(lookupStarted);
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert({
+          id: ScheduledTaskId.make("task:paused-during-lookup"),
+          ...(lookup === "gate folder" ? { gateScript: "check-ready" } : {}),
+          title: "Check progress",
+          prompt: "Check progress",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId: ProjectId.make("project:test"),
+          threadId,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        yield* TestClock.adjust("61 seconds");
+        const work = yield* Ref.get(dueWork);
+        assert.isNotNull(work);
+        yield* work!;
+        yield* Deferred.await(lookupStarted);
 
-      const paused = yield* service.setEnabled({ id: task.id, enabled: false });
-      assert.isFalse(paused.task.enabled);
-      assert.equal(paused.task.lastRunStatus, "never");
+        const paused = yield* service.setEnabled({ id: task.id, enabled: false });
+        assert.isFalse(paused.task.enabled);
+        assert.equal(paused.task.lastRunStatus, "never");
 
-      yield* Deferred.succeed(releaseLookup, undefined);
-      yield* TestClock.adjust("1 second");
-      assert.equal(yield* Ref.get(sends), 0);
-      const after = (yield* service.list()).tasks.find((candidate) => candidate.id === task.id);
-      assert.isFalse(after?.enabled);
-      assert.equal(after?.lastRunStatus, "never");
-    }).pipe(Effect.provide(layer));
-  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+        yield* Deferred.succeed(releaseLookup, undefined);
+        yield* TestClock.adjust("1 second");
+        assert.equal(yield* Ref.get(scripts), 0);
+        assert.equal(yield* Ref.get(sends), 0);
+        const after = (yield* service.list()).tasks.find((candidate) => candidate.id === task.id);
+        assert.isFalse(after?.enabled);
+        assert.equal(after?.lastRunStatus, "never");
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

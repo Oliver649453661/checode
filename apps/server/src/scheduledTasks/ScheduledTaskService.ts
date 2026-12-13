@@ -38,6 +38,7 @@ import * as Effect from "effect/Effect";
 import { splitsSurrogatePair } from "@cheche/shared/assistantCitations";
 import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import { windowsSystem32Path } from "@cheche/shared/windowsSystem";
 import * as Exit from "effect/Exit";
 import * as Duration from "effect/Duration";
 import * as Metric from "effect/Metric";
@@ -259,6 +260,7 @@ interface ScheduledTaskRow {
   readonly last_run_error: string | null;
   readonly run_count: number;
   readonly gate_script: string | null;
+  readonly gate_skipped_at: string | null;
   readonly webhook_token: string | null;
   readonly webhook_secret: string | null;
 }
@@ -464,6 +466,7 @@ const decodeRow = Effect.fnUntraced(
       lastRunError: row.last_run_error,
       runCount: row.run_count,
       ...(row.gate_script === null ? {} : { gateScript: row.gate_script }),
+      ...(row.gate_skipped_at === null ? {} : { gateSkippedAt: row.gate_skipped_at }),
       ...(webhook === undefined ? {} : { webhook }),
     });
   },
@@ -479,19 +482,14 @@ const decodeRow = Effect.fnUntraced(
     ),
 );
 
-export const listDueTasks = Effect.fn("ScheduledTaskService.listDueTasks")(function* (
-  now: DateTime.DateTime,
+// Both listing and dispatch must survive a single unreadable row. Direct edits still fail closed.
+const decodeRows = Effect.fnUntraced(function* (
+  rows: ReadonlyArray<ScheduledTaskRow>,
+  origin: WebhookOrigin | null = null,
 ) {
-  const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql<ScheduledTaskRow>`
-    SELECT * FROM scheduled_tasks
-    WHERE enabled = 1 AND next_run_at IS NOT NULL
-      AND next_run_at <= ${iso(now)} AND last_run_status <> 'running'
-    ORDER BY next_run_at ASC, task_id ASC
-  `.pipe(NodeSqliteClient.readOnly);
   const tasks: ScheduledTask[] = [];
   for (const row of rows) {
-    const decoded = yield* Effect.result(decodeRow(row));
+    const decoded = yield* Effect.result(decodeRow(row, origin));
     if (Result.isSuccess(decoded)) {
       const task = decoded.success;
       // next_run_at is freeform; skip unparseable values before they defect the poll.
@@ -510,6 +508,19 @@ export const listDueTasks = Effect.fn("ScheduledTaskService.listDueTasks")(funct
     }
   }
   return tasks;
+});
+
+export const listDueTasks = Effect.fn("ScheduledTaskService.listDueTasks")(function* (
+  now: DateTime.DateTime,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<ScheduledTaskRow>`
+    SELECT * FROM scheduled_tasks
+    WHERE enabled = 1 AND next_run_at IS NOT NULL
+      AND next_run_at <= ${iso(now)} AND last_run_status <> 'running'
+    ORDER BY next_run_at ASC, task_id ASC
+  `.pipe(NodeSqliteClient.readOnly);
+  return yield* decodeRows(rows);
 });
 
 export const layer = Layer.effect(
@@ -604,6 +615,7 @@ export const layer = Layer.effect(
         last_run_error,
         run_count,
         gate_script,
+        gate_skipped_at,
         webhook_token,
         webhook_secret
       FROM scheduled_tasks
@@ -615,11 +627,12 @@ export const layer = Layer.effect(
     const listRows = Effect.fn("ScheduledTaskService.listRows")(function* () {
       const rows = yield* selectAllRows();
       const origin = yield* readWebhookOrigin;
-      return yield* Effect.forEach(
-        rows,
-        (row) => decodeRow(row, origin).pipe(Effect.map(withPolicy)),
-        { concurrency: 1 },
-      );
+      const tasks = yield* decodeRows(rows, origin);
+      return {
+        tasks: tasks.map(withPolicy),
+        ...(tasks.length < rows.length ? { hasUnreadableTasks: true } : {}),
+        timeZone: DateTime.zoneToString(DateTime.zoneMakeLocal()),
+      };
     });
 
     const getRows = (id: ScheduledTaskId) =>
@@ -647,6 +660,7 @@ export const layer = Layer.effect(
         last_run_error,
         run_count,
         gate_script,
+        gate_skipped_at,
         webhook_token,
         webhook_secret
       FROM scheduled_tasks
@@ -791,6 +805,16 @@ export const layer = Layer.effect(
           runtime_mode = excluded.runtime_mode,
           interaction_mode = excluded.interaction_mode,
           gate_script = excluded.gate_script,
+          gate_skipped_at = CASE
+            WHEN scheduled_tasks.gate_script IS excluded.gate_script
+              AND scheduled_tasks.project_id = excluded.project_id
+              AND scheduled_tasks.thread_id IS excluded.thread_id
+              AND scheduled_tasks.workspace_strategy_json = excluded.workspace_strategy_json
+              AND scheduled_tasks.schedule_json IN (
+                excluded.schedule_json,
+                ${keptSchedule === null ? null : JSON.stringify(keptSchedule)}
+              )
+            THEN scheduled_tasks.gate_skipped_at ELSE NULL END,
           updated_at = excluded.updated_at,
           -- Keep a next_run_at that a finishing run moved during this save, unless
           -- another edit changed the schedule or enabled state meanwhile.
@@ -849,6 +873,9 @@ export const layer = Layer.effect(
       AND last_run_at IS ${task.lastRunAt}
       AND gate_script IS ${task.gateScript ?? null}
       AND thread_id IS ${task.threadId}
+      AND thread_mode = ${scheduledTaskThreadMode(task)}
+      AND runtime_mode = ${task.runtimeMode}
+      AND interaction_mode = ${task.interactionMode}
       AND project_id = ${task.projectId}
       AND prompt = ${task.prompt}
     `;
@@ -866,6 +893,7 @@ export const layer = Layer.effect(
             last_run_webhook_delivery_id = ${webhookDeliveryId ?? null},
             last_run_status = 'running',
             last_run_error = NULL,
+            gate_skipped_at = NULL,
             pending_outcome_thread_id = NULL,
             pending_outcome_message_id = NULL
         WHERE task_id = ${id}
@@ -1131,7 +1159,7 @@ export const layer = Layer.effect(
         Effect.asVoid,
       );
 
-    // Passed: exit 0. Skipped: any other exit. A string: the command could not finish.
+    // Null means the occurrence changed during lookup. Only a still-current one may run a script.
     const checkGate = Effect.fn("ScheduledTaskService.checkGate")(function* (
       task: ScheduledTask,
       script: string,
@@ -1154,24 +1182,33 @@ export const layer = Layer.effect(
       if (thread?.worktreeLaunchId !== undefined && thread.worktreePath === null) {
         return "The thread is still waiting for its worktree.";
       }
-      const [project] = yield* sql<{ readonly workspace_root: string }>`
-        SELECT workspace_root FROM projection_projects
-        WHERE project_id = ${thread?.projectId ?? task.projectId} AND deleted_at IS NULL
+      const [pending] = yield* sql<{ readonly workspace_root: string | null }>`
+        SELECT (SELECT workspace_root FROM projection_projects
+          WHERE project_id = ${thread?.projectId ?? task.projectId} AND deleted_at IS NULL
+        ) AS workspace_root
+        FROM scheduled_tasks WHERE task_id = ${task.id} ${sameOccurrence(task)}
       `.pipe(
         NodeSqliteClient.readOnly,
-        Effect.orElseSucceed(() => []),
+        Effect.mapError((cause) =>
+          taskError("Could not verify schedule task before its gate.", { taskId: task.id, cause }),
+        ),
       );
-      const root = project?.workspace_root;
+      if (pending === undefined) return null;
       const worktreePath =
         thread !== null
           ? thread.worktreePath
           : task.workspaceStrategy.type === "existing_worktree"
             ? task.workspaceStrategy.worktreePath
             : null;
-      const cwd = worktreePath ?? root;
-      if (cwd === undefined) return "Could not find the project folder for the gate script.";
+      const cwd = worktreePath ?? pending.workspace_root;
+      if (cwd === null) return "Could not find the project folder for the gate script.";
+      // Passing a script as an argv entry escapes inner quotes and reverses path checks in cmd.
       const shell = (yield* HostProcess.isWindows)
-        ? { command: "cmd.exe", args: ["/d", "/s", "/c", script] }
+        ? {
+            command: windowsSystem32Path(yield* HostProcess.Environment, "cmd.exe"),
+            args: [],
+            shellCommand: script,
+          }
         : { command: "/bin/sh", args: ["-c", script] };
       // Never run a user's command in the project checkout when the intended worktree is missing.
       const result = yield* processRunner.value
@@ -1242,9 +1279,11 @@ export const layer = Layer.effect(
         }
         // A thread that stays busy would otherwise collect one copy of the
         // prompt per interval. A failed read falls through to the normal send.
-        const checksQueuedRun =
-          trigger === "scheduled" && active.schedule.type !== "once" && active.threadId !== null;
-        if (checksQueuedRun && active.threadId !== null) {
+        if (
+          trigger === "scheduled" &&
+          active.schedule.type !== "once" &&
+          active.threadId !== null
+        ) {
           const occurrence = yield* unfinishedOccurrence(
             active.id,
             ThreadId.make(active.threadId),
@@ -1254,9 +1293,7 @@ export const layer = Layer.effect(
             yield* rescheduleMissedRun(
               active,
               startedAt,
-              occurrence === "awaiting"
-                ? "previous occurrence still awaiting background work"
-                : "previous occurrence still queued",
+              occurrence,
               occurrence === "held" ? HELD_OCCURRENCE_ERROR : undefined,
             );
             return { task: active, threadId: null, dispatchFailed: false };
@@ -1264,27 +1301,13 @@ export const layer = Layer.effect(
         }
         // Run now and webhook deliveries are explicit requests, so only timed runs check first.
         if (trigger === "scheduled" && active.gateScript !== undefined) {
-          if (checksQueuedRun) {
-            // A pause while reading the thread also cancels the command itself.
-            const pending =
-              yield* sql`SELECT 1 FROM scheduled_tasks WHERE task_id = ${active.id} ${sameOccurrence(active)}`.pipe(
-                NodeSqliteClient.readOnly,
-                Effect.mapError((cause) =>
-                  taskError("Could not verify schedule task before its gate.", {
-                    taskId: active.id,
-                    cause,
-                  }),
-                ),
-              );
-            if (pending.length === 0)
-              return { task: active, threadId: null, dispatchFailed: false };
-          }
           const gate = yield* checkGate(active, active.gateScript);
+          if (gate === null) return { task: active, threadId: null, dispatchFailed: false };
           if (gate !== "passed") {
             yield* rescheduleMissedRun(
               active,
-              yield* localNow,
-              "gate script did not pass",
+              DateTime.max(startedAt, yield* localNow),
+              "gate",
               gate === "skipped" ? undefined : gate,
             );
             return { task: active, threadId: null, dispatchFailed: false };
@@ -1521,10 +1544,11 @@ export const layer = Layer.effect(
     const rescheduleMissedRun = Effect.fn("ScheduledTaskService.rescheduleMissedRun")(function* (
       task: ScheduledTask,
       now: DateTime.DateTime,
-      reason = "missed",
+      reason: "missed" | "held" | "queued" | "awaiting" | "gate",
       runError?: string,
     ) {
       const next = nextRunAt(task, now);
+      const checkedAt = iso(now);
       yield* Effect.logInfo("Skipping schedule task run", {
         taskId: task.id,
         reason,
@@ -1535,7 +1559,8 @@ export const layer = Layer.effect(
       const updated = yield* sql`
         UPDATE scheduled_tasks
         SET next_run_at = ${next},
-            updated_at = ${iso(now)}
+            gate_skipped_at = ${reason === "gate" && runError === undefined ? checkedAt : null},
+            updated_at = ${checkedAt}
             ${
               runError === undefined
                 ? sql``
@@ -1557,36 +1582,48 @@ export const layer = Layer.effect(
       if (updated.length > 0) yield* notifyChanged;
     });
 
+    const earliestRun = (after?: string) =>
+      sql<{ next_run_at: string | null }>`
+        SELECT MIN(next_run_at) AS next_run_at FROM scheduled_tasks
+        WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'
+          ${after === undefined ? sql`` : sql`AND next_run_at > ${after}`}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.map((rows) => rows[0]?.next_run_at ?? null),
+        Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
+      );
+
     const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks", { attributes: routineSpan })(
       function* () {
         const now = yield* localNow;
         const nowMs = DateTime.toEpochMillis(now);
         if (yield* dueTasks.isIdle(nowMs)) return;
         const readVersion = yield* dueTasks.version;
-        const [next] = yield* sql<{ next_run_at: string | null }>`
-        SELECT MIN(next_run_at) AS next_run_at FROM scheduled_tasks
-        WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'
-      `.pipe(
-          NodeSqliteClient.readOnly,
-          Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
-        );
+        const rememberNext = (value: string | null) => {
+          const next =
+            value === null
+              ? Infinity
+              : Option.getOrUndefined(
+                  DateTime.make(value).pipe(Option.map(DateTime.toEpochMillis)),
+                );
+          return next !== undefined && next > nowMs
+            ? dueTasks.record(readVersion, next, nowMs)
+            : Effect.void;
+        };
         // Compare as text like listDueTasks: expanded years (`+011533-…`) sort first but parse far ahead.
-        const nextRunAt = next?.next_run_at ?? null;
-        if (nextRunAt === null || nextRunAt > iso(now)) {
-          const nextDueAt =
-            nextRunAt === null
-              ? Option.some(Infinity)
-              : DateTime.make(nextRunAt).pipe(Option.map(DateTime.toEpochMillis));
-          if (Option.isSome(nextDueAt) && nextDueAt.value > nowMs) {
-            yield* dueTasks.record(readVersion, nextDueAt.value, nowMs);
-          }
-          return;
-        }
+        const nextRunAt = yield* earliestRun();
+        if (nextRunAt === null || nextRunAt > iso(now)) return yield* rememberNext(nextRunAt);
         const tasks = yield* listDueTasks(now).pipe(
           Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
         );
+        // All due rows were unreadable. Retry on a write, the next future slot or hint expiry.
+        if (tasks.length === 0) return yield* rememberNext(yield* earliestRun(iso(now)));
+        // A gate started on time still owns the slot after its grace period expires.
+        const active = yield* Ref.get(activeRuns);
         const due = tasks.flatMap((task) =>
-          task.nextRunAt === null ? [] : [{ task, dueAt: DateTime.makeUnsafe(task.nextRunAt) }],
+          task.nextRunAt === null || active.has(task.id)
+            ? []
+            : [{ task, dueAt: DateTime.makeUnsafe(task.nextRunAt) }],
         );
         yield* Effect.forEach(
           due,
@@ -1619,8 +1656,9 @@ export const layer = Layer.effect(
 
     // Recover crash-left running rows that the due-task filter would otherwise skip forever.
     yield* Effect.gen(function* () {
-      const rows = yield* selectAllRows();
-      const stuck = rows.filter((row) => row.last_run_status === "running");
+      const stuck = yield* sql<ScheduledTaskRow>`
+        SELECT * FROM scheduled_tasks WHERE last_run_status = 'running'
+      `.pipe(NodeSqliteClient.readOnly);
       if (stuck.length === 0) return;
       const now = yield* localNow;
       yield* Effect.forEach(
@@ -1744,10 +1782,6 @@ export const layer = Layer.effect(
 
     const list: ScheduledTaskService["Service"]["list"] = () =>
       listRows().pipe(
-        Effect.map((tasks) => ({
-          tasks,
-          timeZone: DateTime.zoneToString(DateTime.zoneMakeLocal()),
-        })),
         Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
       );
 
