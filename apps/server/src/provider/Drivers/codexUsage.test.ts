@@ -3,6 +3,7 @@ import { totalTokens } from "@cheche/provider-core/server/usage";
 
 import {
   type CodexScanState,
+  codexRateModel,
   codexUsageFormat,
   initialCodexScanState,
   parseCodexLine as parseCodexRecords,
@@ -385,5 +386,60 @@ describe("parseCodexLine", () => {
         parseCodexLine(stamped("2026-08-01T05:00:00.001Z", tokenCount(100, 0, 10, 0)), state),
       ).toBeNull();
     });
+  });
+
+  it("appends reasoning effort to model while preserving the base rateModel across turns and settings", () => {
+    const state = initialCodexScanState();
+    parseCodexLine(sessionMeta, state);
+    parseCodexLine(
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "2026-08-01T05:17:42.000Z",
+        payload: {
+          type: "thread_settings_applied",
+          thread_settings: { service_tier: "default", reasoning_effort: "max" },
+        },
+      }),
+      state,
+    );
+    parseCodexLine(
+      JSON.stringify({
+        type: "turn_context",
+        timestamp: "2026-08-01T05:17:42.694Z",
+        payload: { type: "turn_context", model: "gpt-6.2-astra", effort: "max" },
+      }),
+      state,
+    );
+    const first = parseCodexLine(tokenCount(100, 0, 10, 5), state);
+    expect(first?.model).toBe("gpt-6.2-astra-max");
+    expect(first?.rateModel).toBe("gpt-6.2-astra");
+
+    parseCodexLine(
+      JSON.stringify({
+        type: "turn_context",
+        timestamp: "2026-08-01T05:18:00.000Z",
+        payload: { type: "turn_context", model: "gpt-6-astra", effort: "ultra" },
+      }),
+      state,
+    );
+    const second = parseCodexLine(tokenCount(200, 0, 20, 10), state);
+    expect(second?.model).toBe("gpt-6-astra-ultra");
+    expect(second?.rateModel).toBe("gpt-6-astra");
+
+    // Switching to another model without an effort field must not inherit the old model's effort.
+    parseCodexLine(
+      JSON.stringify({
+        type: "turn_context",
+        timestamp: "2026-08-01T05:19:00.000Z",
+        payload: { type: "turn_context", model: "gpt-6.2-sol" },
+      }),
+      state,
+    );
+    const third = parseCodexLine(tokenCount(300, 0, 30, 0), state);
+    expect(third?.model).toBe("gpt-6.2-sol");
+    expect(third?.rateModel).toBeUndefined();
+
+    expect(codexRateModel("gpt-6.2-astra-max")).toBe("gpt-6.2-astra");
+    expect(codexRateModel("gpt-6-astra-ultra")).toBe("gpt-6-astra");
   });
 });

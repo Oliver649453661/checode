@@ -22,6 +22,7 @@ import {
 } from "./usage.fixture.ts";
 import {
   awaitOpenCodeUsageCachePersisted,
+  openCodeRateModel,
   openCodeUsageReader,
   readOpenCodeUsage,
 } from "./usage.ts";
@@ -700,5 +701,55 @@ describe("openCodeUsageReader", () => {
           [],
         );
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("appends OpenCode thinking variant to model while pricing at the base rateModel", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "usage-reader-variant-" });
+      const db = yield* openDatabase(path.join(dir, "opencode.db"));
+      yield* db.unsafe(
+        "CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)",
+      );
+      yield* db.unsafe("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)", [
+        "msg-variant-nested",
+        "session-1",
+        "assistant",
+        1780000000000,
+        1780000000000,
+        JSON.stringify({
+          model: { id: "gemini-4-neon", providerID: "google-ai-plan", variant: "xhigh" },
+          tokens: { input: 100, output: 20, reasoning: 10, cache: { read: 0, write: 0 } },
+          cost: 0,
+        }),
+      ]);
+      yield* db.unsafe("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)", [
+        "msg-variant-gateway",
+        "session-1",
+        "assistant",
+        1780000001000,
+        1780000001000,
+        JSON.stringify({
+          modelID: "gemini-4-argon",
+          providerID: "opencode-go",
+          variant: "high",
+          tokens: { input: 50, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+          cost: 0,
+        }),
+      ]);
+
+      const result = yield* readOpenCodeUsage(dir, 0);
+      assert.isFalse(result.error);
+      const records = result.files.flatMap((file) => file.records);
+      assert.deepStrictEqual(
+        records.map((record) => [record.model, record.rateModel]),
+        [
+          ["gemini-4-neon-xhigh", "gemini-4-neon"],
+          ["gemini-4-argon-high", "opencode_go/gemini-4-argon"],
+        ],
+      );
+      assert.strictEqual(openCodeRateModel("gemini-4-neon-xhigh"), "gemini-4-neon");
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

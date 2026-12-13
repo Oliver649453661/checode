@@ -75,10 +75,39 @@ function advanceCodexUsage(previous: CodexTokenUsage | null, last: CodexTokenUsa
 
 const CodexSpeed = Schema.Literals(["standard", "fast", "ultrafast"]);
 
+const CODEX_EFFORT_SUFFIX = /-(?:none|minimal|low|medium|high|xhigh|max|ultra)$/;
+
+/** Effort-suffixed Codex usage rows bill at the underlying base model rate. */
+export function codexRateModel(model: string): string {
+  return model.replace(CODEX_EFFORT_SUFFIX, "");
+}
+
+function normalizeCodexEffort(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const normalized = value.trim().toLowerCase().replace(/\s+/g, "-");
+  return normalized === "" || normalized === "default" || normalized === "auto" ? "" : normalized;
+}
+
+function readCodexTurnEffort(payload: Record<string, unknown>): string | undefined {
+  for (const candidate of [payload["effort"], payload["reasoning_effort"]]) {
+    if (typeof candidate === "string") return normalizeCodexEffort(candidate);
+  }
+  const mode = payload["collaboration_mode"];
+  if (typeof mode === "object" && mode !== null) {
+    const settings = (mode as Record<string, unknown>)["settings"];
+    if (typeof settings === "object" && settings !== null) {
+      const candidate = (settings as Record<string, unknown>)["reasoning_effort"];
+      if (typeof candidate === "string") return normalizeCodexEffort(candidate);
+    }
+  }
+  return undefined;
+}
+
 // What a request is billed as is fixed when it is read, not when a later snapshot reconciles it.
 const CodexUnreportedRequest = Schema.Struct({
   timestampMs: Schema.Finite,
   model: Schema.String,
+  effort: Schema.optionalKey(Schema.String),
   turnId: Schema.String,
   speed: CodexSpeed,
   sawThreadSettings: Schema.Boolean,
@@ -135,6 +164,7 @@ function discardedRequests(
  */
 export const CodexScanState = Schema.Struct({
   model: Schema.mutableKey(Schema.String),
+  effort: Schema.mutableKey(Schema.optionalKey(Schema.String)),
   speed: Schema.mutableKey(CodexSpeed),
   sessionId: Schema.mutableKey(Schema.String),
   lastUsageSignature: Schema.mutableKey(Schema.NullOr(Schema.String)),
@@ -245,7 +275,14 @@ function parseCodexRecord(parsed: unknown, state: CodexScanState): readonly Usag
 
   if (record["type"] === "turn_context") {
     state.requestLedgerActive = false;
+    const previousModel = state.model;
     if (typeof payloadRecord["model"] === "string") state.model = payloadRecord["model"];
+    const effort = readCodexTurnEffort(payloadRecord);
+    if (effort !== undefined) {
+      state.effort = effort;
+    } else if (previousModel.length > 0 && state.model !== previousModel) {
+      delete state.effort;
+    }
     // Model carry is useful for usage, but history recovery needs this context's own identity.
     state.turnId =
       typeof payloadRecord["turn_id"] === "string" &&
@@ -290,7 +327,11 @@ function parseCodexRecord(parsed: unknown, state: CodexScanState): readonly Usag
     state.sawThreadSettings = true;
     const settings = payloadRecord["thread_settings"];
     if (typeof settings === "object" && settings !== null) {
-      state.speed = codexSpeed((settings as Record<string, unknown>)["service_tier"]);
+      const settingsRecord = settings as Record<string, unknown>;
+      state.speed = codexSpeed(settingsRecord["service_tier"]);
+      if (typeof settingsRecord["reasoning_effort"] === "string") {
+        state.effort = normalizeCodexEffort(settingsRecord["reasoning_effort"]);
+      }
     }
     return [];
   }
@@ -434,9 +475,11 @@ function noteMalformedRecord(state: CodexScanState, timestampMs: number, count =
 }
 
 function codexAttribution(state: CodexScanState, timestampMs: number): CodexRequestAttribution {
+  const effort = normalizeCodexEffort(state.effort);
   return {
     timestampMs,
     model: state.model,
+    ...(effort.length > 0 ? { effort } : {}),
     turnId: state.turnId,
     speed: state.speed,
     sawThreadSettings: state.sawThreadSettings,
@@ -446,7 +489,7 @@ function codexAttribution(state: CodexScanState, timestampMs: number): CodexRequ
 function codexRequestRecord(
   state: CodexScanState,
   usage: CodexTokenUsage,
-  { timestampMs, model, turnId, speed, sawThreadSettings }: CodexRequestAttribution,
+  { timestampMs, model, effort, turnId, speed, sawThreadSettings }: CodexRequestAttribution,
 ): UsageRecord {
   const inputTokens = usage.input_tokens;
   const cachedInputTokens = usage.cached_input_tokens;
@@ -462,11 +505,17 @@ function codexRequestRecord(
     // Reported inside output_tokens, surfaced separately for the token mix.
     reasoningTokens: usage.reasoning_output_tokens,
   };
+  const normalizedEffort = normalizeCodexEffort(effort);
+  const displayModel =
+    normalizedEffort.length > 0 && !model.toLowerCase().endsWith(`-${normalizedEffort}`)
+      ? `${model}-${normalizedEffort}`
+      : model;
 
   return {
     provider: "codex",
     timestampMs,
-    model,
+    model: displayModel,
+    ...(displayModel === model ? {} : { rateModel: model }),
     sessionId: state.sessionId,
     totals,
     reportedCostUsd: null,
@@ -500,7 +549,10 @@ export const codexUsageFormat: TranscriptUsageFormat<CodexScanState> = {
       turn_id: true,
       response_id: true,
       model: true,
-      thread_settings: { service_tier: true },
+      effort: true,
+      reasoning_effort: true,
+      collaboration_mode: { settings: { reasoning_effort: true } },
+      thread_settings: { service_tier: true, reasoning_effort: true },
       forked_from_id: true,
       source: { subagent: { thread_spawn: { parent_thread_id: true } } },
       info: { last_token_usage: true, total_token_usage: true },
@@ -529,6 +581,7 @@ export const codexUsageReader: ProviderUsageReader<
 > = {
   kind: "transcripts",
   provider: "codex",
+  rateModel: codexRateModel,
   format: codexUsageFormat,
   resolveServiceTiers: Effect.fn("codexUsageReader.resolveServiceTiers")(function* (records) {
     const history = yield* CodexUsageHistory.CodexUsageHistory;
@@ -539,7 +592,7 @@ export const codexUsageReader: ProviderUsageReader<
         {
           sessionId: record.sessionId,
           nativeTurnId: record.unresolvedServiceTierTurnId,
-          model: record.model,
+          model: record.rateModel ?? record.model,
         },
         record,
       );

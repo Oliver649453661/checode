@@ -153,20 +153,26 @@ const MODEL_IDS: Record<number, string> = {
   1525: "gemini-4-hydrogen",
   1526: "gemini-4-hydrogen",
   1527: "gemini-4-hydrogen",
+  1528: "gemini-4-hydrogen-xhigh",
+  1530: "gemini-4-hydrogen-high",
   1532: "gemini-4-neon",
   1533: "gemini-4-neon",
+  1535: "gemini-4-neon-xhigh",
   1537: "gemini-pro-orchestrator-neon",
   1667: "gemini-pro-orchestrator",
+  1668: "gemini-pro-orchestrator-g1-pro",
   1669: "gemini-4-hydrogen-orchestrator",
   1681: "gemini-pro-orchestrator-argon",
 };
 
+const ANTIGRAVITY_VARIANT_SUFFIX =
+  /(?:-(?:extra-low|extra-high|xhigh|minimal|low|medium|high|max|tiered|control|thinking|agent|orchestrator|trial|n|r))+$/;
+
+const hasVariantSuffix = (model: string) => ANTIGRAVITY_VARIANT_SUFFIX.test(model);
+
 // Effort and routing variants share the base model's price.
 export const antigravityRateModel = (model: string) => {
-  const base = model.replace(
-    /-(?:extra-low|low|medium|high|tiered|control|thinking|agent|orchestrator|trial|n|r)$/,
-    "",
-  );
+  const base = model.replace(ANTIGRAVITY_VARIANT_SUFFIX, "");
   return /^gemini-3-flash-(?:agent(?:-[ab])?|[ab])$/.test(model)
     ? "gemini-3.5-flash"
     : model === "gemini-3.7-flash-safety-le"
@@ -210,20 +216,42 @@ function isConcreteModel(model: string): boolean {
   );
 }
 
+const MODEL_QUALITY_NONE = 0;
+const MODEL_QUALITY_GENERIC = 1;
+const MODEL_QUALITY_FALLBACK_ID = 2;
+const MODEL_QUALITY_CONCRETE = 3;
+const MODEL_QUALITY_LEARNED_EFFORT = 4;
+const MODEL_QUALITY_EFFORT = 5;
+
 function rememberModel(models: Map<number, string | null>, id: number, model: string | null) {
   const previous = models.get(id);
-  if (previous === undefined) models.set(id, model);
-  else if (
-    previous !== model &&
-    (previous === null ||
-      model === null ||
-      antigravityRateModel(previous) !== antigravityRateModel(model))
-  )
+  if (previous === undefined) {
+    models.set(id, model);
+    return;
+  }
+  if (previous === model) return;
+  if (
+    previous === null ||
+    model === null ||
+    antigravityRateModel(previous) !== antigravityRateModel(model)
+  ) {
     models.set(id, null);
+    return;
+  }
+  const nextHasVariant = hasVariantSuffix(model);
+  const prevHasVariant = hasVariantSuffix(previous);
+  if (
+    nextHasVariant !== prevHasVariant
+      ? nextHasVariant
+      : model.length < previous.length || (model.length === previous.length && model < previous)
+  ) {
+    models.set(id, model);
+  }
 }
 
 interface Metadata {
   model: string;
+  modelQuality: number;
   modelId: number;
   timestampMs: number | null;
   usages: Fields[];
@@ -245,10 +273,30 @@ function metadata(bytes: Uint8Array, step: boolean): Metadata {
     const retryUsage = bytesAt(fields(retry, RETRY_FIELDS), 2);
     if (retryUsage !== undefined) usages.push(fields(retryUsage.slice(), USAGE_FIELDS));
   }
-  const names = [textAt(model, step ? 12 : 19), textAt(model, step ? 8 : 21)].map(modelName);
+  const slug = modelName(textAt(model, step ? 12 : 19));
+  const display = modelName(textAt(model, step ? 8 : 21));
+  const slugConcrete = isConcreteModel(slug);
+  const displayConcrete = isConcreteModel(display);
+  const generic = [slug, display].find((name) => name && !/^model[_-]/.test(name)) ?? "";
+  let chosen = generic;
+  let modelQuality = generic ? MODEL_QUALITY_GENERIC : MODEL_QUALITY_NONE;
+  if (slugConcrete && displayConcrete) {
+    // Prefer the UI display label when it names the same base model with an explicit effort suffix.
+    chosen =
+      antigravityRateModel(display) === antigravityRateModel(slug) && hasVariantSuffix(display)
+        ? display
+        : slug;
+    modelQuality = hasVariantSuffix(chosen) ? MODEL_QUALITY_EFFORT : MODEL_QUALITY_CONCRETE;
+  } else if (slugConcrete) {
+    chosen = slug;
+    modelQuality = hasVariantSuffix(slug) ? MODEL_QUALITY_EFFORT : MODEL_QUALITY_CONCRETE;
+  } else if (displayConcrete) {
+    chosen = display;
+    modelQuality = hasVariantSuffix(display) ? MODEL_QUALITY_EFFORT : MODEL_QUALITY_CONCRETE;
+  }
   return {
-    model:
-      names.find(isConcreteModel) ?? names.find((name) => name && !/^model[_-]/.test(name)) ?? "",
+    model: chosen,
+    modelQuality,
     modelId:
       numberAt(model, step ? 1 : 3) || (primaryUsage === undefined ? 0 : numberAt(primaryUsage, 1)),
     timestampMs: step
@@ -388,7 +436,7 @@ const readDatabase = Effect.fn("readDatabase")(function* (
         return yield* decode(() => {
           const models = new Map<number, string | null>();
           for (const { entry } of [...generations, ...steps]) {
-            if (entry.modelId > 0 && isConcreteModel(entry.model))
+            if (entry.modelId > 0 && entry.modelQuality >= MODEL_QUALITY_CONCRETE)
               rememberModel(models, entry.modelId, entry.model);
           }
           return {
@@ -434,12 +482,18 @@ function usageCandidates(
         const generation = source === "step" ? generationModels.get(idx) : undefined;
         // A retry can use a different model than its enclosing generation or step.
         const matches = (metadata: Metadata) => modelId === 0 || metadata.modelId === modelId;
-        const model =
-          matches(entry) && entry.model
-            ? entry.model
-            : generation && matches(generation)
-              ? generation.model
-              : "";
+        const entryMatch = matches(entry) && entry.model ? entry : undefined;
+        const generationMatch =
+          generation !== undefined && matches(generation) && generation.model
+            ? generation
+            : undefined;
+        const sourceModel =
+          entryMatch !== undefined &&
+          (generationMatch === undefined || entryMatch.modelQuality >= generationMatch.modelQuality)
+            ? entryMatch
+            : generationMatch;
+        const model = sourceModel?.model ?? "";
+        const modelQuality = sourceModel?.modelQuality ?? MODEL_QUALITY_NONE;
         const outputTokens = Math.max(numberAt(usage, 3), numberAt(usage, 9) + numberAt(usage, 10));
         const totals = {
           uncachedInputTokens: numberAt(usage, 2),
@@ -473,7 +527,7 @@ function usageCandidates(
         records.push({
           record,
           modelId,
-          modelQuality: isConcreteModel(model) ? 4 : model ? 1 : 0,
+          modelQuality,
           keys,
           timestampQuality: entry.timestampMs !== null ? 2 : trajectoryTimestamp !== null ? 1 : 0,
         });
@@ -520,7 +574,7 @@ export const makeAntigravityUsageCache = (): AntigravityUsageCache => ({
 });
 
 export const ANTIGRAVITY_CACHE_FILE_NAME = "usage-antigravity-cache-v1.json";
-const ANTIGRAVITY_CACHE_VERSION = 1 as const;
+const ANTIGRAVITY_CACHE_VERSION = 3 as const;
 
 type SerializedCandidate = readonly [
   timestampMs: number,
@@ -793,19 +847,36 @@ const resolveCandidates = Effect.fn("readAntigravityUsage.resolveCandidates")(fu
   for (const [fileIndex, { data }] of pending.entries()) {
     for (const [index, candidate] of data.candidates.entries()) {
       const learned = models.get(candidate.modelId);
+      const learnedQuality =
+        typeof learned === "string"
+          ? hasVariantSuffix(learned)
+            ? MODEL_QUALITY_LEARNED_EFFORT
+            : MODEL_QUALITY_CONCRETE
+          : MODEL_QUALITY_NONE;
       const fallback = learned === null ? undefined : MODEL_IDS[candidate.modelId];
-      const model =
-        (candidate.modelQuality === 4 ? candidate.record.model : "") ||
-        learned ||
-        fallback ||
-        candidate.record.model ||
-        (candidate.modelId > 0 ? `antigravity-model-${candidate.modelId}` : "antigravity-unknown");
+      let model = candidate.record.model;
+      let modelQuality = candidate.modelQuality;
+      if (modelQuality < MODEL_QUALITY_EFFORT) {
+        if (typeof learned === "string" && learnedQuality > modelQuality) {
+          model = learned;
+          modelQuality = learnedQuality;
+        } else if (modelQuality < MODEL_QUALITY_CONCRETE) {
+          if (fallback !== undefined) {
+            model = fallback;
+            modelQuality = MODEL_QUALITY_FALLBACK_ID;
+          } else if (!model) {
+            model =
+              candidate.modelId > 0
+                ? `antigravity-model-${candidate.modelId}`
+                : "antigravity-unknown";
+          }
+        }
+      }
       append(
         {
           ...candidate,
           record: { ...candidate.record, model },
-          modelQuality:
-            candidate.modelQuality === 4 ? 4 : learned ? 3 : fallback ? 2 : candidate.modelQuality,
+          modelQuality,
         },
         fileIndex,
       );

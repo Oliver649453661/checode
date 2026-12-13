@@ -40,6 +40,17 @@ function text(value: unknown): string {
 // OpenCode provider IDs whose bare model IDs LiteLLM prices under its own prefix.
 const LITELLM_PREFIXES = new Map([["opencode-go", "opencode_go"]]);
 const OPENCODE_GATEWAYS = new Set(["opencode", "opencode-go"]);
+const OPENCODE_VARIANT_SUFFIX = /-(?:none|minimal|low|medium|high|xhigh|max|ultra)$/;
+
+/** Effort-suffixed OpenCode usage rows bill at the underlying base model rate. */
+export function openCodeRateModel(model: string): string {
+  return model.replace(OPENCODE_VARIANT_SUFFIX, "");
+}
+
+function normalizeOpenCodeVariant(value: string): string {
+  const normalized = value.trim().toLowerCase().replace(/\s+/g, "-");
+  return normalized === "" || normalized === "default" || normalized === "auto" ? "" : normalized;
+}
 
 function parseOpenCodeMessage(
   source: string,
@@ -60,10 +71,16 @@ function parseOpenCodeMessage(
   const usage = object(message.tokens);
   const cache = object(usage.cache);
   const modelReference = object(message.model);
-  const model = text(modelReference.id) || text(modelReference.modelID) || text(message.modelID);
+  const baseModel =
+    text(modelReference.id) || text(modelReference.modelID) || text(message.modelID);
   const providerId = text(modelReference.providerID) || text(message.providerID);
   const timestampMs = object(message.time).created ?? fallback.timestampMs;
-  if (!model || typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return null;
+  if (!baseModel || typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return null;
+  const variant = normalizeOpenCodeVariant(text(modelReference.variant) || text(message.variant));
+  const model =
+    variant && !baseModel.toLowerCase().endsWith(`-${variant}`)
+      ? `${baseModel}-${variant}`
+      : baseModel;
   const reasoningTokens = tokens(usage.reasoning);
   const totals = {
     uncachedInputTokens: tokens(usage.input),
@@ -76,12 +93,18 @@ function parseOpenCodeMessage(
   const id = fallback.id || text(message.id);
   const cost = message.cost;
   const prefix = LITELLM_PREFIXES.get(providerId);
-  const free = OPENCODE_GATEWAYS.has(providerId) && model.endsWith("-free");
+  const free = OPENCODE_GATEWAYS.has(providerId) && baseModel.endsWith("-free");
+  const rateModel =
+    prefix !== undefined && !baseModel.includes("/")
+      ? `${prefix}/${baseModel}`
+      : model !== baseModel
+        ? baseModel
+        : undefined;
   return {
     provider: "opencode",
     timestampMs,
     model,
-    ...(prefix !== undefined && !model.includes("/") ? { rateModel: `${prefix}/${model}` } : {}),
+    ...(rateModel === undefined ? {} : { rateModel }),
     sessionId: fallback.sessionId || text(message.sessionID),
     totals,
     // OpenCode records zero for unknown rates and paid subscriptions alike, so only its own
@@ -125,7 +148,7 @@ interface CachedRootScan {
 }
 
 const OPENCODE_CACHE_FILE_NAME = "usage-opencode-cache-v1.json";
-const OPENCODE_CACHE_VERSION = 1 as const;
+const OPENCODE_CACHE_VERSION = 2 as const;
 const OPENCODE_DB_NAME_PATTERN = /^opencode(?:-[a-zA-Z0-9_-]+)?\.db$/;
 const PERSIST_DEBOUNCE_MS = 2_000;
 
@@ -638,7 +661,7 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
               `SELECT rowid AS row_id, id, session_id, ${timestamp} AS created, json_object(
                  'tokens', data -> '$.tokens', 'cost', data -> '$.cost',
                  'model', data -> '$.model', 'modelID', data -> '$.modelID',
-                 'providerID', data -> '$.providerID',
+                 'providerID', data -> '$.providerID', 'variant', data -> '$.variant',
                  'time', data -> '$.time', 'id', data -> '$.id', 'sessionID', data -> '$.sessionID'
                ) AS data
                FROM ${table}
@@ -858,6 +881,7 @@ export type OpenCodeUsageReaderEnv = FileSystem.FileSystem | Path.Path;
 export const openCodeUsageReader: ProviderUsageReader<OpenCodeSettings, OpenCodeUsageReaderEnv> = {
   kind: "scan",
   provider: "opencode",
+  rateModel: openCodeRateModel,
   awaitPersisted: awaitOpenCodeUsageCachePersisted,
   scan: Effect.fn("openCodeUsageReader.scan")(function* ({
     instances,
