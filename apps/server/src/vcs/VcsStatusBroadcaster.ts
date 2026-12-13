@@ -1587,9 +1587,7 @@ export const make = Effect.gen(function* () {
               ...(remote ? [{ _tag: "remoteUpdated" as const, remote }] : []),
             ],
           },
-        ).pipe(
-          Stream.map((event) => projectStatusEventForSubscriber(event, omitWorkingTreeFiles)),
-        );
+        ).pipe(Stream.map((event) => projectStatusEventForSubscriber(event, omitWorkingTreeFiles)));
       }),
     );
 

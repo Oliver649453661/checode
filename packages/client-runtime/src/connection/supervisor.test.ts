@@ -1460,7 +1460,7 @@ describe("EnvironmentSupervisor", () => {
         linkEnvironment: unused,
         unlinkEnvironment: unused,
         getTunnelQuota: () => Effect.die("unused"),
-      listHostRequests: unused,
+        listHostRequests: unused,
         approveHostRequest: unused,
         rejectHostRequest: unused,
         getEnvironmentStatus: unused,

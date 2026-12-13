@@ -65,7 +65,7 @@ function createClient(overrides?: Partial<ManagedRelay.ManagedRelayClient["Servi
     linkEnvironment: () => Effect.die("unused"),
     unlinkEnvironment: () => Effect.die("unused"),
     getTunnelQuota: () => Effect.die("unused"),
-      listHostRequests: () => Effect.die("unused"),
+    listHostRequests: () => Effect.die("unused"),
     approveHostRequest: () => Effect.die("unused"),
     rejectHostRequest: () => Effect.die("unused"),
     getEnvironmentStatus: () =>

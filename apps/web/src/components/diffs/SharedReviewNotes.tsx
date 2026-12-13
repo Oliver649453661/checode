@@ -406,9 +406,7 @@ function ReviewNoteEditor({
             </Select>
           </div>
         )}
-        <DialogClose render={<Button variant="outline" disabled={busy} />}>
-          {gt`Close`}
-        </DialogClose>
+        <DialogClose render={<Button variant="outline" disabled={busy} />}>{gt`Close`}</DialogClose>
         {remote.length > 0 ? (
           <DialogAction
             disabled={busy || selectedInRemote.length === 0 || !selectedTarget}

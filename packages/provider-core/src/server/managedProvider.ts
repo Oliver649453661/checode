@@ -362,11 +362,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
             ? probedSnapshot.usageLimits
             : probedSnapshot.usageLimits === undefined &&
                 (state.snapshot.usageLimits !== usageBeforeProbe ||
-                (input.checkUsageLimits !== undefined &&
-                  probedSnapshot.enabled &&
-                  probedSnapshot.installed &&
-                  probedSnapshot.auth.status === "authenticated" &&
-                  Equal.equals(previous, probedSnapshot.auth)))
+                  (input.checkUsageLimits !== undefined &&
+                    probedSnapshot.enabled &&
+                    probedSnapshot.installed &&
+                    probedSnapshot.auth.status === "authenticated" &&
+                    Equal.equals(previous, probedSnapshot.auth)))
               ? state.snapshot.usageLimits
               : resolveUsageLimitsAfterProbe({
                   published: state.snapshot.usageLimits,

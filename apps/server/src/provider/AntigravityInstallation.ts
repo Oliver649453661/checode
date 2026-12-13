@@ -48,7 +48,10 @@ import {
   parseAntigravityCliRelease,
   type AntigravityCliReleaseAsset,
 } from "./antigravityCliRelease.ts";
-import { antigravityServesCheCode, makeAntigravityAcpRuntime } from "./acp/AntigravityAcpSupport.ts";
+import {
+  antigravityServesCheCode,
+  makeAntigravityAcpRuntime,
+} from "./acp/AntigravityAcpSupport.ts";
 import {
   buildAntigravityAcpSpawnInput,
   prepareAntigravityProfile,

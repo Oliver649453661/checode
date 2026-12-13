@@ -194,7 +194,7 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
     linkEnvironment: unexpected,
     unlinkEnvironment: unexpected,
     getTunnelQuota: () => Effect.die("unused"),
-      listHostRequests: unexpected,
+    listHostRequests: unexpected,
     approveHostRequest: unexpected,
     rejectHostRequest: unexpected,
     getEnvironmentStatus: unexpected,

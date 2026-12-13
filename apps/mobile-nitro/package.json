@@ -15,15 +15,15 @@
     "preview-stream": "node scripts/preview-stream.ts"
   },
   "dependencies": {
+    "@cheche/client-runtime": "workspace:*",
+    "@cheche/contracts": "workspace:*",
+    "@cheche/shared": "workspace:*",
     "@effect/atom-react": "catalog:",
     "@formatjs/intl-displaynames": "catalog:",
     "@formatjs/intl-getcanonicallocales": "catalog:",
     "@formatjs/intl-locale": "catalog:",
     "@formatjs/intl-pluralrules": "catalog:",
     "@pierre/diffs": "catalog:",
-    "@cheche/client-runtime": "workspace:*",
-    "@cheche/contracts": "workspace:*",
-    "@cheche/shared": "workspace:*",
     "app-checlerk": "workspace:*",
     "app-chehighlights": "workspace:*",
     "app-chemarkdown": "workspace:*",

@@ -90,13 +90,16 @@ function ManagedCliInstallActions({
     state?.version !== state?.installedVersion;
   const mirrorHint =
     driver === "kiro" || driver === "pi" || driver === "muse" || driver === "fx"
-      ? gt`Set ${{ variable: driver === "kiro"
+      ? gt`Set ${{
+          variable:
+            driver === "kiro"
               ? "CHECODE_KIRO_RELEASE_BASE"
               : driver === "pi"
                 ? "CHECODE_PI_RELEASE_BASE"
                 : driver === "muse"
                   ? "CHECODE_MUSE_RELEASE_BASE"
-                  : "CHECODE_FX_RELEASE_BASE" }} on the environment to use a release mirror.`
+                  : "CHECODE_FX_RELEASE_BASE",
+        }} on the environment to use a release mirror.`
       : gt`Supports custom mirrors via CHECODE_NPM_REGISTRY or NPM_CONFIG_REGISTRY for restricted networks.`;
 
   const status =

@@ -21,7 +21,9 @@ describe("prompt-link-model", () => {
       }),
     ).toBe("prompt=Review+this&repo=Oliver649453661%2Fchecode");
     expect(
-      promptLinkSearchFromQuery(new URLSearchParams("prompt=Hi&pr=Oliver649453661/checode/12&foo=bar")),
+      promptLinkSearchFromQuery(
+        new URLSearchParams("prompt=Hi&pr=Oliver649453661/checode/12&foo=bar"),
+      ),
     ).toBe("prompt=Hi&pr=Oliver649453661%2Fchecode%2F12");
     expect(withoutPromptLinkParams({ prompt: "Hi", repo: "a/b", keep: 1 })).toEqual({ keep: 1 });
   });

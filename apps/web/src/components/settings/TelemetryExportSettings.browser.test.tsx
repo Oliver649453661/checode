@@ -62,12 +62,9 @@ vi.mock(import("./useScopedSettings"), async (original) => ({
 import { StatBlock } from "./DiagnosticsSettings";
 
 it("names diagnostics stat details buttons in the selected language", async () => {
-  await using _screen = await render(
-    <StatBlock label="内存" value="1 GB" tooltip="总内存" />,
-    { locale: "zh" },
-  );
+  await using _screen = await render(<StatBlock label="内存" value="1 GB" tooltip="总内存" />, {
+    locale: "zh",
+  });
 
-  await expect
-    .element(page.getByRole("button", { name: /内存/ }))
-    .toBeVisible();
+  await expect.element(page.getByRole("button", { name: /内存/ })).toBeVisible();
 });

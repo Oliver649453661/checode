@@ -150,7 +150,10 @@ describe("thread links", () => {
       separated,
     );
     expect(labels).toEqual(["Label\u2028> > example"]);
-    for (const escaped of ["\\``<che-thread://v2/env-1/t1>`", "\\```<che-thread://v2/env-1/t1>``"]) {
+    for (const escaped of [
+      "\\``<che-thread://v2/env-1/t1>`",
+      "\\```<che-thread://v2/env-1/t1>``",
+    ]) {
       expect(threadLinkRefs(escaped, local)).toEqual([]);
     }
     const indented = "    <che-thread://v2/local/demo>\n\nSee <che-thread://v2/local/prose>";
@@ -203,9 +206,9 @@ describe("thread links", () => {
         return match;
       });
     });
-    expect(threadLinkRefs("<che-thread://v2/local/t1> [a](che-thread://v2/there/t2)", local)).toEqual(
-      [ref("local", "t1"), ref("there", "t2")],
-    );
+    expect(
+      threadLinkRefs("<che-thread://v2/local/t1> [a](che-thread://v2/there/t2)", local),
+    ).toEqual([ref("local", "t1"), ref("there", "t2")]);
   });
 
   it("keeps a title's backslashes and markup characters as written", () => {
@@ -294,7 +297,9 @@ describe("hosted thread links", () => {
       hosted: true,
     });
     expect(parseThreadLinkHref("https://app.checode.dev/threads/local/task.")).toBeNull();
-    expect(parseThreadLinkHref("https://app.checode.dev/threads/env-1/thread-1?prompt=go")).toBeNull();
+    expect(
+      parseThreadLinkHref("https://app.checode.dev/threads/env-1/thread-1?prompt=go"),
+    ).toBeNull();
     expect(parseThreadLinkHref("https://app.checode.dev/threads/env-1/thread-1/extra")).toBeNull();
     expect(parseThreadLinkHref("https://app.checode.dev/threads/env-1")).toBeNull();
     expect(parseThreadLinkHref("https://app.checode.dev/env-1/thread-1")).toBeNull();
@@ -339,8 +344,8 @@ describe("hosted thread links", () => {
     expect(threadLinkRefs("https://app.checode.dev/threads/local/task.foo", local)).toEqual([
       ref("local", "task.foo"),
     ]);
-    expect(threadLinkRefs("https://app.checode.dev/threads/local/task.foo?prompt=go", local)).toEqual(
-      [],
-    );
+    expect(
+      threadLinkRefs("https://app.checode.dev/threads/local/task.foo?prompt=go", local),
+    ).toEqual([]);
   });
 });

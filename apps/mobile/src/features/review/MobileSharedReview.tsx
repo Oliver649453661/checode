@@ -132,11 +132,7 @@ function SharedNotes({ environmentId, threadId, draft }: Props) {
       ))}
       {editing && (
         <>
-          <TextInput
-            accessibilityLabel={gt`Review comment`}
-            value={text}
-            onChangeText={setText}
-          />
+          <TextInput accessibilityLabel={gt`Review comment`} value={text} onChangeText={setText} />
           <Action
             label={gt`Save`}
             disabled={busy || !text.trim()}

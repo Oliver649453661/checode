@@ -1,10 +1,6 @@
 import type { FilesystemEntryMetadata } from "@cheche/contracts";
 import { filePreviewDelimiter } from "@cheche/shared/delimitedPreview";
-import {
-  joinPath,
-  resolveMarkdownLinkPath,
-  resolvePathLinkTarget,
-} from "@cheche/shared/fileLinks";
+import { joinPath, resolveMarkdownLinkPath, resolvePathLinkTarget } from "@cheche/shared/fileLinks";
 import {
   isWorkspaceAudioPreviewPath,
   isWorkspaceVideoPreviewPath,

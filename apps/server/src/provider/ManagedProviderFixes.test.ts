@@ -251,7 +251,12 @@ describe("ManagedProviderFixes regression suite", () => {
           );
           assert.isTrue(
             NodeFS.existsSync(
-              NodePath.join(baseDir, "providers", "shims", platform === "win32" ? "claude.cmd" : "claude"),
+              NodePath.join(
+                baseDir,
+                "providers",
+                "shims",
+                platform === "win32" ? "claude.cmd" : "claude",
+              ),
             ),
           );
 

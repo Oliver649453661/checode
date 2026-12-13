@@ -826,9 +826,9 @@ describe("pull request panel context beside a thread", () => {
 
   it("recognizes an unsynced manual link, and matches host and repository case-insensitively", () => {
     const thread = { projectId: "proj-a", pullRequests: [link(7, { host: "GitHub.com" })] };
-    expect(pullRequestPanelContext(thread, surface(7, { repository: "OLIVER649453661/CheCode" }))).toBe(
-      "thread",
-    );
+    expect(
+      pullRequestPanelContext(thread, surface(7, { repository: "OLIVER649453661/CheCode" })),
+    ).toBe("thread");
     expect(pullRequestPanelContext(thread, surface(7, { host: undefined }))).toBe("thread");
     expect(pullRequestPanelContext(thread, surface(7, { host: "gitlab.com" }))).toBe("page");
   });
@@ -901,9 +901,7 @@ describe("pull request panel context beside a thread", () => {
       expect(
         threadPullRequestPanelTarget({
           projectId: "proj-a",
-          pullRequests: [
-            link(49038, { host: "source.tanstack.com", url }),
-          ],
+          pullRequests: [link(49038, { host: "source.tanstack.com", url })],
           linkedPullRequest: { ...legacy(49038), url },
         }),
       ).toEqual({ ...legacy(49038), url, host: "source.tanstack.com" });
@@ -1051,7 +1049,11 @@ describe("cached pull request detail", () => {
       },
       provider: SourceControlProviderKind.make("github"),
     } as const;
-    const pr = { projectId: reference.projectId, repository: "Oliver649453661/checode", number: 49038 };
+    const pr = {
+      projectId: reference.projectId,
+      repository: "Oliver649453661/checode",
+      number: 49038,
+    };
     expect(pullRequestReferenceHostTarget({ ...pr, host: "source.tanstack.com" }, github)).toEqual({
       provider: "tanstack-source",
       url: "https://source.tanstack.com/@Oliver649453661/checode/pull/49038",

@@ -1159,7 +1159,9 @@ function ResourceTelemetryDiagnosticsBody({
               icon={<HardDriveIcon className="size-3.5" />}
               label={gt`Read throughput`}
               value={allChe ? formatRate(allChe.ioReadBytesPerSecond) : "..."}
-              detail={allChe ? gt`${{ bytes: formatBytes(allChe.ioReadBytes) }} observed` : undefined}
+              detail={
+                allChe ? gt`${{ bytes: formatBytes(allChe.ioReadBytes) }} observed` : undefined
+              }
             />
             <IconStat
               icon={<DatabaseIcon className="size-3.5" />}

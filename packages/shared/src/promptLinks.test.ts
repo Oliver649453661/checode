@@ -124,7 +124,9 @@ describe("link round trips", () => {
     });
     const path = promptLinkAppPath(link);
     expect(path).toBe(new URL(link).pathname + new URL(link).search);
-    expect(new URL(link).searchParams.get("repo")).toBe("https://bitbucket.org/Oliver649453661/checode");
+    expect(new URL(link).searchParams.get("repo")).toBe(
+      "https://bitbucket.org/Oliver649453661/checode",
+    );
     const parsed = parseNewThreadLink(new URL(link).search, {
       ...noSourceControl,
       repository: (url) => ({ host: "bitbucket.org", path: "Oliver649453661/checode", url }),

@@ -171,9 +171,7 @@ function FanoutRows({
             <div className="flex size-9 items-center justify-center rounded-lg border border-border/60 bg-background/80 text-muted-foreground">
               <GitCompareArrowsIcon aria-hidden className="size-4" />
             </div>
-            <p className="text-sm font-medium text-foreground">
-              {gt`No comparison group found.`}
-            </p>
+            <p className="text-sm font-medium text-foreground">{gt`No comparison group found.`}</p>
           </div>
         ) : (
           <div className="space-y-3">
@@ -224,8 +222,7 @@ function FanoutRows({
                       <div className="space-y-1 rounded-lg border border-border/50 bg-background/50 px-2.5 py-2 font-mono text-xs text-muted-foreground">
                         {member.repositories.map((repo) => (
                           <p className="break-all" key={repo.path}>
-                            {repo.path} ·{" "}
-                            {repo.commit?.slice(0, 12) ?? gt`Base commit unavailable`}
+                            {repo.path} · {repo.commit?.slice(0, 12) ?? gt`Base commit unavailable`}
                           </p>
                         ))}
                       </div>

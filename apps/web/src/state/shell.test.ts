@@ -1,7 +1,4 @@
-import {
-  BearerConnectionTarget,
-  PrimaryConnectionTarget,
-} from "@cheche/client-runtime/connection";
+import { BearerConnectionTarget, PrimaryConnectionTarget } from "@cheche/client-runtime/connection";
 import type { EnvironmentCatalogState } from "@cheche/client-runtime/state/connections";
 import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "@cheche/client-runtime/state/shell";
 import { EnvironmentId } from "@cheche/contracts";

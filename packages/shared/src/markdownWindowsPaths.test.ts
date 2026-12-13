@@ -21,7 +21,11 @@ it.each([[String.raw`C:\R&D folder\.che\shot.png`, String.raw`C:\R&D folder\.che
 
 it("decodes prose escapes after an escaped drive colon, as copied chat text writes them", () => {
   const parser = unified().use(remarkParse).use(remarkKeepWindowsPaths);
-  expect(parser.parse(String.raw`C\:\proj\\\_\_init\_\_.py and C:\me\.che\shot.png`)).toMatchObject({
-    children: [{ children: [{ value: String.raw`C:\proj\__init__.py and C:\me\.che\shot.png` }] }],
-  });
+  expect(parser.parse(String.raw`C\:\proj\\\_\_init\_\_.py and C:\me\.che\shot.png`)).toMatchObject(
+    {
+      children: [
+        { children: [{ value: String.raw`C:\proj\__init__.py and C:\me\.che\shot.png` }] },
+      ],
+    },
+  );
 });
