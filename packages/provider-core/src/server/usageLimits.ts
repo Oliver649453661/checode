@@ -49,13 +49,35 @@ export function makeUnavailableUsageLimits(input: {
   };
 }
 
+/** A retained reading is stale only while the latest failed attempt is newer than it. */
+function withLatestFailure(
+  reading: ServerProviderUsageLimits,
+  failedAt: string | undefined,
+): ServerProviderUsageLimits {
+  const current = reading.lastProbeFailedAt;
+  const latest =
+    failedAt && (!current || Date.parse(failedAt) > Date.parse(current)) ? failedAt : current;
+  if (latest && Date.parse(latest) > Date.parse(reading.checkedAt)) {
+    return latest === current ? reading : { ...reading, lastProbeFailedAt: latest };
+  }
+  if (!current) return reading;
+  const { lastProbeFailedAt: _cleared, ...fresh } = reading;
+  return fresh;
+}
+
 export function applyUsageLimitsUpdate(input: {
   readonly previous: ServerProviderUsageLimits | undefined;
   readonly update: ProviderUsageLimitsUpdate;
   readonly checkedAt: string;
 }): ServerProviderUsageLimits | undefined {
   const { previous, update } = input;
-  if (update.windows.length === 0 || previous?.unavailable?.reason === "unsupported") {
+  if (
+    update.windows.length === 0 ||
+    previous?.unavailable?.reason === "unsupported" ||
+    (previous &&
+      !previous.needsUsageAccess &&
+      Date.parse(previous.checkedAt) > Date.parse(input.checkedAt))
+  ) {
     return previous;
   }
   const merged = new Map(previous?.windows.map((window) => [window.id, window] as const));
@@ -83,12 +105,19 @@ export function applyUsageLimitsUpdate(input: {
   }
   const unavailable =
     previous === undefined ? { reason: "probeFailed" as const } : previous.unavailable;
-  return {
-    ...makeUsageLimits({ checkedAt: input.checkedAt, windows: merged.values() }),
-    ...(previous?.resetCredits !== undefined ? { resetCredits: previous.resetCredits } : {}),
-    ...(previous?.zeroSpendCap ? { zeroSpendCap: true } : {}),
-    ...(unavailable !== undefined ? { unavailable } : {}),
-  };
+  return withLatestFailure(
+    {
+      ...makeUsageLimits({ checkedAt: input.checkedAt, windows: merged.values() }),
+      ...(previous?.resetCredits !== undefined ? { resetCredits: previous.resetCredits } : {}),
+      ...(previous?.zeroSpendCap ? { zeroSpendCap: true } : {}),
+      ...(previous?.externalUsage ? { externalUsage: previous.externalUsage } : {}),
+      ...(previous?.credentialFingerprint
+        ? { credentialFingerprint: previous.credentialFingerprint }
+        : {}),
+      ...(unavailable !== undefined ? { unavailable } : {}),
+    },
+    previous?.lastProbeFailedAt,
+  );
 }
 
 function usageWindowEquals(a: ServerProviderUsageWindow, b: ServerProviderUsageWindow): boolean {
@@ -118,24 +147,31 @@ export function resolveUsageLimitsAfterProbe(input: {
 }): ServerProviderUsageLimits | undefined {
   const { published, probed } = input;
   // Consent changes clear the previous reading independently of its clock or the refresh order.
-  if (probed?.needsUsageAccess || published?.needsUsageAccess) return probed;
-  if (probed?.unavailable?.reason === "probeFailed" && published && !published.unavailable) {
-    const lastAttempt = published.lastProbeFailedAt ?? published.checkedAt;
-    return Date.parse(probed.checkedAt) > Date.parse(lastAttempt)
-      ? { ...published, lastProbeFailedAt: probed.checkedAt }
-      : published;
-  }
   if (
-    published &&
-    probed &&
-    !published.unavailable &&
-    !probed.unavailable &&
-    !probed.needsUsageAccess &&
-    Date.parse(published.checkedAt) > Date.parse(probed.checkedAt)
-  ) {
-    return { ...probed, checkedAt: published.checkedAt, windows: published.windows };
+    !published ||
+    !probed ||
+    probed.needsUsageAccess ||
+    published.needsUsageAccess ||
+    probed.unavailable?.reason === "unsupported" ||
+    published.unavailable?.reason === "unsupported"
+  )
+    return probed;
+  const newerPublished = Date.parse(published.checkedAt) > Date.parse(probed.checkedAt);
+  // Sparse updates carry a placeholder until the first full probe. Their clock dates real windows.
+  const failedWithoutReading =
+    published.unavailable !== undefined && published.windows.length === 0;
+  if (probed.unavailable) {
+    if (failedWithoutReading) return newerPublished ? published : probed;
+    return withLatestFailure(published, probed.checkedAt);
   }
-  return probed;
+  if (failedWithoutReading) return withLatestFailure(probed, published.checkedAt);
+  // Live updates may have fresher windows, but only the probe has full account metadata.
+  return withLatestFailure(
+    newerPublished
+      ? { ...probed, checkedAt: published.checkedAt, windows: published.windows }
+      : probed,
+    published.lastProbeFailedAt,
+  );
 }
 
 /** What a provider reports when its limits need the user's usage access first. */

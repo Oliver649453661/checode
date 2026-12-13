@@ -73,6 +73,8 @@ export const UsageBucket = Schema.Struct({
   speedPremiumUsd: Schema.optional(Schema.Number),
   costSource: UsageCostSource,
   records: NonNegativeInt,
+  /** Mixed buckets only. Older servers classify the entire bucket by costSource. */
+  providerReportedRecords: Schema.optional(NonNegativeInt),
   unpricedRecords: NonNegativeInt,
   /** Absent from older servers; merges then estimate it from the unpriced record share. */
   unpricedTokens: Schema.optional(NonNegativeInt),

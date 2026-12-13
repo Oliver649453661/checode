@@ -72,9 +72,56 @@ describe("applyUsageLimitsUpdate", () => {
       windows: [{ ...session, usedPercent: 55 }, weekly],
     });
   });
+
+  it("keeps newer readings and a later probe failure when a delayed token update arrives", () => {
+    const latest = {
+      ...published,
+      lastProbeFailedAt: "2026-09-03T12:01:00.000Z",
+      externalUsage: { label: "Usage dashboard", url: "https://example.com/usage" },
+    };
+    const update = { windows: [{ ...session, usedPercent: 55 }] };
+    expect(
+      applyUsageLimitsUpdate({ previous: latest, checkedAt: "2026-09-03T11:59:59.000Z", update }),
+    ).toBe(latest);
+    const next = applyUsageLimitsUpdate({
+      previous: latest,
+      checkedAt: "2026-09-03T12:00:30.000Z",
+      update,
+    });
+    expect(next).toEqual({
+      ...latest,
+      checkedAt: "2026-09-03T12:00:30.000Z",
+      windows: [...update.windows, weekly],
+    });
+    expect(
+      applyUsageLimitsUpdate({ previous: next, checkedAt: latest.lastProbeFailedAt, update })
+        ?.lastProbeFailedAt,
+    ).toBeUndefined();
+  });
 });
 
 describe("resolveUsageLimitsAfterProbe", () => {
+  it("keeps live windows received before the first probe without inventing a failed attempt", () => {
+    const live = applyUsageLimitsUpdate({
+      previous: undefined,
+      checkedAt: "2026-09-03T12:01:00.000Z",
+      update: { windows: [{ ...session, usedPercent: 72 }] },
+    })!;
+    const earlier = { ...published, resetCredits: { availableCount: 2 } };
+    const enriched = resolveUsageLimitsAfterProbe({ published: live, probed: earlier });
+    expect(enriched).toEqual({ ...earlier, windows: live.windows, checkedAt: live.checkedAt });
+    const failed = {
+      checkedAt: "2026-09-03T12:02:00.000Z",
+      windows: [],
+      unavailable: { reason: "probeFailed" as const },
+    };
+    expect(resolveUsageLimitsAfterProbe({ published: live, probed: failed })).toMatchObject({
+      windows: live.windows,
+      checkedAt: live.checkedAt,
+      lastProbeFailedAt: failed.checkedAt,
+    });
+  });
+
   it("clears old windows when usage access changes even if the probes have different clocks", () => {
     const denied = {
       checkedAt: "2020-01-01T00:00:00.000Z",
@@ -129,6 +176,25 @@ describe("resolveUsageLimitsAfterProbe", () => {
     });
     expect(stale).toEqual({ ...published, lastProbeFailedAt: later });
     expect(resolveUsageLimitsAfterProbe({ published: stale, probed: failed })).toBe(stale);
+    const delayed = { ...published, checkedAt: "2026-09-03T12:00:30.000Z" };
+    const failedFirst = { ...failed, checkedAt: later };
+    expect(resolveUsageLimitsAfterProbe({ published: failedFirst, probed: failed })).toBe(
+      failedFirst,
+    );
+    expect(resolveUsageLimitsAfterProbe({ published: failedFirst, probed: delayed })).toEqual({
+      ...delayed,
+      lastProbeFailedAt: later,
+    });
+    expect(
+      resolveUsageLimitsAfterProbe({
+        published: { ...published, checkedAt: later },
+        probed: { ...published, lastProbeFailedAt: delayed.checkedAt },
+      })?.lastProbeFailedAt,
+    ).toBeUndefined();
+    expect(resolveUsageLimitsAfterProbe({ published: stale, probed: delayed })).toEqual({
+      ...delayed,
+      lastProbeFailedAt: later,
+    });
     expect(
       resolveUsageLimitsAfterProbe({ published: stale, probed: { ...published, checkedAt: later } })
         ?.lastProbeFailedAt,

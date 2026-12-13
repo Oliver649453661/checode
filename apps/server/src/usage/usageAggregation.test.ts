@@ -174,6 +174,11 @@ describe("UsageAggregator", () => {
     expect(result.buckets[0]?.totals.outputTokens).toBe(50);
   });
 
+  it("retains how many records the provider priced in a mixed model bucket", () => {
+    const { buckets } = aggregate([record(), record({ reportedCostUsd: 1 })]);
+    expect(buckets).toMatchObject([{ records: 2, providerReportedRecords: 1, unpricedRecords: 0 }]);
+  });
+
   it("folds a mapped model into its target and prices it there", () => {
     const aggregator = new UsageAggregator({
       timeZone: "UTC",

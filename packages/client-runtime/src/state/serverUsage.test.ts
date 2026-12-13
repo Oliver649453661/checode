@@ -1,4 +1,5 @@
 import {
+  AuthOrchestrationReadScope,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   UsageDay,
@@ -15,6 +16,7 @@ import {
 import { expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -38,6 +40,7 @@ import type { RpcSession } from "../rpc/session.ts";
 import { EnvironmentQueryStore } from "./queryPersistence.ts";
 import { runAtomCommand } from "./runtime.ts";
 import { createServerEnvironmentAtoms } from "./server.ts";
+import { createEnvironmentSessionAtoms } from "./session.ts";
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("usage-environment"),
@@ -85,12 +88,16 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
   ) => Effect.Effect<void, UsageReadError> = () => Effect.void,
   sources: (input: UsageSummaryInput) => readonly UsageSource[] = () => [],
   queryStore: typeof EnvironmentQueryStore.Service = null,
+  refreshProviders?: (input: {
+    readonly reloadSecrets?: boolean;
+  }) => Effect.Effect<{ providers: ServerConfig["providers"] }>,
 ) {
   const events = yield* Queue.unbounded<ServerConfigStreamEvent>();
   let settings = DEFAULT_SERVER_SETTINGS;
   let requests = 0;
   const inputs: UsageSummaryInput[] = [];
   const client = {
+    [WS_METHODS.serverRefreshProviders]: refreshProviders,
     [WS_METHODS.serverRefreshUsageRates]: () => Effect.succeed(PRICING),
     [WS_METHODS.subscribeServerConfig]: () =>
       Stream.concat(
@@ -186,8 +193,21 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
   const atoms = createServerEnvironmentAtoms(runtime, {
     initialConfigValueAtom: () => initialConfigValueAtom,
   });
-  const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
-    Effect.sync(() => registry.dispose()),
+  const sessionState = createEnvironmentSessionAtoms(runtime).sessionStateAtom(
+    TARGET.environmentId,
+  );
+  const registry = yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      AtomRegistry.make({
+        initialValues: [
+          [
+            sessionState,
+            AsyncResult.success({ authenticated: true, permissions: [AuthOrchestrationReadScope] }),
+          ],
+        ],
+      }),
+    ),
+    (registry) => Effect.sync(() => registry.dispose()),
   );
   const updateSettings = Effect.fn("ServerUsageTest.updateSettings")(function* (
     next: ServerSettings,
@@ -213,6 +233,36 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
     summary: (input = INPUT) => atoms.usageSummary({ environmentId: TARGET.environmentId, input }),
   };
 });
+
+it.effect("an explicit account reload cannot join a background model refresh", () =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const reads: boolean[] = [];
+    const { registry, atoms } = yield* makeHarness(undefined, undefined, null, (input) =>
+      Effect.gen(function* () {
+        reads.push(input.reloadSecrets === true);
+        yield* Deferred.succeed(started, undefined);
+        yield* Deferred.await(release);
+        return { providers: [] };
+      }),
+    );
+    const refresh = (reloadSecrets: boolean) =>
+      atoms.refreshProviders
+        .run(registry, {
+          environmentId: TARGET.environmentId,
+          input: { refreshModels: true, reloadSecrets },
+        })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+    const background = yield* refresh(false);
+    yield* Deferred.await(started);
+    const manual = yield* refresh(true);
+    const repeated = yield* refresh(true);
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.joinAll([background, manual, repeated]);
+    expect(reads).toEqual([false, true]);
+  }),
+);
 
 function settledSummary<E>(
   registry: AtomRegistry.AtomRegistry,

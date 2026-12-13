@@ -636,6 +636,9 @@ export class UsageAggregator {
         ...(speedPremiumUsd === 0 ? {} : { speedPremiumUsd }),
         costSource: resolveCostSource(bucket),
         records: bucket.records,
+        ...(bucket.providerReportedRecords > 0 && bucket.providerReportedRecords < bucket.records
+          ? { providerReportedRecords: bucket.providerReportedRecords }
+          : {}),
         unpricedRecords: bucket.unpricedRecords,
         unpricedTokens: bucket.unpricedTokens,
         sessions: bucket.sessions.size,

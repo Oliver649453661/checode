@@ -85,14 +85,16 @@ describe("mergeUsage", () => {
   it("counts reported, estimated and unpriced records once per provider and day", () => {
     const source = { provider: "claude" as const, hostId: "one", homePath: "/data/claude" };
     const nextDay = "2026-08-08" as UsageDay;
-    const usage = summary(
-      [
-        bucket({ model: "reported", costSource: "providerReported", records: 2, costUsd: 7 }),
-        bucket({ model: "estimated", records: 3, costUsd: 4 }),
-        bucket({ model: "unknown", unpricedRecords: 1, records: 1, costUsd: 0 }),
-        bucket({ day: nextDay, records: 1, unpricedRecords: 1, costUsd: 0 }),
-      ],
-      [source],
+    const usage = decodeSummary(
+      summary(
+        [
+          bucket({ model: "reported", costSource: "providerReported", records: 2, costUsd: 7 }),
+          bucket({ model: "mixed", records: 3, costUsd: 4, providerReportedRecords: 2 }),
+          bucket({ model: "unknown", unpricedRecords: 1, records: 1, costUsd: 0 }),
+          bucket({ day: nextDay, records: 1, unpricedRecords: 1, costUsd: 0 }),
+        ],
+        [source],
+      ),
     );
     const merged = mergeUsage(
       [environment("one", usage), environment("alias", usage)],
@@ -101,7 +103,7 @@ describe("mergeUsage", () => {
     expect(merged.daily).toHaveLength(2);
     expect(merged.daily[0]?.byProvider.get("claude")).toMatchObject({
       records: 6,
-      reportedRecords: 2,
+      reportedRecords: 4,
       unpricedRecords: 1,
       costUsd: 11,
     });
@@ -112,6 +114,11 @@ describe("mergeUsage", () => {
       costUsd: 0,
     });
     expect(merged.duplicateSources).toHaveLength(1);
+    expect(merged.costQuality).toMatchObject({
+      providerReportedShare: 4 / 7,
+      modelPricedShare: 1 / 7,
+      unpricedShare: 2 / 7,
+    });
   });
 
   it("counts a shared transcript directory once", () => {

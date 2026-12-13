@@ -2,6 +2,7 @@ import type { EnvironmentId, UsageModelFilter, UsageSummaryInput } from "@cheche
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import type { AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { mFallback, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
@@ -64,12 +65,20 @@ export async function refreshUsageLimits<A>(
     automatic,
   };
   limitsRefreshes.set(environmentId, entry);
+  let succeeded = false;
   try {
-    return await entry.done;
+    const result = await entry.done;
+    succeeded = !AsyncResult.isAsyncResult(result) || AsyncResult.isSuccess(result);
+    return result;
   } finally {
-    if (limitsRefreshes.get(environmentId) === entry) limitsRefreshes.delete(environmentId);
-    // @effect-diagnostics-next-line globalDate:off
-    limitsRefreshAfter.set(environmentId, Date.now() + 5 * 60_000);
+    if (limitsRefreshes.get(environmentId) === entry) {
+      limitsRefreshes.delete(environmentId);
+      // A failed read must not suppress the next automatic check when this machine reconnects.
+      if (succeeded) {
+        // @effect-diagnostics-next-line globalDate:off
+        limitsRefreshAfter.set(environmentId, Date.now() + 5 * 60_000);
+      } else limitsRefreshAfter.delete(environmentId);
+    }
   }
 }
 
@@ -103,17 +112,18 @@ export async function refreshUsage({
       const unsubscribe = registry.subscribe(presentation, abortWhenDisconnected);
       abortWhenDisconnected();
       try {
+        if (controller.signal.aborted) return;
         const ratesResult = await runAtomCommand(
           registry,
           server.refreshUsageRates,
           { environmentId, input: {} },
-          { reportFailure: false },
+          { reportFailure: false, signal: controller.signal },
         );
         const sessionUnavailable =
           ratesResult._tag === "Failure" &&
           isEnvironmentRpcUnavailable(squashAtomCommandFailure(ratesResult));
-        registry.refresh(query);
         if (sessionUnavailable || controller.signal.aborted) return;
+        registry.refresh(query);
         await executeAtomQuery(registry, query, {
           reportFailure: false,
           signal: controller.signal,

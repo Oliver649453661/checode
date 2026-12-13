@@ -42,6 +42,7 @@ function harness(ids = ["a"], modelFilters: Record<string, UsageModelFilter> = {
       AsyncResult.Success<typeof pricing> | AsyncResult.Failure<never, Error>
     >();
     const scan = Promise.withResolvers<UsageSummary>();
+    const ratesStarted = Promise.withResolvers<AbortSignal>();
     const scanStarted = Promise.withResolvers<void>();
     const presentation = Atom.make({
       connection: { phase: "connected" },
@@ -52,7 +53,7 @@ function harness(ids = ["a"], modelFilters: Record<string, UsageModelFilter> = {
         return scan.promise;
       }),
     );
-    return { environmentId, rates, scan, scanStarted, presentation, query };
+    return { environmentId, rates, ratesStarted, scan, scanStarted, presentation, query };
   });
   function get(environmentId: EnvironmentId) {
     const environment = environments.find((entry) => entry.environmentId === environmentId);
@@ -79,7 +80,11 @@ function harness(ids = ["a"], modelFilters: Record<string, UsageModelFilter> = {
           _registry: AtomRegistry.AtomRegistry,
           { environmentId }: { environmentId: EnvironmentId },
         ) =>
-          Effect.promise(() => get(environmentId).rates.promise).pipe(
+          Effect.promise((signal) => {
+            const entry = get(environmentId);
+            entry.ratesStarted.resolve(signal);
+            return entry.rates.promise;
+          }).pipe(
             Effect.flatMap((result) =>
               AsyncResult.isSuccess(result)
                 ? Effect.succeed(result.value)
@@ -96,7 +101,7 @@ function harness(ids = ["a"], modelFilters: Record<string, UsageModelFilter> = {
 }
 
 describe("manual usage refresh", () => {
-  it.each(["success"])("waits for the rescan after a pricing %s", async (result) => {
+  it.each(["success", "failure"])("waits for the rescan after a pricing %s", async (result) => {
     const {
       environments: [environment],
       refresh,
@@ -119,6 +124,20 @@ describe("manual usage refresh", () => {
     expect(finished).toBe(true);
   });
 
+  it("cancels a pending rate lookup on disconnect without blocking other scans", async () => {
+    const { registry, environments, refresh } = harness(["remote", "local"]);
+    const remote = environments[0]!;
+    const local = environments[1]!;
+    const refreshing = refresh();
+    const signal = await remote.ratesStarted.promise;
+    registry.set(remote.presentation, null);
+    local.rates.resolve(AsyncResult.success(pricing));
+    await local.scanStarted.promise;
+    local.scan.resolve(summary);
+    expect(signal.aborted).toBe(true);
+    await refreshing;
+  });
+
   it("rescans each environment with its own configured model filter", async () => {
     const modelFilter = { include: [{ provider: "claude" as const, model: "orbit-1" }] };
     const { environments, requested, refresh } = harness(["filtered", "plain"], {
@@ -138,6 +157,24 @@ describe("manual usage refresh", () => {
 });
 
 describe("limits refresh cooldown", () => {
+  it("retries a failed read on reconnect and only throttles successful reads", async () => {
+    const id = EnvironmentId.make("limits-reconnect");
+    const success = async () => AsyncResult.success("ready");
+    await refreshUsageLimits(id, success);
+    await refreshUsageLimits(id, async () => AsyncResult.fail("offline"));
+    const retry = vi.fn(success);
+    await refreshUsageLimits(id, retry, true);
+    await refreshUsageLimits(id, retry, true);
+    expect(retry).toHaveBeenCalledTimes(1);
+    await expect(
+      refreshUsageLimits(id, async () => {
+        throw new Error("disconnected");
+      }),
+    ).rejects.toThrow("disconnected");
+    await refreshUsageLimits(id, retry, true);
+    expect(retry).toHaveBeenCalledTimes(2);
+  });
+
   it("runs a manual refresh after an automatic one and shares it with later refreshes", async () => {
     const id = EnvironmentId.make("limits-in-flight");
     const oldCheck = Promise.withResolvers<string>();

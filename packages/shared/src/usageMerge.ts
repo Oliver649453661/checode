@@ -463,7 +463,10 @@ export function mergeUsage(
       reasoningTokens += bucket.totals.reasoningTokens;
       records += bucket.records;
       unpricedRecords += bucket.unpricedRecords;
-      if (bucket.costSource === "providerReported") providerReportedRecords += bucket.records;
+      const reported =
+        bucket.providerReportedRecords ??
+        (bucket.costSource === "providerReported" ? bucket.records : 0);
+      providerReportedRecords += reported;
       if (bucket.categoryCostUsd !== undefined) {
         categoryCost.input += bucket.categoryCostUsd.input;
         categoryCost.cacheRead += bucket.categoryCostUsd.cacheRead;
@@ -535,7 +538,7 @@ export function mergeUsage(
       };
       dayProvider.records += bucket.records;
       dayProvider.unpricedRecords += bucket.unpricedRecords;
-      if (bucket.costSource === "providerReported") dayProvider.reportedRecords += bucket.records;
+      dayProvider.reportedRecords += reported;
       dayProvider.costUsd += bucket.costUsd;
       dayProvider.totalTokens += tokens;
       day.byProvider.set(bucket.provider, dayProvider);

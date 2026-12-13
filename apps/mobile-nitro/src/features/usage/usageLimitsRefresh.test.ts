@@ -93,7 +93,7 @@ it("does not let an older refresh clear a newer failure for the same environment
   expect(failures([a, b])).toEqual([a]);
 });
 
-it("skips an automatic refresh inside the throttle window without touching the outcome", async () => {
+it("recovers from a failed read automatically and throttles the next successful read", async () => {
   const a = EnvironmentId.make("mobile-limits-throttle");
   const { registry, failures } = setup(() => Promise.resolve(failure));
   failures([a]);
@@ -101,7 +101,10 @@ it("skips an automatic refresh inside the throttle window without touching the o
   expect(failures([a])).toEqual([a]);
   state.refresh = () => Promise.resolve(success);
   await refreshEnvironmentLimits(registry, a, { automatic: true });
-  expect(failures([a])).toEqual([a]);
-  await refreshEnvironmentLimits(registry, a);
   expect(failures([a])).toEqual([]);
+  state.refresh = () => Promise.resolve(failure);
+  await refreshEnvironmentLimits(registry, a, { automatic: true });
+  expect(failures([a])).toEqual([]);
+  await refreshEnvironmentLimits(registry, a);
+  expect(failures([a])).toEqual([a]);
 });
