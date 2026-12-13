@@ -1,5 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Effect's realPath keeps the requested letter case.
-import * as NodeFSP from "node:fs/promises";
+import { workspaceFsPromises as NodeFSP } from "../AsarSafeFileSystem.ts";
 
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";

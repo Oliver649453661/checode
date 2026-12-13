@@ -1,5 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFSP from "node:fs/promises";
+import { workspaceFsPromises as NodeFSP } from "../AsarSafeFileSystem.ts";
 
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

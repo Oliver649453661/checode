@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Git index stat data needs bigint lstat, which FileSystem lacks.
 import * as NodeCrypto from "node:crypto";
-import * as NodeFSP from "node:fs/promises";
+import { workspaceFsPromises as NodeFSP } from "../AsarSafeFileSystem.ts";
 
 import { GitCommandError } from "@cheche/contracts";
 import * as HostProcess from "@cheche/shared/HostProcess";

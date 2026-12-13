@@ -74,6 +74,7 @@ import {
   parseRemoteRefWithRemoteNames,
 } from "../git/remoteRefs.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
+import { isElectronArchive, workspaceEntryInfo } from "../AsarSafeFileSystem.ts";
 import * as ServerConfig from "../config.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 
@@ -5787,7 +5788,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const sizes = yield* Effect.forEach(
       candidates,
       (relativePath) =>
-        fileSystem.lstat(path.resolve(cwd, relativePath)).pipe(
+        workspaceEntryInfo(fileSystem, path.resolve(cwd, relativePath), "lstat").pipe(
           Effect.map((info) => (info.type === "File" ? Number(info.size) : 0)),
           Effect.orElseSucceed(() => 0),
           Effect.map((size) => ({ relativePath, size })),
@@ -6948,6 +6949,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   deferred: cached,
                 };
               }
+              // Electron's open would mount the archive and keep it locked until server exit.
+              if (isElectronArchive(fullPath)) return { _tag: "done" as const, file };
               const info = yield* fileSystem.stat(fullPath).pipe(Effect.orElseSucceed(() => null));
               if (info === null) return { _tag: "done" as const, file };
               return {

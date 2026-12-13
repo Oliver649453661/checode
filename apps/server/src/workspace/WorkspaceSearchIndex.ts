@@ -1,7 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - readdir with file types avoids an lstat per child
-import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
+import {
+  workspaceFs as NodeFS,
+  workspaceFsPromises as NodeFSP,
+  workspaceEntryInfo,
+} from "../AsarSafeFileSystem.ts";
 
 import type {
   DirItem,
@@ -1587,7 +1590,9 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           doFullScan = true;
           break;
         }
-        const stat = yield* fileSystem.lstat(path.join(cwd, rel)).pipe(Effect.option);
+        const stat = yield* workspaceEntryInfo(fileSystem, path.join(cwd, rel), "lstat").pipe(
+          Effect.option,
+        );
         if (Option.isSome(stat) && stat.value.type === "Directory") {
           // A new directory may contain nested directories or symlinks; rescan in full.
           doFullScan = true;

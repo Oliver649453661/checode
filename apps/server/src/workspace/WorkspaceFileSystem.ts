@@ -1,6 +1,8 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
+import {
+  workspaceFs as NodeFS,
+  workspaceFsPromises as NodeFSP,
+  workspaceEntryInfo,
+} from "../AsarSafeFileSystem.ts";
 
 import type {
   FilesystemEntryMetadata,
@@ -207,7 +209,7 @@ export const make = Effect.gen(function* () {
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
     if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) return null;
-    const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
+    const stat = yield* workspaceEntryInfo(fileSystem, expandedPath, "stat").pipe(Effect.option);
     // Server state files answer like missing paths, as readFile refuses them.
     if (stat._tag === "None" || (yield* isServerInternalPath(expandedPath))) return null;
     if (stat.value.type === "Directory") return { kind: "directory" } as const;
