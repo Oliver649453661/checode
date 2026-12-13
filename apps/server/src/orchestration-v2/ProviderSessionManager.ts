@@ -137,7 +137,7 @@ const WORKING_RUN_STATUSES: ReadonlySet<string> = new Set([
 /** Matches planDelegatedCompletionDelivery: true while a delegated task's result still wakes the thread. */
 const delegatedTaskWillWake = (records: {
   readonly thread: Pick<OrchestrationV2AppThread, "archivedAt" | "deletedAt">;
-  readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "delegatedCompletion">>;
+  readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "status" | "delegatedCompletion">>;
   readonly subagents: ReadonlyArray<
     Pick<OrchestrationV2Subagent, "origin" | "status" | "runId" | "completionDelivery">
   >;
@@ -151,6 +151,7 @@ const delegatedTaskWillWake = (records: {
       task.origin === "app_owned" &&
       isOrchestrationV2WorkActive(task.status) &&
       run !== undefined &&
+      run.status !== "rolled_back" &&
       (run.delegatedCompletion?.disposition ?? "open") === "open" &&
       delivery !== "acknowledged" &&
       delivery !== "delivered" &&

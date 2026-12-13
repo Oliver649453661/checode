@@ -426,7 +426,7 @@ export function delegatedTaskProgress(
       Pick<OrchestrationV2ThreadProjection["providerThreads"][number], "pendingBackgroundTasks">
     >;
   },
-  options?: { readonly unsettled?: boolean },
+  options?: { readonly unsettled?: boolean; readonly cancelled?: boolean },
 ) {
   const terminal = (status: string) =>
     ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(status);
@@ -460,9 +460,9 @@ export function delegatedTaskProgress(
     .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
   return {
     state:
-      active || awaitsUserRun || resultRun === undefined
+      active || resultRun === undefined || (awaitsUserRun && !options?.cancelled)
         ? ("working" as const)
-        : children
+        : children && !options?.cancelled
           ? ("waiting_for_children" as const)
           : ("result_available" as const),
     resultRun,

@@ -15,7 +15,7 @@ import * as ProviderContinuationRequests from "@cheche/provider-core/server/Prov
 import * as KeyedLock from "@cheche/shared/KeyedLock";
 import type * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
-import { isUndeliveredMailboxSteer } from "./NotificationMailbox.ts";
+import { isUndeliveredMailboxSteer, openDelegatedCompletion } from "./NotificationMailbox.ts";
 
 const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
 
@@ -33,12 +33,11 @@ function currentDelegatedCompletionDelivery(
   >,
 ) {
   const sourceRun = projection.runs.find((candidate) => candidate.id === completion.parentRunId);
-  const delivery = sourceRun?.delegatedCompletion?.delivery;
+  const delivery = openDelegatedCompletion(sourceRun)?.delivery;
   const alreadyDispatched = projection.messages.some(
     (message) => message.id === completion.messageId,
   );
   if (
-    sourceRun?.delegatedCompletion?.disposition !== "open" ||
     delivery === null ||
     delivery === undefined ||
     delivery.generation !== completion.generation ||

@@ -21,6 +21,7 @@ import * as Stream from "effect/Stream";
 import * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
+import { openDelegatedCompletion } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
@@ -426,12 +427,11 @@ export const layer: Layer.Layer<
             const projection = yield* projections.getThreadRecords(input.threadId, ["runs"], {
               runIds: [ownership.parentRunId],
             });
-            const cohort = projection.runs.find(
-              (run) => run.id === ownership.parentRunId,
-            )?.delegatedCompletion;
+            const cohort = openDelegatedCompletion(
+              projection.runs.find((run) => run.id === ownership.parentRunId),
+            );
             if (
-              cohort?.disposition !== "open" ||
-              cohort.delivery?.messageId !== input.messageId ||
+              cohort?.delivery?.messageId !== input.messageId ||
               cohort.delivery.generation !== ownership.generation ||
               cohort.delivery.taskIds.length === 0
             )

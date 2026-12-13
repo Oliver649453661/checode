@@ -1997,6 +1997,79 @@ it.effect("fails the task when its thread there is gone, or the link here is", (
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect.each(["online", "stop owed offline"] as const)(
+  "cancelling a completed remote task retracts its queued wake without losing the result (%s)",
+  (link) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        const { taskId } = yield* delegateToBox(a);
+        yield* Ref.set(thread.reply, "Done on the box.");
+        yield* Ref.set(thread.status, "completed");
+        yield* Deferred.succeed(thread.finished, undefined);
+        yield* taskResult(a, taskId);
+        const parent = yield* a.orchestrator.getThreadProjection(parentThreadId);
+        const delivery = parent.runs.find((run) => run.id === parentRunId)!.delegatedCompletion!
+          .delivery!;
+        yield* a.orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("command:remote-result:wake"),
+          threadId: parentThreadId,
+          messageId: delivery.messageId,
+          text: "Done on the box.",
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "server",
+          dispatchMode: { type: "queue_after_active" },
+          delegatedCompletion: {
+            parentRunId,
+            generation: delivery.generation,
+            taskIds: delivery.taskIds,
+          },
+        });
+        const wake = (projection: typeof parent) =>
+          projection.runs.find((run) => run.userMessageId === delivery.messageId);
+        expect(wake(yield* a.orchestrator.getThreadProjection(parentThreadId))?.status).toBe(
+          "queued",
+        );
+        if (link === "stop owed offline") {
+          yield* a.links.unlink(box.environmentId);
+          yield* a.orchestrator.dispatch({
+            type: "delegated_task.remote.stop",
+            commandId: CommandId.make("command:remote-result:stop-owed"),
+            parentThreadId,
+            taskId,
+          });
+        }
+        const result = yield* a.call("task_cancel", { taskId });
+        expect(result.structuredContent).toEqual({ taskId, status: "completed" });
+        const after = yield* a.orchestrator.getThreadProjection(parentThreadId);
+        expect(after.subagents.find((task) => task.id === taskId)).toMatchObject({
+          status: "completed",
+          result: "Done on the box.",
+          completionDelivery: { state: "disposed" },
+        });
+        expect(wake(after)?.status).toBe("cancelled");
+        if (link === "stop owed offline") {
+          expect(
+            after.subagents.find((task) => task.id === taskId)?.remoteChild?.stoppedThere,
+          ).toBe(false);
+        }
+        expect(
+          after.runs.find((run) => run.id === parentRunId)?.delegatedCompletion?.delivery,
+        ).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("cancel ends the task here even when the link is gone", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -2020,6 +2093,7 @@ it.effect("cancel ends the task here even when the link is gone", () =>
       const task = yield* taskResult(a, delegated.taskId);
       expect(task?.status).toBe("cancelled");
       expect(task?.result).toContain("could not be stopped in Box");
+      expect(task?.completionDelivery?.state).toBe("claimed");
       expect(yield* Ref.get(thread.interrupted)).toBe(0);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),

@@ -10,6 +10,7 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
+  type RunId,
 } from "@cheche/contracts";
 import { subagentHoldsCompletion } from "@cheche/provider-core/server/subagentProjection";
 import { backgroundWorkHoldsCompletion } from "@cheche/shared/orchestrationV2PendingBackgroundWork";
@@ -318,38 +319,60 @@ export function cancelledBeforeStart(
   return run.status === "cancelled" && neverStarted(run);
 }
 
-/** A follow-up task's runs: those tagged with it, and the untagged wakes for subagents they started. */
-export function delegatedTaskRuns(
-  projection: {
-    readonly runs: ReadonlyArray<OrchestrationV2Run>;
-    readonly messages: ReadonlyArray<
-      Pick<OrchestrationV2ConversationMessage, "runId" | "delegatedCompletion">
-    >;
-  },
-  taskId: NodeId,
-): ReadonlyArray<OrchestrationV2Run> {
-  const owned = new Set(
-    projection.runs.filter((run) => run.delegatedTaskId === taskId).map((run) => run.id),
-  );
-  const untagged = new Set(
-    projection.runs.filter((run) => run.delegatedTaskId === undefined).map((run) => run.id),
-  );
-  for (let grew = owned.size > 0; grew;) {
-    grew = false;
-    for (const { runId, delegatedCompletion } of projection.messages) {
-      if (
-        runId === null ||
-        !untagged.has(runId) ||
-        owned.has(runId) ||
-        delegatedCompletion === undefined ||
-        !owned.has(delegatedCompletion.parentRunId)
-      )
-        continue;
-      owned.add(runId);
-      grew = true;
+type DelegatedRunProjection = {
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly messages: ReadonlyArray<
+    Pick<OrchestrationV2ConversationMessage, "runId" | "delegatedCompletion">
+  >;
+};
+
+/** A task owns its tagged runs, its untagged original on older servers, and their wakes and restarts. */
+export function delegatedRunOwners(
+  projection: DelegatedRunProjection,
+  original?: { readonly taskId: NodeId; readonly runId: RunId },
+): ReadonlyMap<RunId, NodeId> {
+  const owners = new Map<RunId, NodeId>();
+  const untagged = new Set<RunId>();
+  const children = new Map<RunId, RunId[]>();
+  const link = (parent: RunId, child: RunId) => {
+    const existing = children.get(parent);
+    if (existing) existing.push(child);
+    else children.set(parent, [child]);
+  };
+  for (const run of projection.runs) {
+    const owner = run.delegatedTaskId ?? (run.id === original?.runId ? original.taskId : undefined);
+    if (owner !== undefined) {
+      owners.set(run.id, owner);
+      continue;
+    }
+    untagged.add(run.id);
+    if (run.restartContinuationOfRunId !== undefined) link(run.restartContinuationOfRunId, run.id);
+  }
+  if (owners.size === 0) return owners;
+  for (const { runId, delegatedCompletion } of projection.messages) {
+    if (runId !== null && delegatedCompletion && untagged.has(runId)) {
+      link(delegatedCompletion.parentRunId, runId);
     }
   }
-  return projection.runs.filter((run) => owned.has(run.id));
+  // Map iteration visits newly discovered descendants once, even if a restart chain cycles.
+  for (const [parent, owner] of owners) {
+    for (const id of children.get(parent) ?? []) {
+      if (!owners.has(id)) owners.set(id, owner);
+    }
+  }
+  return owners;
+}
+
+export function delegatedTaskRuns(
+  projection: DelegatedRunProjection,
+  taskId: NodeId,
+  originalRunId?: RunId,
+): ReadonlyArray<OrchestrationV2Run> {
+  const owners = delegatedRunOwners(
+    projection,
+    originalRunId === undefined ? undefined : { taskId, runId: originalRunId },
+  );
+  return projection.runs.filter((run) => owners.get(run.id) === taskId);
 }
 
 /**
@@ -366,17 +389,19 @@ export function delegatedTaskAwaitsWork(
       Pick<OrchestrationV2ProviderThread, "pendingBackgroundTasks">
     >;
   },
+  options?: { readonly cancelled?: boolean },
 ): boolean {
   const runIds = new Set<string | null>(runs.map((run) => run.id));
   return (
     child.subagents.some((task) => runIds.has(task.runId) && subagentHoldsCompletion(task)) ||
-    child.providerThreads.some((thread) =>
-      backgroundWorkHoldsCompletion(
-        (thread.pendingBackgroundTasks ?? []).filter(
-          (task) => task.runId !== undefined && runIds.has(task.runId),
+    (!options?.cancelled &&
+      child.providerThreads.some((thread) =>
+        backgroundWorkHoldsCompletion(
+          (thread.pendingBackgroundTasks ?? []).filter(
+            (task) => task.runId !== undefined && runIds.has(task.runId),
+          ),
         ),
-      ),
-    )
+      ))
   );
 }
 

@@ -2562,6 +2562,15 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           assert.equal(held?.status, "running");
 
           if (ending === "cancelled") {
+            assert.isTrue(
+              yield* orchestrator.delegatedTaskResultPending(child.childThreadId, followupTaskId),
+            );
+            // Cancellation stops the old background process. Its stale roster cannot hold the result.
+            assert.isFalse(
+              yield* orchestrator.delegatedTaskResultPending(child.childThreadId, followupTaskId, {
+                cancelled: true,
+              }),
+            );
             yield* orchestrator.cancelDelegatedTask({
               parentThreadId,
               taskId: followupTaskId,

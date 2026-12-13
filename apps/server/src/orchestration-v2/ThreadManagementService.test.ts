@@ -698,8 +698,9 @@ it.effect("a run's delegated work follows its task results into later runs, not 
     const runId = RunId.make("run:thread-management:wait-attributed");
     const sendRunId = RunId.make("run:thread-management:wait-attributed:send");
     const sendWakeRunId = RunId.make("run:thread-management:wait-attributed:send-wake");
-    const subscribed = yield* Deferred.make<void>();
+    let subscribed = yield* Deferred.make<void>();
     const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+    let pendingRestartRunId: RunId | undefined;
     const at = (seconds: number) => DateTime.makeUnsafe(seconds * 1_000);
     const run = (id: RunId, ordinal: number, status: OrchestrationV2Run["status"], end: number) =>
       ({
@@ -727,7 +728,8 @@ it.effect("a run's delegated work follows its task results into later runs, not 
       Layer.provide(
         Layer.mock(Orchestrator.OrchestratorV2)({
           getThreadEventSequence: () => Effect.succeed(0),
-          restartContinuationPending: () => Effect.succeed(false),
+          restartContinuationPending: (candidate) =>
+            Effect.succeed(candidate.id === pendingRestartRunId),
           delegatedTaskResultPending: () => Effect.succeed(false),
           streamStoredEventsFrom: (input) =>
             input?.eventType === "subagent.updated"
@@ -783,6 +785,55 @@ it.effect("a run's delegated work follows its task results into later runs, not 
     expect(yield* service.waitForThread(wait)).toMatchObject({
       timedOut: false,
       resultRun: { id: runId, status: "completed" },
+    });
+
+    // A late result of the earlier run must not become the newer send's answer.
+    runs = [runs[0]!, runs[1]!, run(sendWakeRunId, 3, "completed", 3)];
+    messages = [send(sendRunId), wake(sendWakeRunId, runId)];
+    subagents = [{ runId, status: "completed" }];
+    expect(yield* service.waitForThread({ ...wait, runId: sendRunId })).toMatchObject({
+      timedOut: false,
+      resultRun: { id: sendRunId },
+    });
+    runs[1] = { ...runs[1]!, restartContinuationOfRunId: runId };
+    expect(yield* service.waitForThread({ ...wait, runId: sendRunId })).toMatchObject({
+      timedOut: false,
+      resultRun: { id: sendWakeRunId },
+    });
+
+    // When earlier runs were dropped, a pending restart after resultRun still holds the wait.
+    const preparedCutRunId = RunId.make("run:thread-management:wait-attributed:prepared-cut");
+    const resumedRunId = RunId.make("run:thread-management:wait-attributed:resumed");
+    subscribed = yield* Deferred.make<void>();
+    runs = [
+      run(runId, 1, "completed", 1),
+      run(sendRunId, 2, "completed", 2),
+      { ...run(sendWakeRunId, 3, "cancelled", 3), completedAt: at(3) },
+      {
+        id: preparedCutRunId,
+        ordinal: 4,
+        status: "cancelled",
+        startedAt: null,
+        completedAt: at(4),
+        restartContinuationOfRunId: sendWakeRunId,
+      } as unknown as OrchestrationV2Run,
+    ];
+    messages = [send(sendRunId), wake(sendWakeRunId, sendRunId)];
+    subagents = [{ runId: sendRunId, status: "completed" }];
+    pendingRestartRunId = preparedCutRunId;
+    const heldWait = yield* service
+      .waitForThread({ ...wait, runId: sendRunId })
+      .pipe(Effect.forkChild);
+    yield* Effect.raceFirst(Deferred.await(subscribed), Fiber.await(heldWait));
+    pendingRestartRunId = undefined;
+    runs = [
+      ...runs,
+      { ...run(resumedRunId, 5, "completed", 5), restartContinuationOfRunId: preparedCutRunId },
+    ];
+    yield* Queue.offer(events, stored(2, { type: "subagent.updated", payload: {} }));
+    expect(yield* Fiber.join(heldWait)).toMatchObject({
+      timedOut: false,
+      resultRun: { id: resumedRunId, status: "completed" },
     });
   }),
 );

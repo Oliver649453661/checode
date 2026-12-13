@@ -414,6 +414,12 @@ it.effect("selects unfinished recovery work without reading settled thread histo
         plan.some((row) => row.detail.includes(index)),
         JSON.stringify(plan),
       );
+      if (kind === "delegated-completions") {
+        assert.isTrue(
+          plan.some((row) => row.detail.includes("subagents_pending_delivery_idx")),
+          JSON.stringify(plan),
+        );
+      }
     }
     const recoveryState = yield* projections.getRuntimeRecoveryProjection(queued);
     assert.deepEqual(

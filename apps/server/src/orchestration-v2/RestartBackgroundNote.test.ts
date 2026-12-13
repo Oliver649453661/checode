@@ -11,6 +11,7 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import {
+  delegatedTaskRuns,
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
   pendingStoppedDelegatedTasks,
@@ -61,6 +62,31 @@ it("keeps the note for the provider thread that lost the work across a provider 
   assert.deepEqual(pending(backOnClaude, [root, onCodex, backOnClaude]), lost);
   const later = run(4, claudeThread);
   assert.deepEqual(pending(later, [root, onCodex, backOnClaude, later]), []);
+});
+
+it("keeps a restarted child-completion wake in the correct follow-up task", () => {
+  const task = NodeId.make("task");
+  const source = run(1, codexThread, { delegatedTaskId: task });
+  const wake = run(2, codexThread);
+  const other = run(3, codexThread, { delegatedTaskId: NodeId.make("other") });
+  const resumed = run(4, codexThread, { restartContinuationOfRunId: wake.id, status: "running" });
+  const projection = {
+    runs: [resumed, other, wake, source],
+    messages: [
+      {
+        runId: wake.id,
+        delegatedCompletion: {
+          parentRunId: source.id,
+          generation: 1,
+          taskIds: [NodeId.make("nested")],
+        },
+      },
+    ],
+  };
+  assert.sameMembers(
+    delegatedTaskRuns(projection, task).map((item) => item.id),
+    [source.id, wake.id, resumed.id],
+  );
 });
 
 it("counts a prompted mid-turn or chained continuation as delivering the note", () => {

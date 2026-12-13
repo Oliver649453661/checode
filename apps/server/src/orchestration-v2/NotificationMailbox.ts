@@ -2,8 +2,16 @@ import {
   latestProviderTurnForAttempt,
   type MessageId,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
 } from "@cheche/contracts";
+
+/** A rewind retains the old run for history but retires its right to wake this thread. */
+export function openDelegatedCompletion(run: OrchestrationV2Run | undefined) {
+  return run?.status !== "rolled_back" && run?.delegatedCompletion?.disposition === "open"
+    ? run.delegatedCompletion
+    : undefined;
+}
 
 export function isBufferedProviderNotification(
   message: Pick<

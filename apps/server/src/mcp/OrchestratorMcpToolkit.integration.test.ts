@@ -713,14 +713,9 @@ describe("orchestrator MCP toolkit", () => {
           ...expectedWait,
           resultRun: { runId: queuedFollowup.runId, status: "completed" },
         });
-        expect(messageReads.length).toBeGreaterThan(0);
-        expect(
-          messageReads.filter((query) => query.includes("$.notification.source.kind")),
-        ).toHaveLength(1);
-        // The orchestrator's restart-continuation guard still reads its own records.
-        expect(
-          messageReads.filter((query) => !query.includes("$.notification.source.kind")),
-        ).toHaveLength(1);
+        // Waiting on this follow-up checks its restart directly, without reading older task inputs.
+        expect(messageReads).toHaveLength(1);
+        expect(messageReads[0]).toContain("$.notification.source.kind");
         const parentlessRead = yield* invoke(
           "che_thread_read",
           {

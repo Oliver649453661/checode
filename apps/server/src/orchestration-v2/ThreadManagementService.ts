@@ -46,7 +46,7 @@ import {
 } from "@cheche/contracts";
 import { delegatedTaskProgress } from "@cheche/provider-core/server/subagentProjection";
 import { derivePendingBackgroundWork } from "@cheche/shared/orchestrationV2PendingBackgroundWork";
-import { latestUnheldRun } from "@cheche/shared/orchestrationV2ThreadError";
+import { latestUnheldRun, runRanAfter } from "@cheche/shared/orchestrationV2ThreadError";
 import { threadTranscriptHeader } from "@cheche/shared/threadTranscript";
 import { AgentScope } from "@cheche/shared/AgentScope";
 import * as Clock from "effect/Clock";
@@ -1189,6 +1189,23 @@ const make = Effect.gen(function* () {
             })).messages;
       const messagesByRun = Map.groupBy(laterMessages, (message) => message.runId);
       const dropped = new Set<RunId>();
+      // Older sends and their late wakes belong to other runs. A restart keeps its source's work.
+      if (input.runId !== undefined) {
+        const ancestors = new Set<RunId>();
+        if (selectedRun.restartContinuationOfRunId !== undefined) {
+          const runsById = new Map(all.runs.map((run) => [run.id, run]));
+          for (
+            let source: RunId | undefined = selectedRun.restartContinuationOfRunId;
+            source !== undefined && !ancestors.has(source);
+            source = runsById.get(source)?.restartContinuationOfRunId
+          ) {
+            ancestors.add(source);
+          }
+        }
+        for (const run of all.runs) {
+          if (run.ordinal < selectedRun.ordinal && !ancestors.has(run.id)) dropped.add(run.id);
+        }
+      }
       for (const run of laterRuns) {
         if (run.restartContinuationOfRunId !== undefined) {
           if (dropped.has(run.restartContinuationOfRunId)) dropped.add(run.id);
@@ -1226,13 +1243,17 @@ const make = Effect.gen(function* () {
       if (progress.state !== "result_available" || progress.resultRun === undefined)
         return undefined;
       // The thread-wide check would count the runs left out above.
+      const resultRun = progress.resultRun;
       const pending =
         dropped.size === 0
           ? yield* orchestrator
               .delegatedTaskResultPending(input.threadId)
               .pipe(Effect.mapError(loadError))
-          : yield* orchestrator.restartContinuationPending(progress.resultRun);
-      return pending ? undefined : progress.resultRun;
+          : yield* Effect.forEach(
+              records.runs.filter((run) => run.id === resultRun.id || runRanAfter(run, resultRun)),
+              orchestrator.restartContinuationPending,
+            ).pipe(Effect.map((checks) => checks.includes(true)));
+      return pending ? undefined : resultRun;
     });
     const evaluate = Effect.fn("orchestrationV2.threadManagement.evaluate")(function* (
       runs: ReadonlyArray<OrchestrationV2Run>,
