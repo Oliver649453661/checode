@@ -69,7 +69,9 @@ const Reconnect = Schema.Struct({
 export const Measured = Schema.Struct({
   /** What else the machine was doing during the pass; never compared, only warned about. */
   machine: Schema.optional(MachineState),
-  startup: Schema.optional(Schema.Struct({ readyMs: Schema.Number })),
+  startup: Schema.optional(
+    Schema.Struct({ readyMs: Schema.Number, apiReadyMs: Schema.optional(Schema.Number) }),
+  ),
   rest: Schema.optional(Window),
   firstWord: Schema.optional(Schema.Struct({ inPlace: FirstWord, worktree: FirstWord })),
   quiet: Schema.optional(Window),
@@ -183,6 +185,11 @@ export function parsePsCpuTime(text: string) {
   if (match === null) return Number.NaN;
   const [, days = "0", hours = "0", minutes = "0", seconds = "0"] = match;
   return ((Number(days) * 24 + Number(hours)) * 60 + Number(minutes)) * 60 + Number(seconds);
+}
+
+// An empty selection means all default scenarios, including real CLI turns.
+export function requiresClaudeCli(only: readonly string[]): boolean {
+  return only.length === 0 || only.some((name) => name !== "startup" && name !== "rest");
 }
 
 /**
@@ -300,7 +307,7 @@ export const NOISE_RULES: ReadonlyArray<NoiseRule> = [
   { pattern: /^working\.active\.\d+\.rssPeakMB$/, floor: 170, gate: true },
   { pattern: /^working\.active\.\d+\.(cpuPct|loopDelayP99Ms)$/, floor: 5, gate: true },
   { pattern: /^working\.active\.\d+\.gcCount$/, floor: 8, gate: true },
-  { pattern: /^startup\.readyMs$/, floor: 600, gate: true },
+  { pattern: /^startup\.(readyMs|apiReadyMs)$/, floor: 600, gate: true },
   { pattern: /^firstWord\./, floor: 600, gate: true },
   { pattern: /^pipeline\.(toRequestMs|turnEndMs)\.median$/, floor: 300, gate: true },
   { pattern: /^pipeline\.(toRequestMs\.p90|msPerTurn)$/, floor: 600, gate: true },

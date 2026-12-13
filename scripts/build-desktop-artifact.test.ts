@@ -879,14 +879,18 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
-  it.effect("packages the macOS preview's PR bundle as untrusted", () =>
+  it.effect("checks the untrusted flag on the macOS preview packaging recipe", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
+      // The upstream release jobs were retired. Check the live recipe if one is reintroduced.
+      const live = yield* path.fromFileUrl(
+        new URL("../.github/workflows/desktop-macos-preview-publish.yml", import.meta.url),
+      );
       const workflow = yield* fs.readFileString(
-        yield* path.fromFileUrl(
-          new URL("../.github/workflows/desktop-macos-preview-publish.yml", import.meta.url),
-        ),
+        (yield* fs.exists(live))
+          ? live
+          : path.join(import.meta.dirname, "fixtures/legacy-macos-preview.yml"),
       );
       const { jobs } = yield* Schema.decodeEffect(
         fromYaml(

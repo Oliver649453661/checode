@@ -40,7 +40,8 @@ export async function cachedTestInclude(
   const files = await cliTestFiles(argv, cwd);
   const root = NodePath.resolve(import.meta.dirname, "../..");
   return files?.map((file) =>
-    NodePath.relative(cwd, NodePath.join(root, file))
+    // A Windows test on a different drive is already absolute after path.relative.
+    NodePath.relative(cwd, NodePath.resolve(root, file))
       .replaceAll("\\", "/")
       .replace(/[\\*?[\]{}()!+@|]/g, "\\$&"),
   );
@@ -66,6 +67,12 @@ export function readRunSummary(cacheRoot: string, run: string): TaskRunSummary |
   } catch {
     return undefined;
   }
+}
+
+// Git and Vitest use forward slashes. Directory filters, sharded files and
+// exclusions must have the same spelling before selecting or hashing a group.
+export function relativeTestPath(from: string, to: string): string {
+  return NodePath.relative(from, to).split(NodePath.sep).join("/");
 }
 
 export function matchesTestPath(file: string, filters: Array<string>) {
@@ -139,7 +146,13 @@ export function cachedTestTasks(
       typeof manifest.scripts.test === "string"
         ? manifest.scripts.test
         : "vp test run";
-    if (!command.startsWith("vp test run")) {
+    const packagePath = (file: string) => relativeTestPath(directory, NodePath.join(root, file));
+    // A package can name its single node:test file in the script. Do not pass
+    // that file twice or use Vitest's include override for the Node runner.
+    const nodeTest =
+      command === "node --test" ||
+      (entries.length === 1 && command === `node --test ${packagePath(entries[0]!)}`);
+    if (!nodeTest && !command.startsWith("vp test run")) {
       throw new Error(`Unsupported test command in ${directory}`);
     }
     const cacheable = entries.filter((file) => !uncached.includes(file));
@@ -151,10 +164,14 @@ export function cachedTestTasks(
     for (const group of groups) {
       const key = NodeCrypto.createHash("sha256").update(group.join("\0")).digest("hex");
       const cached = !uncached.includes(group[0]!);
+      const runner = nodeTest
+        ? "node --test --"
+        : `${cached ? `${includeMarker}=1 ` : ""}${command}`;
+      const args = group.map((file) => `'${packagePath(file).replaceAll("'", "'\"'\"'")}'`);
       tasks[`test-cache:${key}`] = {
         dependsOn: [runTask],
-        command: `${cached ? `${includeMarker}=1 ` : ""}${command} ${group.map((file) => `'${NodePath.relative(directory, NodePath.join(root, file)).replaceAll("'", "'\"'\"'")}'`).join(" ")}`,
-        ...(directory === root ? {} : { cwd: NodePath.relative(root, directory) }),
+        command: `${runner} ${args.join(" ")}`,
+        ...(directory === root ? {} : { cwd: relativeTestPath(root, directory) }),
         cache: cached
           ? {
               // Vitest reads and rewrites these caches while running otherwise unchanged tests.

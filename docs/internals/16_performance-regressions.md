@@ -62,7 +62,10 @@ Core wire invariants:
 ## Server process metrics
 
 `report:server` measures server CPU, wakeups, RSS, heap, and first-request latency against a fake
-Anthropic API and the real `claude` CLI:
+Anthropic API and the real `claude` CLI. To measure only startup and idle resource use on a
+machine without Claude, run `node scripts/metrics/server/server-metrics.ts run --quick --only startup,rest`.
+These two scenarios issue no model requests. `startup.readyMs` measures the first HTTP answer,
+including a temporary 503. `startup.apiReadyMs` waits for environment discovery to return HTTP 200.
 
 - Use `scaling` to separate per-thread cost from fixed server overhead, and `--soak <minutes>` to
   spot rising heap slopes (leaks). A leak only shows in code the soak drives, so give a new

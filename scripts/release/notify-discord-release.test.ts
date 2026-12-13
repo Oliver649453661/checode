@@ -214,15 +214,21 @@ function workflowRun(workflow: string, stepName: string) {
 }
 
 it.layer(NodeServices.layer)("Discord release CLI and workflow", (it) => {
-  it.effect("passes the published nightly body from the workflow to ordered sends", () =>
+  it.effect("passes published nightly notes from the release recipe to ordered mock sends", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const temp = yield* fs.makeTempDirectoryScoped({ prefix: "discord release " });
-      const workflow = yield* fs.readFileString(
-        yield* path.fromFileUrl(new URL("../../.github/workflows/release.yml", import.meta.url)),
+      // Keep testing the historical shell interface without enabling release jobs in this repo.
+      const live = yield* path.fromFileUrl(
+        new URL("../../.github/workflows/release.yml", import.meta.url),
       );
+      const workflow = (yield* fs.readFileString(
+        (yield* fs.exists(live))
+          ? live
+          : path.join(import.meta.dirname, "../fixtures/legacy-release-notes.yml"),
+      )).replaceAll("\r\n", "\n");
       const publishedNotes =
         Array.from({ length: 50 }, () => notes).join("\n\n") +
         '\n* Literal $(touch "$RUNNER_TEMP/executed") and `touch "$RUNNER_TEMP/executed"`';

@@ -1,0 +1,7 @@
+# Inert job excerpt from desktop-macos-preview-publish.yml at 397b7901.
+jobs:
+  build:
+    uses: ./.github/workflows/release-desktop.yml
+    with:
+      release_channel: preview
+      untrusted_bundle: true

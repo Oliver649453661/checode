@@ -88,6 +88,7 @@ import {
   pathRewrites,
   pathSpellings,
   parseRunSelection,
+  requiresClaudeCli,
   summarizeProfiles,
   type FirstWord,
   type Measured,
@@ -910,6 +911,21 @@ const startServer = Effect.fn("serverMetrics.startServer")(function* (
     ),
     (wait) => unlessExited(wait, "before it answered"),
   );
+  // A listening server can still return a 503 while its migrations and
+  // service layers start. Preserve the old first-response sample and measure
+  // a usable API separately. Drain every response before retrying.
+  const apiReadyMs = yield* http.get(`http://127.0.0.1:${port}/.well-known/che/environment`).pipe(
+    Effect.flatMap((response) => response.text.pipe(Effect.as(response.status))),
+    Effect.filterOrFail((status) => status === 200),
+    Effect.timeout(Duration.seconds(1)),
+    Effect.retry({ schedule: Schedule.spaced(Duration.millis(100)), times: 3_000 }),
+    Effect.andThen(nowMs),
+    Effect.map((now) => Math.round(now - started)),
+    Effect.mapError(
+      () => new MetricsError({ message: "environment discovery did not become ready" }),
+    ),
+    (wait) => unlessExited(wait, "before its API was ready"),
+  );
   // The server answers HTTP before it records its runtime state, and until then the CLI
   // finds no server, tries to make changes locally, and exits 78 on the server's lock.
   yield* fs.exists(path.join(baseDir, "userdata/server-runtime.json")).pipe(
@@ -995,6 +1011,7 @@ const startServer = Effect.fn("serverMetrics.startServer")(function* (
 
   return {
     readyMs,
+    apiReadyMs,
     pid,
     startedAt: started,
     origin: `http://127.0.0.1:${port}`,
@@ -1521,10 +1538,10 @@ const workingWindow = Effect.fn("serverMetrics.workingWindow")(function* (
     return Deferred.succeed(turn.done, run.status).pipe(Effect.asVoid);
   });
   const turns: Array<{ endedAt: number; toRequest: number; turnEnd: number; turnMs: number }> = [];
-  let stopping = false;
+  const stopping = yield* Ref.make(false);
   let sequence = 0;
   const work = Effect.fn("serverMetrics.workingThread")(function* (threadId: string) {
-    while (!stopping) {
+    while (!(yield* Ref.get(stopping))) {
       const marker = `bench-run-${firstMarker + sequence++}`;
       const messageId = `bench-message-${marker}`;
       const done = yield* Deferred.make<string>();
@@ -1572,7 +1589,7 @@ const workingWindow = Effect.fn("serverMetrics.workingWindow")(function* (
       const window = yield* server.measure(timing.windowSeconds);
       const to = yield* nowMs;
       // Every thread finishes the turn it is on, so the next window starts from idle threads.
-      stopping = true;
+      yield* Ref.set(stopping, true);
       yield* Effect.forEach(workers, Fiber.join, { discard: true });
       yield* client.healthy;
       const inside = turns.filter((turn) => turn.endedAt >= from && turn.endedAt <= to);
@@ -1681,7 +1698,7 @@ const runOnce = Effect.fn("serverMetrics.runOnce")(function* (options: RunOption
   if (wanted("startup") || wanted("rest") || wanted("firstWord")) {
     yield* withServer("rest", (server) =>
       Effect.gen(function* () {
-        measured.startup = { readyMs: server.readyMs };
+        measured.startup = { readyMs: server.readyMs, apiReadyMs: server.apiReadyMs };
         if (wanted("rest")) {
           yield* Effect.sleep(Duration.seconds(options.profile.settleSeconds));
           measured.rest = yield* server.measure(options.profile.windowSeconds);
@@ -2070,7 +2087,9 @@ const metaFor = Effect.fn("serverMetrics.metaFor")(function* (options: RunOption
   const architecture = yield* HostProcess.Architecture;
   const environment = yield* HostProcess.Environment;
   const node = yield* HostProcess.ExecutablePath;
-  const claude = yield* output("claude", ["--version"]);
+  const claude = requiresClaudeCli(options.only)
+    ? yield* output("claude", ["--version"])
+    : Option.some("unused");
   if (Option.isNone(claude)) {
     return yield* new MetricsError({ message: "The real `claude` CLI must be on PATH." });
   }
@@ -2456,7 +2475,7 @@ Which scenario answers what:
   clients     What an attached client costs, and a user's 3 devices reconnecting. --stress adds the 20-client storm, an upper bound.
   quiet       Idle cost per open thread (the scaling fit); rest is an idle server.
   streaming   CPU and loop delay while 5 replies stream.
-  firstWord   A new thread's time to the API; startup is time to the first answer. Latency on a shared machine is noisy.
+  firstWord   A new thread's time to the API; startup records the first HTTP answer and successful environment discovery. Latency on a shared machine is noisy.
   busy        Opt-in: a copy of your real database, read-only, for costs an empty one hides.
 
 Trust a change only from \`ab\` on one machine. compare gates on floors measured from A/A runs (\`noise\`), shows metrics too noisy to gate on without counting them, and warns when other processes loaded the machine; rerun then. --quick suits a per-PR or nightly check; decide on full runs.`,

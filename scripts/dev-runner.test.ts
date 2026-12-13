@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { resolveConfiguredCheDataHomeEnv } from "@cheche/shared/DataHome";
 import * as NetService from "@cheche/shared/Net";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { afterAll, assert, describe, it } from "@effect/vitest";
@@ -219,6 +220,10 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
         // An explicit ~/.che would put state in the live userdata; leaving it implicit selects ~/.che/dev.
         assert.equal(yield* homeFor("~/.che"), undefined);
         assert.equal(yield* homeFor("/home/dev/.che/"), undefined);
+        if (path.sep === "\\") {
+          assert.equal(yield* homeFor(path.resolve("/HOME/dev/.CHE")), undefined);
+        }
+        assert.equal(yield* homeFor("~/.che-dev"), path.join("/home/dev", ".che-dev"));
       }),
     );
 
@@ -357,24 +362,41 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
             Effect.provideService(HostProcess.HomeDirectory, NodePath.join(input.cwd, "home")),
             Effect.provideService(
               HostProcess.Environment,
-              input.ambientHome === undefined ? {} : { CHECODE_HOME: input.ambientHome },
+              input.ambientHome === undefined
+                ? {}
+                : {
+                    CHECODE_DATA_HOME: input.ambientHome,
+                    CHECODE_HOME: NodePath.join(input.cwd, "other-home"),
+                    CHE_HOME: NodePath.join(input.cwd, "legacy-home"),
+                  },
             ),
           );
 
-          return captured?.CHECODE_HOME;
+          return resolveConfiguredCheDataHomeEnv(captured ?? {});
         });
 
-      it.effect("prefers the worktree .che over an ambient CHECODE_HOME", () =>
-        Effect.gen(function* () {
-          const path = yield* Path.Path;
-          const root = yield* makeWorktree;
-          const home = yield* spawnedHome({
-            cheHome: undefined,
-            cwd: root,
-            ambientHome: path.join(root, "ambient-home"),
-          });
-          assert.equal(home, path.join(path.resolve(root), ".che"));
-        }).pipe(Effect.scoped),
+      it.effect(
+        "keeps the server and dev lock on the selected home despite inherited aliases",
+        () =>
+          Effect.gen(function* () {
+            const path = yield* Path.Path;
+            const root = yield* makeWorktree;
+            const home = yield* spawnedHome({
+              cheHome: undefined,
+              cwd: root,
+              ambientHome: path.join(root, "ambient-home"),
+            });
+            assert.equal(home, path.join(path.resolve(root), ".che"));
+            const selected = path.join(root, "explicit-home");
+            assert.equal(
+              yield* spawnedHome({
+                cheHome: selected,
+                cwd: root,
+                ambientHome: path.join(root, "ambient-home"),
+              }),
+              selected,
+            );
+          }).pipe(Effect.scoped),
       );
 
       it.effect("seeds a worktree database from ~/.che only when it has none", () =>

@@ -6,9 +6,39 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
-import { readRunSummary } from "./cached-tests.ts";
+import {
+  cachedTestTasks,
+  matchesTestPath,
+  readRunSummary,
+  relativeTestPath,
+} from "./cached-tests.ts";
 
 describe("cachedTestTasks", () => {
+  it("runs a package's explicit node:test entry once alongside Vitest packages", () => {
+    const files = [
+      "packages/provider-setup/src/setup.test.ts",
+      "packages/shared/src/DataHome.test.ts",
+    ];
+    const tasks = Object.values(
+      cachedTestTasks(JSON.stringify({ run: "mixed", files, groupSize: 2 })),
+    );
+    const native = tasks.filter((task) => task.cwd === "packages/provider-setup");
+    expect(native.map((task) => task.command)).toEqual(["node --test -- 'src/setup.test.ts'"]);
+    expect(tasks.find((task) => task.cwd === "packages/shared")?.command).toContain(
+      "Che_CACHED_TEST_INCLUDE=1 vp test run",
+    );
+  });
+
+  it("matches a native file or directory argument against a Git path", () => {
+    const root = NodePath.resolve(import.meta.dirname, "../..");
+    const file = relativeTestPath(root, NodePath.join(root, "apps", "web", "src", "a.test.ts"));
+    const directory = relativeTestPath(root, NodePath.join(root, "apps", "web"));
+    expect(file).toBe("apps/web/src/a.test.ts");
+    expect(matchesTestPath("apps/web/src/a.test.ts", [file])).toBe(true);
+    expect(matchesTestPath(file, [directory])).toBe(true);
+    expect(matchesTestPath("apps/web-other/src/a.test.ts", [directory])).toBe(false);
+  });
+
   it("reuses individual results across unrelated directories, invalidates filesystem inputs, and never caches failures", async () => {
     const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-tests-"));
     const root = NodePath.resolve(import.meta.dirname, "../..");

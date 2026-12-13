@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { resolveConfiguredCheDataHomeEnv, withCheDataHomeEnv } from "@cheche/shared/DataHome";
 import * as NetService from "@cheche/shared/Net";
 import { resolveGitWorktreePath, resolveWorktreeCheHome } from "@cheche/shared/devHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
@@ -327,25 +328,20 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
   const configuredBaseDir = cheHome?.trim() || undefined;
   const resolvedBaseDir = yield* resolveBaseDir(configuredBaseDir);
   const isDesktopMode = mode === "dev:desktop";
+  const path = yield* Path.Path;
+  // An explicit ~/.che selects the live userdata. With no explicit root dev uses ~/.che/dev.
+  const isLiveHome =
+    path.relative(path.join(yield* HostProcess.HomeDirectory, ".che"), resolvedBaseDir) === "";
+  const childHome = configuredBaseDir !== undefined && !isLiveHome ? resolvedBaseDir : undefined;
 
   const output: NodeJS.ProcessEnv = {
-    ...baseEnv,
+    ...withCheDataHomeEnv(baseEnv, childHome),
     PORT: String(webPort),
     // Vite's loadRepoEnv can restore HOST, or this, from .env; set in every mode, it keeps
     // Vite's bind on the announced URL.
     CHECODE_DEV_WEB_HOST: DEV_WEB_LOOPBACK_HOST,
     VITE_DEV_SERVER_URL: devUrl?.toString() ?? `http://${DEV_WEB_LOOPBACK_HOST}:${webPort}`,
   };
-
-  const path = yield* Path.Path;
-  // The server stores an explicit home's state in userdata, which for ~/.che is the live
-  // install. Left implicit, dev state goes to ~/.che/dev.
-  const isLiveHome = resolvedBaseDir === path.join(yield* HostProcess.HomeDirectory, ".che");
-  if (configuredBaseDir !== undefined && !isLiveHome) {
-    output.CHECODE_HOME = resolvedBaseDir;
-  } else {
-    delete output.CHECODE_HOME;
-  }
 
   // Managed Che service shells leak launcher variables that make dev servers fail version checks.
   // Dev-runner servers are never launcher-managed (serviceLauncherClient.ts resolveStartup).
@@ -814,7 +810,7 @@ export const runDevRunnerWithInput = Effect.fn("dev-runner.runDevRunnerWithInput
   const hostEnvironment = yield* HostProcess.Environment;
   // A dev server started inside a worktree defaults to that worktree's own
   // (gitignored) `.che` — see @cheche/shared/devHome for why this must
-  // outrank an ambient CHECODE_HOME. `--home-dir` still wins.
+  // outrank an ambient data directory. `--home-dir` still wins.
   const worktreeHome = yield* resolveWorktreeCheHome(yield* HostProcess.WorkingDirectory);
   // Trim before choosing: `--home-dir ""` is not a selection, and treating it
   // as one would skip the worktree default and land on the shared home —
@@ -822,7 +818,7 @@ export const runDevRunnerWithInput = Effect.fn("dev-runner.runDevRunnerWithInput
   const resolvedCheHome =
     (input.cheHome?.trim() || undefined) ??
     worktreeHome ??
-    (hostEnvironment.CHECODE_HOME?.trim() || undefined);
+    resolveConfiguredCheDataHomeEnv(hostEnvironment);
   const env = yield* createDevRunnerEnv({
     mode: input.mode,
     baseEnv: hostEnvironment,

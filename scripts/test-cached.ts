@@ -5,7 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
-import { matchesTestPath, readRunSummary } from "./lib/cached-tests.ts";
+import { matchesTestPath, readRunSummary, relativeTestPath } from "./lib/cached-tests.ts";
 import { shardedTestFiles } from "./lib/sharded-tests.ts";
 
 const root = NodePath.resolve(import.meta.dirname, "..");
@@ -40,14 +40,14 @@ if (values.shard && positionals.length !== 1) {
 }
 const candidates = values.shard
   ? (await shardedTestFiles(NodePath.resolve(positionals[0]!), values.shard)).map((file) =>
-      NodePath.relative(root, file),
+      relativeTestPath(root, file),
     )
   : NodeChildProcess.execFileSync(
       "git",
       ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
       { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
     ).split("\0");
-const filters = positionals.map((path) => NodePath.relative(root, NodePath.resolve(path)));
+const filters = positionals.map((path) => relativeTestPath(root, NodePath.resolve(path)));
 const isSelectable = (file: string) =>
   /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) &&
   NodeFS.existsSync(NodePath.join(root, file)) &&
@@ -72,13 +72,15 @@ const env = {
     run,
     files,
     groupSize,
-    uncached: values.uncached.map((file) => NodePath.relative(root, NodePath.resolve(file))),
+    uncached: values.uncached.map((file) => relativeTestPath(root, NodePath.resolve(file))),
   }),
 };
 const started = performance.now();
+// A pnpm .bin shim is a shell script or .cmd on Windows. Run the local JS entry without a shell.
+const vpCli = NodePath.join(root, "node_modules/vite-plus/dist/bin.js");
 const result = NodeChildProcess.spawnSync(
-  NodePath.join(root, "node_modules/.bin/vp"),
-  ["run", "--concurrency-limit", String(concurrency), "test-cache"],
+  process.execPath,
+  [vpCli, "run", "--concurrency-limit", String(concurrency), "test-cache"],
   {
     cwd: root,
     env,
@@ -112,8 +114,8 @@ if (verifyHits > 0) {
       console.log(`Verifying cached result without cache: ${task.task_name}`);
       const start = performance.now();
       const audit = NodeChildProcess.spawnSync(
-        NodePath.join(root, "node_modules/.bin/vp"),
-        ["run", "--no-cache", "--remote-cache", "off", task.task_name],
+        process.execPath,
+        [vpCli, "run", "--no-cache", "--remote-cache", "off", task.task_name],
         { cwd: root, env, stdio: "inherit" },
       );
       if (audit.error) throw audit.error;

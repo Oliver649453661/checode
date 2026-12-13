@@ -1,5 +1,20 @@
 import { describe, expect, it } from "vite-plus/test";
-import { compareMetrics, heapRetainers, retainerGrowth, ServerMetrics } from "./report.ts";
+import {
+  compareMetrics,
+  heapRetainers,
+  retainerGrowth,
+  requiresClaudeCli,
+  ServerMetrics,
+} from "./report.ts";
+
+it("requires the provider CLI only for workloads that can run a model", () => {
+  expect(requiresClaudeCli([])).toBe(true);
+  expect(requiresClaudeCli(["startup"])).toBe(false);
+  expect(requiresClaudeCli(["rest"])).toBe(false);
+  expect(requiresClaudeCli(["startup", "rest"])).toBe(false);
+  expect(requiresClaudeCli(["startup", "firstWord"])).toBe(true);
+  expect(requiresClaudeCli(["soak"])).toBe(true);
+});
 
 type Quiet = {
   cpuPct: number;
