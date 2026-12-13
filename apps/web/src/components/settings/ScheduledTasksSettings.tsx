@@ -64,7 +64,7 @@ import { requestConfirmDialog } from "../../confirmDialog";
 import { webhookAddress } from "@cheche/client-runtime/webhook-address";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
-import { ScheduledRelativeLabel } from "./ScheduledRelativeLabel";
+import { ScheduledGateSkipLabel, ScheduledRelativeLabel } from "./ScheduledRelativeLabel";
 import {
   useEnvironment,
   useEnvironmentHttpBaseUrl,
@@ -523,6 +523,17 @@ const scheduledTasksListAtom = environmentAtomList("web-scheduled-tasks-list", (
   serverEnvironment.scheduledTasksLive({ environmentId, input: {} }),
 );
 
+function UnreadableTasksNotice() {
+  const gt = useGT();
+  return (
+    <SettingsRow
+      role="status"
+      title={gt`Some scheduled tasks could not be read`}
+      description={gt`Check the server logs for details. The stored tasks are unchanged.`}
+    />
+  );
+}
+
 function ScheduledTaskEnvironmentList({
   environmentId,
   taskId,
@@ -549,6 +560,7 @@ function ScheduledTaskEnvironmentList({
       environment,
       connected: index >= 0,
       timeZone: data?.timeZone,
+      hasUnreadableTasks: data?.hasUnreadableTasks,
       tasks: data?.tasks.filter((task) =>
         matchesScheduledTaskScope(scope, environment.environmentId, task.projectId),
       ),
@@ -559,7 +571,7 @@ function ScheduledTaskEnvironmentList({
   const linkedTask = linkedState?.tasks?.find((task) => task.id === taskId);
 
   const loaded = states.filter((state) => state.connected && state.error === null && state.tasks);
-  const populated = loaded.filter((state) => state.tasks && state.tasks.length > 0);
+  const populated = loaded.filter((state) => state.tasks?.length || state.hasUnreadableTasks);
   const loading = states.some((state) => state.connected && state.error === null && !state.tasks);
   // Until one machine has tasks to show, rows stand in for the list instead of a status line.
   const placeholder = loading && populated.length === 0;
@@ -569,7 +581,7 @@ function ScheduledTaskEnvironmentList({
     "Could not load scheduled tasks:": [],
     "No tasks on": [],
   };
-  for (const { environment, connected, tasks, error } of states) {
+  for (const { environment, connected, tasks, hasUnreadableTasks, error } of states) {
     const label = settingsScopeEnvironmentLabel(environment, environments);
     if (!connected) {
       summaries["Not connected:"]!.push(
@@ -579,14 +591,14 @@ function ScheduledTaskEnvironmentList({
       summaries["Could not load scheduled tasks:"]!.push(`${label}: ${error}`);
     } else if (!tasks) {
       if (!placeholder) summaries["Loading scheduled tasks on"]!.push(label);
-    } else if (tasks.length === 0 && populated.length > 0) {
+    } else if (tasks.length === 0 && !hasUnreadableTasks && populated.length > 0) {
       summaries["No tasks on"]!.push(label);
     }
   }
 
   return (
     <SettingsGroup>
-      {populated.map(({ environment, tasks, timeZone }) => {
+      {populated.map(({ environment, tasks, timeZone, hasUnreadableTasks }) => {
         const { primary, secondary } = settingsScopeEnvironmentLabels(environment, environments);
         return (
           <div key={environment.environmentId} className="divide-y divide-border/50">
@@ -605,6 +617,7 @@ function ScheduledTaskEnvironmentList({
                 {connectionStatusTitle(environment.connection, messages)}
               </span>
             </EnvironmentRow>
+            {hasUnreadableTasks ? <UnreadableTasksNotice /> : null}
             {tasks?.map((task) => (
               <ScheduledTaskRow
                 key={task.id}
@@ -617,7 +630,11 @@ function ScheduledTaskEnvironmentList({
           </div>
         );
       })}
-      {taskId && linkedState?.tasks && linkedState.error === null && !linkedTask ? (
+      {taskId &&
+      linkedState?.tasks &&
+      !linkedState.hasUnreadableTasks &&
+      linkedState.error === null &&
+      !linkedTask ? (
         <SettingsRow
           title={gt`Task unavailable`}
           description={gt`This task was deleted or belongs to a different project. Check your project filter.`}
@@ -721,14 +738,15 @@ function ScheduledTaskEnvironmentSection({
         <ScheduledTaskRowsSkeleton />
       ) : (
         <>
-          {taskId && !linkedTask ? (
+          {tasksQuery.data?.hasUnreadableTasks ? <UnreadableTasksNotice /> : null}
+          {taskId && !linkedTask && !tasksQuery.data?.hasUnreadableTasks ? (
             <SettingsRow
               title={gt`Task unavailable`}
               description={gt`This task was deleted or belongs to a different project. Check your project filter.`}
               role="status"
             />
           ) : null}
-          {tasks.length === 0 ? (
+          {tasks.length === 0 && !tasksQuery.data?.hasUnreadableTasks ? (
             <SettingsRow
               title={gt`No scheduled tasks`}
               description={gt`No tasks match this environment and project selection.`}
@@ -868,7 +886,13 @@ function ScheduledTaskRow({
               gt`Not scheduled`
             )}
           </span>
-          {task.lastRunStatus !== "never" ? (
+          {task.gateSkippedAt ? (
+            <Badge variant="outline">
+              <ScheduledGateSkipLabel value={task.gateSkippedAt} />
+            </Badge>
+          ) : null}
+          {task.lastRunStatus !== "never" &&
+          (!task.gateSkippedAt || task.lastRunStatus === "failed") ? (
             <Badge variant={statusVariant(task.lastRunStatus)}>
               {messages(RUN_STATUS_LABELS[task.lastRunStatus])}
             </Badge>

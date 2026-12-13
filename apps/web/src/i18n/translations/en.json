@@ -18838,6 +18838,13 @@
   "4a1e6124e121d54f": "Copy trace ID",
   "ffd3cdd328e21c9d": "Copy",
   "903d91cbbe864b52": "No saved remote environments",
+  "e5f470fd673ec84f": [
+    "Skipped by gate script ",
+    {
+      "t": "ScheduledRelativeLabel",
+      "i": 1
+    }
+  ],
   "34eb59d0956c8bd9": "On webhook",
   "2b216db27a077978": ["Once, ", ["time"]],
   "40373ae98a848e74": ["Every ", ["minutes"], " min"],
@@ -18901,6 +18908,8 @@
   "0b55e124bf2b5da8": ["Filter ", ["number"], " test"],
   "19b2368587d9f9dc": ["Filter ", ["number"], " value"],
   "73bdcde8e15c5551": "Unavailable selection",
+  "76d5aa29802d1b4d": "Some scheduled tasks could not be read",
+  "c34407cb8ce4308a": "Check the server logs for details. The stored tasks are unchanged.",
   "6127c8cf5b30f592": "Task unavailable",
   "3061e50bc3dcb4ed": "This task was deleted or belongs to a different project. Check your project filter.",
   "66afbc53d179fdf9": "No scheduled tasks",
@@ -22166,19 +22175,26 @@
   "6990f228025f4365": "Price unavailable",
   "0ab3773e0832ba45": "Some prices missing",
   "271e40bc3e489e69": "Provider reported",
+  "247639d1932056e1": "Reported and estimated",
   "d818fe0e2e529c56": "API estimate",
   "55472f2558f17c5d": ["At least ", ["amount"]],
   "982fab1ffc4881b4": [["label"], " (", ["shortcut"], ")"],
+  "956bbf714c7aa12a": "Refresh usage",
+  "7f98973136144ca9": "Refresh limits and costs",
+  "5261e23d30fab800": "Refresh limits",
   "8b0f4fd2fc72dc41": [["start"], " to ", ["end"]],
   "40093c0b46900f0d": "Usage breadcrumb",
   "5adbe01453656c71": "Usage period",
   "8751a5e7387b6e20": "Usage metric",
-  "5261e23d30fab800": "Refresh limits",
-  "956bbf714c7aa12a": "Refresh usage",
   "d2da9b34a4ad54f6": "Connect an environment to see limits.",
   "7c77c69eb7aa0d05": "Connect an environment to see usage.",
   "748868c96e771b99": "Select an environment to see limits.",
   "9f69134e21a5865e": "Select an environment to see usage.",
+  "bef85bdb03254bb1": [
+    "Could not refresh limits on ",
+    ["machines"],
+    ". Readings may be out of date."
+  ],
   "451292eabe8e5d5a": [["environment"], ": ", ["error"]],
   "fb8d1b27c581abb5": [
     [

@@ -21,7 +21,7 @@ import {
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
-import { ScheduledRelativeLabel } from "../settings/ScheduledRelativeLabel";
+import { ScheduledGateSkipLabel, ScheduledRelativeLabel } from "../settings/ScheduledRelativeLabel";
 import { scheduleLabel } from "../settings/scheduledTasksSettings.logic";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
@@ -69,6 +69,12 @@ function taskScheduleLine(
           <T context="automation state">paused</T>
         </>
       )}
+      {task.gateSkippedAt ? (
+        <>
+          {" · "}
+          <ScheduledGateSkipLabel value={task.gateSkippedAt} />
+        </>
+      ) : null}
     </>
   );
 }
@@ -191,7 +197,11 @@ export function ThreadAutomationsPanel(props: {
               <span
                 className={cn(
                   "absolute -right-1 -top-1 size-1.5 rounded-full",
-                  STATUS_DOT_CLASS[task.lastRunStatus],
+                  STATUS_DOT_CLASS[
+                    task.gateSkippedAt && task.lastRunStatus === "succeeded"
+                      ? "never"
+                      : task.lastRunStatus
+                  ],
                 )}
                 aria-hidden
               />

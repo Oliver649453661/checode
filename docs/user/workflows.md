@@ -10,7 +10,9 @@ In the scheduled task editor, use **Gate script** to run a command before a time
 
 The command runs on the target machine with the server account’s permissions. Use a command you trust. Windows uses `cmd.exe` and Unix uses `/bin/sh`. A task bound to an existing thread checks its current folder. A task creating a new worktree checks the source project before creating the checkout. A missing bound worktree blocks the run.
 
-Exit code 0 starts the agent. A nonzero exit skips this occurrence. A launch failure or a timeout after 60 seconds records an error. **Run now** and webhooks bypass this check. Pausing the task while the check runs prevents the prompt from being sent.
+Exit code 0 starts the agent. A nonzero exit skips this occurrence. The task shows the skip time separately from any previous run failure and keeps the previous run count. The notice clears when a run starts or you change the gate, schedule or target workspace. A launch failure or a timeout after 60 seconds records an error.
+
+**Run now** and webhooks bypass this check. Pausing the task before the command starts prevents the check. If the command has already started, pausing blocks the prompt but cannot undo what the command does.
 
 ## Enable workflows
 

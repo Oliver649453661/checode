@@ -1658,13 +1658,18 @@ function EnvironmentTasks({
         />
       }
     >
+      {!tasks.error && tasks.data?.hasUnreadableTasks ? (
+        <Text className="p-4 text-base text-danger-foreground">
+          {gt`Some scheduled tasks could not be read. Check the server logs for details. The stored tasks are unchanged.`}
+        </Text>
+      ) : null}
       {tasks.error ? (
         <Text className="p-4 text-base text-danger-foreground">{tasks.error}</Text>
       ) : !tasks.data ? (
         <Text className="p-4 text-base text-foreground-muted">
           <T>Loading tasks…</T>
         </Text>
-      ) : visibleTasks?.length === 0 ? (
+      ) : visibleTasks?.length === 0 && !tasks.data.hasUnreadableTasks ? (
         <Text className="p-4 text-base text-foreground-muted">
           {projectIds === null ? gt`No scheduled tasks yet.` : gt`No tasks in this project.`}
         </Text>
@@ -1696,6 +1701,11 @@ function EnvironmentTasks({
                     ? gt`${{ schedule: describeSchedule(task, tasks.data?.timeZone, m, locale) }} · ${{ nextRun: formatNextScheduledTaskRun(task.nextRunAt, now, m) }}`
                     : describeSchedule(task, tasks.data?.timeZone, m, locale)}
               </Text>
+              {task.gateSkippedAt ? (
+                <Text className="text-sm text-foreground-muted" numberOfLines={2}>
+                  {gt`Skipped by gate script on ${{ date: formatRunAtDate(new Date(task.gateSkippedAt)) }} at ${{ time: formatRunAtTime(new Date(task.gateSkippedAt)) }}`}
+                </Text>
+              ) : null}
               {task.blockedByPolicy ? (
                 <Text className="text-sm text-foreground-muted" numberOfLines={2}>
                   {task.blockedByPolicy}

@@ -17,7 +17,9 @@ Usage aggregates history across Codex, Claude Code, Grok Build, OpenCode, Antigr
 
 ## Check an account or a daily estimate
 
-On **Usage → Limits**, refresh a single account to retry a failed reading. Check the timestamp before acting on an older value. With usage access, the daily breakdown groups available records by provider for the date shown. It distinguishes reported charges, API estimates and missing prices. A partial total covers only sources that supplied data. Subscription fees are excluded.
+On **Usage → Limits**, refresh a single account to retry a failed reading. Check the timestamp before acting on an older value. **Refresh limits and costs** also refreshes today's usage across the selected machines. The **Cost** and **Tokens** charts keep their own time range.
+
+With usage access, the daily breakdown groups available records by provider for the date shown. It distinguishes reported charges, API estimates, a mix of both and missing prices. A partial total covers only sources that supplied data. Subscription fees are excluded.
 
 Open the usage details in a thread for input, output and cached input token counts when the provider reports them.
 

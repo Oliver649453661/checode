@@ -13,9 +13,7 @@ import {
 import { CircleAlertIcon, ChevronDownIcon, InfoIcon, SlidersHorizontalIcon } from "lucide-react";
 import { T, useGT, useLocale, useMessages, Var, plural, part } from "gt-react";
 import { Fragment, useEffect, useEffectEvent, useRef, useState } from "react";
-import { settlePromise } from "@cheche/client-runtime/state/runtime";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Cause from "effect/Cause";
 import { environmentIdsKey, refreshUsageLimits } from "@cheche/client-runtime/state/usage";
 import {
   updatingProvidersLabel,
@@ -124,6 +122,13 @@ function isUsageWindowDays(value: number): value is UsagePagePreferences["window
   return WINDOW_OPTIONS.some((option) => option.days === value);
 }
 
+function usageWindow(metric: UsageMetric, days: number) {
+  // Limits only shows today's costs. The chart's rolling 24 hours can omit part of a long DST day.
+  return metric === "limits"
+    ? makeWindow(1)
+    : makeWindow(days, undefined, days === 1 ? "hour" : "day");
+}
+
 const providerLabel = (provider: UsageProviderKind) => PROVIDER_PRESENTATION[provider].label;
 
 function usageLoading(
@@ -216,7 +221,9 @@ function DailyProviderCosts({
                     ? gt`Some prices missing`
                     : totals.reportedRecords === totals.records
                       ? gt`Provider reported`
-                      : gt`API estimate`}
+                      : totals.reportedRecords > 0
+                        ? gt`Reported and estimated`
+                        : gt`API estimate`}
               </span>
               <span className="shrink-0 tabular-nums">
                 {unknown
@@ -248,17 +255,13 @@ export function UsagePage() {
     });
     return shortcut ? gt`${{ label: m(option.label) }} (${{ shortcut }})` : m(option.label);
   };
-  const [windowSelection, setWindowSelection] = useState(() => ({
-    days: preferences.windowDays,
-    window: makeWindow(
-      preferences.windowDays,
-      undefined,
-      preferences.windowDays === 1 ? "hour" : "day",
-    ),
-  }));
-  const metric = preferences.metric;
+  const { metric, windowDays } = preferences;
+  const [window, setWindow] = useState(() => usageWindow(metric, windowDays));
   const showingLimits = metric === "limits";
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [failedLimitReads, setFailedLimitReads] = useState<ReadonlySet<EnvironmentId>>(
+    () => new Set(),
+  );
   const [limitsNow, setLimitsNow] = useState(() => Date.now());
   const refreshingRef = useRef(false);
   const modalActionsRef = useRef<DialogPrimitive.Root.Actions | null>(null);
@@ -266,8 +269,6 @@ export function UsagePage() {
   const [selectedEnvironmentIds, setSelectedEnvironmentIds] =
     useState<ReadonlySet<EnvironmentId> | null>(null);
   const hiddenProviders = new Set(preferences.hiddenProviders);
-  const { days: windowDays, window } = windowSelection;
-  const isPast24Hours = windowDays === 1;
   const {
     merged: answeredUsage,
     environments,
@@ -310,38 +311,40 @@ export function UsagePage() {
   const selectWindow = (days: number) => {
     if (!isUsageWindowDays(days)) return;
     updatePreferences({ windowDays: days });
-    setWindowSelection({
-      days,
-      window: makeWindow(days, undefined, days === 1 ? "hour" : "day"),
-    });
+    setWindow(usageWindow(metric, days));
   };
   const selectMetric = (nextMetric: UsageMetric) => {
     if (nextMetric === "limits") setLimitsNow(Date.now());
+    if (showingLimits !== (nextMetric === "limits")) setWindow(usageWindow(nextMetric, windowDays));
     updatePreferences({ metric: nextMetric });
   };
+  const limitsEnvironmentIds = [...presentations]
+    .filter(
+      ([environmentId, presentation]) =>
+        presentation.connection.phase === "connected" &&
+        presentation.serverConfig !== null &&
+        (selectedEnvironmentIds === null || selectedEnvironmentIds.has(environmentId)),
+    )
+    .map(([environmentId]) => environmentId);
   const refreshLimits = (automatic = false) =>
-    // Settled so the timestamp still advances when a refresh throws.
-    settlePromise(() =>
-      Promise.all(
-        Array.from(presentations, ([environmentId, presentation]) => {
-          if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(environmentId)) return;
-          if (presentation.connection.phase === "connected" && presentation.serverConfig !== null) {
-            return refreshUsageLimits(
-              environmentId,
-              () =>
-                refreshProviders({
-                  environmentId,
-                  input: { limitsOnly: true, fresh: !automatic },
-                }),
-              automatic,
-            );
-          }
-        }),
-      ),
-    ).then((result) => {
-      setLimitsNow(Date.now());
-      if (!AsyncResult.isSuccess(result)) throw Cause.squash(result.cause);
-    });
+    Promise.allSettled(
+      limitsEnvironmentIds.map(async (environmentId) => {
+        const result = await refreshUsageLimits(
+          environmentId,
+          () => refreshProviders({ environmentId, input: { limitsOnly: true, fresh: !automatic } }),
+          automatic,
+        );
+        if (result === undefined) return;
+        const failed = AsyncResult.isFailure(result);
+        setFailedLimitReads((previous) => {
+          if (previous.has(environmentId) === failed) return previous;
+          const next = new Set(previous);
+          if (failed) next.add(environmentId);
+          else next.delete(environmentId);
+          return next;
+        });
+      }),
+    ).then(() => setLimitsNow(Date.now()));
   const onUsageKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (
       event.defaultPrevented ||
@@ -378,41 +381,27 @@ export function UsagePage() {
   const refreshWindow = () => {
     if (refreshingRef.current) return;
 
-    if (showingLimits) {
-      refreshingRef.current = true;
-      setIsRefreshing(true);
-      void refreshLimits().finally(() => {
-        refreshingRef.current = false;
-        setIsRefreshing(false);
-      });
-      return;
-    }
-    const nextWindow = makeWindow(windowDays, undefined, isPast24Hours ? "hour" : "day");
+    const nextWindow = usageWindow(metric, windowDays);
     if (
+      nextWindow.timeZone !== window.timeZone ||
       nextWindow.sinceDay !== window.sinceDay ||
       nextWindow.untilDay !== window.untilDay ||
       nextWindow.sinceTime !== window.sinceTime ||
       nextWindow.untilTime !== window.untilTime
     ) {
-      setWindowSelection({ days: windowDays, window: nextWindow });
+      setWindow(nextWindow);
     }
     refreshingRef.current = true;
     setIsRefreshing(true);
-    void refresh(nextWindow).finally(() => {
+    void Promise.allSettled([
+      showingLimits ? refreshLimits() : undefined,
+      canReadDiagnostics ? refresh(nextWindow) : undefined,
+    ]).finally(() => {
       refreshingRef.current = false;
       setIsRefreshing(false);
     });
   };
-  const connectedLimitsEnvironments = environmentIdsKey(
-    [...presentations]
-      .filter(
-        ([environmentId, presentation]) =>
-          presentation.connection.phase === "connected" &&
-          presentation.serverConfig !== null &&
-          (selectedEnvironmentIds === null || selectedEnvironmentIds.has(environmentId)),
-      )
-      .map(([environmentId]) => environmentId),
-  );
+  const connectedLimitsEnvironments = environmentIdsKey(limitsEnvironmentIds);
   const autoRefreshLimits = useEffectEvent(() => {
     void refreshLimits(true);
   });
@@ -421,10 +410,38 @@ export function UsagePage() {
     if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
   }, [showingLimits, connectedLimitsEnvironments]);
 
+  const failedMachines = selectedEnvironments
+    .filter(
+      (environment) => environment.isConnected && failedLimitReads.has(environment.environmentId),
+    )
+    .map((environment) => environment.label);
+  const refreshLabel = !showingLimits
+    ? gt`Refresh usage`
+    : canReadDiagnostics
+      ? gt`Refresh limits and costs`
+      : gt`Refresh limits`;
   const dailyCosts =
-    showingLimits && canReadDiagnostics && shown
-      ? merged.daily.find((day) => day.day === shownWindow.untilDay)
+    showingLimits && canReadDiagnostics && shown && shownWindow.untilDay === window.untilDay
+      ? merged.daily.find((day) => day.day === window.untilDay)
       : undefined;
+  const partialDailyCosts =
+    dailyCosts !== undefined &&
+    (showingKept ||
+      merged.contractMismatches.length > 0 ||
+      selectedEnvironments.some(
+        (environment) =>
+          environment.error !== null ||
+          !environment.isConnected ||
+          environment.summary === null ||
+          environment.summary.sources.some(
+            (source) =>
+              !hiddenProviders.has(source.fingerprint.provider) &&
+              (source.status === "partial" ||
+                source.status === "failed" ||
+                source.refreshing ||
+                source.malformedRecords > 0),
+          ),
+      ));
   const days = enumerateDays(shownWindow.sinceDay, shownWindow.untilDay);
   const hours =
     shownWindow.sinceTime === undefined || shownWindow.untilTime === undefined
@@ -517,7 +534,7 @@ export function UsagePage() {
         </ToggleGroup>
         <Button
           onClick={refreshWindow}
-          aria-label={showingLimits ? gt`Refresh limits` : gt`Refresh usage`}
+          aria-label={refreshLabel}
           aria-busy={isRefreshing}
           disabled={isRefreshing || (!showingLimits && !canReadDiagnostics)}
           size="icon-sm"
@@ -574,7 +591,7 @@ export function UsagePage() {
         </Select>
         <Button
           onClick={refreshWindow}
-          aria-label={showingLimits ? gt`Refresh limits` : gt`Refresh usage`}
+          aria-label={refreshLabel}
           aria-busy={isRefreshing}
           disabled={isRefreshing || (!showingLimits && !canReadDiagnostics)}
           size="icon-sm"
@@ -610,13 +627,20 @@ export function UsagePage() {
               </p>
             ) : showingLimits ? (
               <>
+                {failedMachines.length > 0 && !isRefreshing ? (
+                  <p role="status" className="mb-4 text-sm text-destructive">
+                    {gt`Could not refresh limits on ${{ machines: failedMachines.join(", ") }}. Readings may be out of date.`}
+                  </p>
+                ) : null}
                 <UsageLimitsSection
                   selectedEnvironmentIds={selectedEnvironmentIds}
                   hiddenProviders={hiddenProviders}
                   now={limitsNow}
                   refreshing={isRefreshing}
                 />
-                {dailyCosts ? <DailyProviderCosts day={dailyCosts} partial={isPartial} /> : null}
+                {dailyCosts ? (
+                  <DailyProviderCosts day={dailyCosts} partial={partialDailyCosts} />
+                ) : null}
               </>
             ) : shown === null ? (
               <UsageSkeleton />
@@ -1243,7 +1267,7 @@ function UsageCoverageNotice({
   return (
     <div className="flex flex-col gap-1 border-t border-border px-2 py-2 text-xs text-muted-foreground">
       {failed.map((environment) => (
-        <span key={environment.label}>
+        <span key={environment.environmentId}>
           {gt`${{ environment: environment.label }}: ${{ error: environment.error }}`}
         </span>
       ))}

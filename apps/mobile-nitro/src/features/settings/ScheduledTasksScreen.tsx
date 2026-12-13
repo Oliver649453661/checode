@@ -167,9 +167,15 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
         : m(msg("Could not load scheduled tasks."))
       : data === null
         ? m(msg("Loading tasks…"))
-        : tasks.length === 0
-          ? m(msg("No scheduled tasks yet."))
-          : null;
+        : data.hasUnreadableTasks
+          ? m(
+              msg(
+                "Some scheduled tasks could not be read. Check the server logs for details. The stored tasks are unchanged.",
+              ),
+            )
+          : tasks.length === 0
+            ? m(msg("No scheduled tasks yet."))
+            : null;
 
   const act = async (task: ScheduledTask, action: "run" | "toggle" | "delete") => {
     const input = { id: task.id };
@@ -206,7 +212,9 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
         <TextBlock
           key="status"
           lines={[status]}
-          {...(result._tag === "Failure" ? { tone: "danger" as const } : {})}
+          {...(result._tag === "Failure" || data?.hasUnreadableTasks
+            ? { tone: "danger" as const }
+            : {})}
         />
       )}
       {tasks.map((task) => (
@@ -229,6 +237,13 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
             <Text fontSize={14} color={theme.secondary} numberOfLines={2}>
               {taskSummary(task, data?.timeZone, props.now, m, locale)}
             </Text>
+            {task.gateSkippedAt ? (
+              <Text fontSize={14} color={theme.secondary} numberOfLines={2}>
+                {m(
+                  msg`Skipped by gate script on ${{ date: formatRunAtDate(new Date(task.gateSkippedAt)) }} at ${{ time: formatRunAtTime(new Date(task.gateSkippedAt)) }}`,
+                )}
+              </Text>
+            ) : null}
             {task.blockedByPolicy ? (
               <Text fontSize={14} color={theme.secondary} numberOfLines={2}>
                 {task.blockedByPolicy}

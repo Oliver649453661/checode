@@ -71,7 +71,11 @@ const state = vi.hoisted(() => ({
 }));
 const secondaryId = EnvironmentId.make("secondary");
 const permissions = new Map<string, Atom.Writable<boolean>>();
-type TaskList = { readonly tasks: ReadonlyArray<ScheduledTask>; readonly timeZone: string };
+type TaskList = {
+  readonly tasks: ReadonlyArray<ScheduledTask>;
+  readonly timeZone: string;
+  readonly hasUnreadableTasks?: boolean;
+};
 // The list each machine streams when several are in scope; unset machines are still loading.
 const taskLists = new Map<string, Atom.Writable<AsyncResult.AsyncResult<TaskList>>>();
 function taskList(id: string) {
@@ -123,7 +127,12 @@ vi.mock(import("./SettingsScopeContext"), async (original) => {
   const scope = () => {
     const entry = environment();
     return {
-      scope: { kind: "all", label: "All", members: [], environmentIds: [environmentId] },
+      scope: {
+        kind: "all",
+        label: "All",
+        members: [],
+        environmentIds: state.secondary ? [environmentId, secondaryId] : [environmentId],
+      },
       environments: state.secondary ? [entry, secondaryEnvironment()] : [entry],
       connectedEnvironments: state.connected
         ? state.secondary
@@ -250,6 +259,49 @@ async function fillTitleAndPrompt() {
 }
 
 describe("ScheduledTasksSettings", () => {
+  it("keeps the last failure and a later gate skip visible alongside a partial task list", async () => {
+    setup();
+    state.secondary = true;
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    registry.set(
+      taskList(environmentId),
+      AsyncResult.success({
+        tasks: [],
+        timeZone: "UTC",
+        hasUnreadableTasks: true,
+      }),
+    );
+    registry.set(
+      taskList(secondaryId),
+      AsyncResult.success({
+        tasks: [
+          {
+            ...task,
+            gateScript: "check-ready",
+            lastRunAt: "2026-09-17T00:01:00.000Z",
+            lastRunStatus: "failed",
+            lastRunError: "Account unavailable",
+            gateSkippedAt: "2026-09-17T00:02:00.000Z",
+            runCount: 1,
+          },
+        ],
+        timeZone: "UTC",
+      }),
+    );
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ScheduledTasksSettings />
+      </RegistryContext.Provider>,
+    );
+    await expect.element(screen.getByText("Some scheduled tasks could not be read")).toBeVisible();
+    expect(screen.getByText(/No tasks on Laptop/).query()).toBeNull();
+    await expect.element(screen.getByText("Review issues")).toBeVisible();
+    await expect.element(screen.getByText(/Skipped by gate script/)).toBeVisible();
+    await expect.element(screen.getByText("Failed", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Account unavailable")).toBeVisible();
+  });
+
   it("only deletes a scheduled task after confirmation, including after cancelling", async () => {
     setup();
     await using screen = await render(
