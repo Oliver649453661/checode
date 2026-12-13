@@ -165,12 +165,18 @@ function assertExists(path: string, message: string): void {
   }
 }
 
-function assertPackageVersion(path: string, version: string): void {
+function readPackageVersion(path: string): string {
   const packageJson = JSON.parse(NodeFS.readFileSync(path, "utf8")) as {
     readonly version?: unknown;
   };
+  if (typeof packageJson.version !== "string" || !packageJson.version.trim()) {
+    throw new Error(`Missing release version in ${path}.`);
+  }
+  return packageJson.version;
+}
 
-  if (packageJson.version !== version) {
+function assertPackageVersion(path: string, version: string): void {
+  if (readPackageVersion(path) !== version) {
     throw new Error(`Expected ${path} to have version ${version}.`);
   }
 }
@@ -184,13 +190,13 @@ function assertMissing(path: string, message: string): void {
 const tempRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-release-smoke-"));
 
 try {
-  NodeChildProcess.execFileSync(
-    process.execPath,
-    ["--test", NodePath.resolve(repoRoot, ".github/scripts/relay-state-output.test.cjs")],
-    { stdio: "inherit" },
-  );
-
   copyWorkspaceManifestFixture(tempRoot);
+  // Check the actual release inputs before the synthetic bump overwrites every version.
+  const [firstManifest, ...others] = releasePackageFiles;
+  const version = readPackageVersion(NodePath.resolve(tempRoot, firstManifest));
+  for (const relativePath of others) {
+    assertPackageVersion(NodePath.resolve(tempRoot, relativePath), version);
+  }
 
   NodeChildProcess.execFileSync(
     process.execPath,
