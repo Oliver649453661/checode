@@ -325,6 +325,19 @@ it("extracts the first diagnostic line in compactStepOutput and handles non-diag
   expect(focused).toContain("AssertionError: expected true to be false");
   expect(focused).toContain("more lines omitted; rerun without --compact for full output");
 
+  const interleaved = compactStepOutput(
+    [
+      "✓ pass 1",
+      "\u001b[31mAssertionError: expected 1 to be 2\u001b[0m",
+      ...Array.from({ length: 50 }, (_, i) => `✓ pass ${i + 2}`),
+      "FAIL packages/example/foo.test.ts",
+    ].join("\n"),
+    6,
+  );
+  expect(interleaved).toContain("AssertionError: expected 1 to be 2");
+  expect(interleaved).toContain("FAIL packages/example/foo.test.ts");
+  expect(interleaved.split("\n").filter((line) => !line.startsWith("..."))).toHaveLength(6);
+
   const plain = Array.from({ length: 20 }, (_, i) => `output ${i + 1}`).join("\n");
   const split = compactStepOutput(plain, 6);
   expect(split).toContain("output 1");

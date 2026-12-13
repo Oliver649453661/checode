@@ -615,10 +615,14 @@ it("toggles a Mermaid attachment between diagram and source through the lazy pre
       file={file}
     />,
   );
-  await vi.waitFor(() =>
-    expect(screen.container.querySelector("[data-markdown-mermaid] svg path")).not.toBeNull(),
-  );
-  await screen.getByRole("button", { name: "Expand diagram" }).click();
+  const expand = screen.getByRole("button", { name: "Expand diagram" });
+  const expectDiagram = async () => {
+    // The button mounts after the lazy renderer has loaded. Then wait for its SVG.
+    await expect.element(expand).toBeVisible();
+    await vi.waitFor(() => expect(expand.element().querySelector("svg path")).not.toBeNull());
+  };
+  await expectDiagram();
+  await expand.click();
   await vi.waitFor(() => {
     const image = document.querySelector<HTMLImageElement>('[role="dialog"] img');
     expect(image?.alt).toBe("Mermaid diagram");
@@ -629,9 +633,7 @@ it("toggles a Mermaid attachment between diagram and source through the lazy pre
   await screen.getByRole("button", { name: "Show Mermaid source" }).click();
   await vi.waitFor(() => expect(screen.container.querySelector("pre")?.textContent).toBe(text));
   await screen.getByRole("button", { name: "Show rendered diagram" }).click();
-  await vi.waitFor(() =>
-    expect(screen.container.querySelector("[data-markdown-mermaid] svg path")).not.toBeNull(),
-  );
+  await expectDiagram();
   expect(screen.container.querySelector('[role="alert"]')).toBeNull();
 });
 

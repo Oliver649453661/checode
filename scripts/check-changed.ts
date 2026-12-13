@@ -73,8 +73,20 @@ export const compactStepOutput = (output: string, maxLines = 40): string => {
     const start = Math.min(Math.max(0, firstDiag - 2), Math.max(0, lines.length - maxLines));
     const end = Math.min(lines.length, start + maxLines);
     const out: Array<string> = [];
-    if (start > 0) out.push(`... (${start} earlier lines omitted)`);
-    out.push(...lines.slice(start, end));
+    // Piped stderr can arrive before stdout's failure header. Reserve one line for its diagnostic.
+    const earlyError =
+      maxLines > 1 && start > 0
+        ? stripped
+            .slice(0, start)
+            .findLastIndex((line) => FALLBACK_DIAGNOSTIC_LINE.exec(line.trimStart())?.index === 0)
+        : -1;
+    if (earlyError >= 0) {
+      if (earlyError > 0) out.push(`... (${earlyError} earlier lines omitted)`);
+      out.push(lines[earlyError]!, `... (${start - earlyError} earlier lines omitted)`);
+    } else if (start > 0) {
+      out.push(`... (${start} earlier lines omitted)`);
+    }
+    out.push(...lines.slice(earlyError >= 0 ? start + 1 : start, end));
     if (end < lines.length) {
       out.push(
         `... (${lines.length - end} more lines omitted; rerun without --compact for full output)`,
