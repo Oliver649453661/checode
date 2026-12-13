@@ -26,6 +26,56 @@ import { KIRO_PROVIDER, makeKiroAdapterV2 } from "@cheche/provider-kiro/testing"
 
 const KIRO_REPLAY_SETTINGS = Schema.decodeSync(KiroSettings)({ enabled: true });
 
+const openedSession = Schema.is(
+  Schema.Struct({
+    kind: Schema.Literal("response"),
+    method: Schema.Literals(["session/new", "session/fork"]),
+    result: Schema.Struct({ sessionId: Schema.String }),
+  }),
+);
+const closingSession = Schema.is(
+  Schema.Struct({
+    kind: Schema.Literal("request"),
+    method: Schema.Literal("session/close"),
+    params: Schema.Struct({ sessionId: Schema.String }),
+  }),
+);
+
+// A fork opens another process while the original is still alive. The recorder places
+// both closes at the end. Replay each close on the process that opened the session, and
+// keep matching response IDs in the order of the recorded close requests.
+function processTranscripts(transcript: AcpReplayTranscript): AcpReplayTranscript[] {
+  type Entry = AcpReplayTranscript["entries"][number];
+  const segments: Entry[][] = [];
+  const owners = new Map<string, Entry[]>();
+  const closing: Entry[][] = [];
+  let current: Entry[] = [];
+  const append = (entries: Entry[], entry: Entry) => {
+    if (entries.at(-1)?.type === "runtime_exit") entries.splice(entries.length - 1, 0, entry);
+    else entries.push(entry);
+  };
+  for (const entry of transcript.entries) {
+    if (entry.type === "runtime_exit") {
+      current.push(entry);
+      segments.push(current);
+      current = [];
+    } else if (entry.type === "expect_outbound" && closingSession(entry.frame)) {
+      const owner = owners.get(entry.frame.params.sessionId) ?? current;
+      closing.push(owner);
+      append(owner, entry);
+    } else if (entry.type === "emit_inbound" && entry.label === "response:session/close") {
+      append(closing.shift() ?? current, entry);
+    } else {
+      if (entry.type === "emit_inbound" && openedSession(entry.frame)) {
+        owners.set(entry.frame.result.sessionId, current);
+      }
+      current.push(entry);
+    }
+  }
+  if (current.length > 0) segments.push(current);
+  return segments.map((entries) => ({ ...transcript, entries }));
+}
+
 function layerKiroProviderAdapterRegistryReplay(
   transcript: AcpReplayTranscript,
   options: { readonly replayGate?: ProviderReplayGate } = {},
@@ -40,26 +90,43 @@ function layerKiroProviderAdapterRegistryReplay(
       const path = yield* Path.Path;
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const replayDir = yield* fileSystem
-        .makeTempDirectory({ prefix: `che-orchestration-v2-kiro-replay-${transcript.scenario}-` })
+        .makeTempDirectoryScoped({
+          prefix: `che-orchestration-v2-kiro-replay-${transcript.scenario}-`,
+        })
         .pipe(Effect.orDie);
-      const statusPath = path.join(replayDir, "status.json");
       const scriptPath = yield* path
         .fromFileUrl(new URL("../../../scripts/acp-replay-agent.ts", import.meta.url))
         .pipe(Effect.orDie);
+      const recordings = processTranscripts(transcript).map((recording, index) => {
+        const statusPath = path.join(replayDir, `status-${index}.json`);
+        return {
+          makeRuntime: makeAcpReplayRuntime({
+            transcript: recording,
+            statusPath,
+            scriptPath,
+            childProcessSpawner,
+            fileSystem,
+            ...(options.replayGate === undefined ? {} : { replayGate: options.replayGate }),
+          }),
+          check: makeAcpReplayCompletenessAssertion(fileSystem, statusPath, recording),
+        };
+      });
+      let next = 0;
+      yield* Effect.addFinalizer(() =>
+        Effect.forEach(recordings, ({ check }) => check, { discard: true }).pipe(Effect.orDie),
+      );
       const adapter = yield* makeKiroAdapterV2({
         instanceId: ProviderInstanceId.make("kiro"),
         settings: KIRO_REPLAY_SETTINGS,
         environment: {},
         selfInvocation: yield* resolveSelfInvocation(),
-        makeRuntime: makeAcpReplayRuntime({
-          transcript,
-          statusPath,
-          scriptPath,
-          childProcessSpawner,
-          fileSystem,
-          ...(options.replayGate === undefined ? {} : { replayGate: options.replayGate }),
-        }),
-        assertComplete: makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript),
+        makeRuntime: (input) =>
+          Effect.suspend(() => {
+            const recording = recordings[next++];
+            return recording === undefined
+              ? Effect.die(new Error("Unexpected extra Kiro replay process"))
+              : recording.makeRuntime(input);
+          }),
       });
       return [adapter];
     }),

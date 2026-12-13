@@ -26,6 +26,7 @@ import {
   threadWithHistory,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
+import { installAppStyles } from "../../test/appStyles";
 import { render } from "../../test/render";
 
 // The socket is the only fake layer.
@@ -47,14 +48,14 @@ const CLAUDE = ProviderInstanceId.make("claudeAgent");
 const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
 
 /** A Claude thread whose 250k-token context went cold long ago, with its native thread kept for handoff. */
-function coldClaudeThread(threadId = "thread-claude") {
+function coldClaudeThread(threadId: string) {
   const thread = threadWithHistory(threadId, 3, {
     instanceId: CLAUDE,
     model: "claude-opus-4-6",
   });
   const at = DateTime.makeUnsafe("2026-03-17T19:12:28.000Z");
   const providerThread: OrchestrationV2ProviderThread = {
-    id: ProviderThreadId.make("provider-thread-claude"),
+    id: ProviderThreadId.make(`provider-${threadId}`),
     driver: CLAUDE_DRIVER,
     providerInstanceId: CLAUDE,
     providerSessionId: null,
@@ -77,49 +78,56 @@ function coldClaudeThread(threadId = "thread-claude") {
   return { ...thread, providerThreads: [providerThread] };
 }
 
-it("sends a Codex follow-up on a cold Claude thread without compacting first", async () => {
-  const thread = coldClaudeThread();
-  using _environment = installFakeEnvironment([thread], {
-    acceptCommands: true,
-    providers: [CLAUDE_PROVIDER, CODEX_PROVIDER],
-  });
-  __setClientSettingsForTests({
-    ...DEFAULT_CLIENT_SETTINGS,
-    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
-  });
-  const router = getRouter(
-    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
-  );
-  await router.load();
-  await using _app = await render(<AppRoot router={router} />, {
-    // AppRoot brings its own router.
-    router: false,
-  });
-  await expect.element(page.getByText(`Answer 2 for ${thread.id}.`)).toBeVisible();
-  const compactAndSend = page.getByRole("button", { name: "Compact and send" });
-  await expect.element(compactAndSend).toBeVisible();
-
-  await page.getByRole("button", { name: "Claude Opus 4.6", exact: true }).click();
-  // The picker lists only the active provider's models until you search.
-  await userEvent.type(page.getByPlaceholder("Search models..."), "GPT-5.4");
-  await page.getByRole("option", { name: "GPT-5.4", exact: false }).click();
-  await expect.element(page.getByRole("button", { name: "GPT-5.4", exact: true })).toBeVisible();
-  await expect.element(compactAndSend).not.toBeInTheDocument();
-  // Picking a model leaves the composer's settings menu open.
-  await userEvent.keyboard("{Escape}");
-
-  const editor = page.getByTestId("composer-editor");
-  await userEvent.click(editor);
-  await userEvent.type(editor, "keep going");
-  await userEvent.keyboard("{Enter}");
-
-  const messages = () =>
-    dispatchedCommands().flatMap((command) =>
-      command.type === "message.dispatch"
-        ? [{ text: command.text, instanceId: command.modelSelection?.instanceId }]
-        : [],
+it.each([1440, 414])(
+  "sends a Codex follow-up on a cold Claude thread without compacting first at %ipx",
+  async (width) => {
+    await page.viewport(width, 900);
+    const thread = coldClaudeThread(`thread-claude-${width}`);
+    using _styles = installAppStyles();
+    using _environment = installFakeEnvironment([thread], {
+      acceptCommands: true,
+      providers: [CLAUDE_PROVIDER, CODEX_PROVIDER],
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
     );
-  const sent = { text: "keep going", instanceId: CODEX_PROVIDER.instanceId };
-  await vi.waitFor(() => expect(messages()).toContainEqual(sent));
-  expect(messages()).toEqual([sent]);
-});
+    await router.load();
+    await using _app = await render(<AppRoot router={router} />, {
+      // AppRoot brings its own router.
+      router: false,
+    });
+    await expect.element(page.getByText(`Answer 2 for ${thread.id}.`)).toBeVisible();
+    const expand = page.getByRole("button", { name: "Expand composer" });
+    if (expand.query()) await expand.click();
+    const compactAndSend = page.getByRole("button", { name: "Compact and send" });
+    await expect.element(compactAndSend).toBeVisible();
+
+    await page.getByRole("button", { name: "Claude Opus 4.6", exact: true }).click();
+    // The picker lists only the active provider's models until you search.
+    await userEvent.type(page.getByPlaceholder("Search models..."), "GPT-5.4");
+    await page.getByRole("option", { name: "GPT-5.4", exact: false }).click();
+    await expect.element(page.getByRole("button", { name: "GPT-5.4", exact: true })).toBeVisible();
+    await expect.element(compactAndSend).not.toBeInTheDocument();
+    // Picking a model leaves the composer's settings menu open.
+    await userEvent.keyboard("{Escape}");
+
+    const editor = page.getByTestId("composer-editor");
+    await userEvent.click(editor);
+    await userEvent.type(editor, "keep going");
+    await userEvent.keyboard("{Enter}");
+
+    const messages = () =>
+      dispatchedCommands().flatMap((command) =>
+        command.type === "message.dispatch"
+          ? [{ text: command.text, instanceId: command.modelSelection?.instanceId }]
+          : [],
+      );
+    const sent = { text: "keep going", instanceId: CODEX_PROVIDER.instanceId };
+    await vi.waitFor(() => expect(messages()).toContainEqual(sent));
+    expect(messages()).toEqual([sent]);
+  },
+);

@@ -2,6 +2,8 @@
 
 Dictate into the composer, citation comments, diff/file annotations, PR comments, and desktop browser annotations. Transcripts land in your draft for review—nothing is sent to an agent until you submit.
 
+For a mobile recording, CheCode sends the original 16-bit PCM samples when the connected server supports them. This halves the audio portion of the upload. Older servers continue to receive the equivalent 32-bit samples.
+
 ## Choose where audio goes
 
 - **Web and desktop**: Nothing is recorded or sent until you choose a destination in **Settings → Voice → Transcribe with**:

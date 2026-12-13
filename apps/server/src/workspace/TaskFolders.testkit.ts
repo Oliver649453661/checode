@@ -4,6 +4,7 @@ import {
   ProjectId,
   type ProjectTrackedFolder,
   type TaskFolderError,
+  type ThreadId,
 } from "@cheche/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
@@ -40,6 +41,7 @@ export interface TaskFoldersTestState {
   onForget?: Effect.Effect<void, TaskFolderError>;
   /** Folders of other registered projects. */
   otherProjectRoots?: ReadonlyArray<string>;
+  worktreeBindings?: ReadonlyArray<{ threadId: ThreadId; worktreePath: string }>;
 }
 
 /**
@@ -146,6 +148,7 @@ export const layerTaskFoldersWithGit = (
             ),
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getThreadWorktreePaths: () => Effect.succeed(state.worktreeBindings ?? []),
           getThreadShell: () =>
             Effect.succeed(
               state.thread === null

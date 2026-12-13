@@ -25,10 +25,10 @@ describe("restoring pasted Markdown links", () => {
     {
       case: "bare web addresses that URL normalization rewrites",
       plain:
-        "See https://checode.dev, https://de.wikipedia.org/wiki/Straße, https://Che.CODES/docs, https://checode.dev:443/docs, http://checode.dev:80/docs, https://checode.dev?q=1, and https://checode.dev#top.",
-      html: '<p>See <a href="https://checode.dev/">https://checode.dev</a>, <a href="https://de.wikipedia.org/wiki/Stra%C3%9Fe">https://de.wikipedia.org/wiki/Straße</a>, <a href="https://checode.dev/docs">https://Che.CODES/docs</a>, <a href="https://checode.dev/docs">https://checode.dev:443/docs</a>, <a href="http://checode.dev/docs">http://checode.dev:80/docs</a>, <a href="https://checode.dev/?q=1">https://checode.dev?q=1</a>, and <a href="https://checode.dev/#top">https://checode.dev#top</a>.</p>',
+        "See https://checode.dev, https://de.wikipedia.org/wiki/Straße, https://CheCode.DEV/docs, https://checode.dev:443/docs, http://checode.dev:80/docs, https://checode.dev?q=1, and https://checode.dev#top.",
+      html: '<p>See <a href="https://checode.dev/">https://checode.dev</a>, <a href="https://de.wikipedia.org/wiki/Stra%C3%9Fe">https://de.wikipedia.org/wiki/Straße</a>, <a href="https://checode.dev/docs">https://CheCode.DEV/docs</a>, <a href="https://checode.dev/docs">https://checode.dev:443/docs</a>, <a href="http://checode.dev/docs">http://checode.dev:80/docs</a>, <a href="https://checode.dev/?q=1">https://checode.dev?q=1</a>, and <a href="https://checode.dev/#top">https://checode.dev#top</a>.</p>',
       expected:
-        "See https://checode.dev, https://de.wikipedia.org/wiki/Straße, https://Che.CODES/docs, https://checode.dev:443/docs, http://checode.dev:80/docs, https://checode.dev?q=1, and https://checode.dev#top.",
+        "See https://checode.dev, https://de.wikipedia.org/wiki/Straße, https://CheCode.DEV/docs, https://checode.dev:443/docs, http://checode.dev:80/docs, https://checode.dev?q=1, and https://checode.dev#top.",
     },
   ])("keeps $case", ({ plain, html, expected }) => {
     expect(restorePastedMarkdownLinks(plain, html)).toBe(expected);

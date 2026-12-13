@@ -9,6 +9,8 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import { type CliShimTarget, renderCliShim } from "./DesktopCliShim.ts";
 
 const directories: Array<string> = [];
+const windows = NodePath.sep === "\\";
+const scriptPath = (...parts: string[]) => NodePath.join(...parts).replaceAll(NodePath.sep, "/");
 afterEach(() => {
   for (const directory of directories.splice(0)) {
     NodeFS.rmSync(directory, { recursive: true, force: true });
@@ -18,7 +20,7 @@ afterEach(() => {
 const tempRoot = () => {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-cli-shim-"));
   directories.push(root);
-  return root;
+  return root.replaceAll(NodePath.sep, "/");
 };
 
 const writeExecutable = (path: string, content: string) => {
@@ -27,15 +29,19 @@ const writeExecutable = (path: string, content: string) => {
 };
 
 const writeShim = (root: string, target: CliShimTarget) => {
-  const shim = NodePath.join(root, "bin", "che");
+  const shim = scriptPath(root, "bin", "che");
   writeExecutable(shim, renderCliShim({ target, shimPath: shim, cheHome: `${root}/home` }));
   return shim;
 };
 
 const run = (shim: string, args: ReadonlyArray<string>, env: NodeJS.ProcessEnv = {}) =>
-  NodeChildProcess.spawnSync(shim, args, {
+  NodeChildProcess.spawnSync(windows ? "sh" : shim, windows ? [shim, ...args] : args, {
     encoding: "utf8",
-    env: { PATH: process.env.PATH, ...env },
+    env: {
+      PATH: process.env.PATH,
+      ...(windows ? { TMPDIR: NodeOS.tmpdir().replaceAll("\\", "/") } : {}),
+      ...env,
+    },
   });
 
 const REPORTER =
@@ -43,9 +49,9 @@ const REPORTER =
 
 const fakeAppImage = (canMount = true, app = REPORTER) => {
   const root = tempRoot();
-  const image = NodePath.join(root, "image");
+  const image = scriptPath(root, "image");
   writeExecutable(NodePath.join(image, "checode"), app);
-  const appImage = NodePath.join(root, "CheCode.AppImage");
+  const appImage = scriptPath(root, "CheCode.AppImage");
   writeExecutable(
     appImage,
     [
@@ -144,18 +150,22 @@ describe("renderCliShim", () => {
     writeExecutable(NodePath.join(root, "app"), REPORTER);
     const shim = writeShim(root, {
       kind: "direct",
-      executable: NodePath.join(root, "app"),
+      executable: scriptPath(root, "app"),
       entry: "/bin.mjs",
     });
     expect(run(shim, []).stdout).toContain(`home=${root}/home`);
     expect(run(shim, [], { CHECODE_HOME: "/elsewhere" }).stdout).toContain("home=/elsewhere");
-    const relative = NodeChildProcess.spawnSync("./bin/che", [], { cwd: root, encoding: "utf8" });
+    const relative = NodeChildProcess.spawnSync(
+      windows ? "sh" : "./bin/che",
+      windows ? ["./bin/che"] : [],
+      { cwd: root, encoding: "utf8" },
+    );
     expect(relative.stdout).toContain(`cli=${shim}`);
   });
 
   it("runs an installed app's server directly", () => {
     const root = tempRoot();
-    const executable = NodePath.join(root, "opt", "CheCode", "checode");
+    const executable = scriptPath(root, "opt", "CheCode", "checode");
     writeExecutable(executable, REPORTER);
     const shim = writeShim(root, {
       kind: "direct",

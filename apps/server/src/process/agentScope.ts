@@ -20,6 +20,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
+import { windowsKillJob } from "./windowsJob.ts";
 
 const AGENT_SLICE = "app-checode-agents.slice";
 // Owns every agent slice and competes with the server's unit or scope under app.slice.
@@ -100,8 +101,36 @@ const CLEAR_FAILED_INTERVAL = "1 second";
 const CLEAR_FAILED_ATTEMPTS = 120;
 const MAX_TRACKED_THREADS = 500;
 
+const unitName = (name: string, suffix: string) =>
+  `checode-${name}-${NodeCrypto.randomUUID()}.${suffix}`;
+
+// A job is created only once the agent runs, so a unit that is never held costs nothing.
+function makeWindows(): AgentScopeShape {
+  const endJobByUnit = new Map<string, () => void>();
+  return {
+    ...AgentScope.defaultValue(),
+    wrap: ({ command, args, name, survivesRestart }) =>
+      Effect.sync(() =>
+        survivesRestart ? { command, args } : { command, args, unit: unitName(name, "job") },
+      ),
+    hold: (unit, pid) =>
+      Effect.sync(() => {
+        if (endJobByUnit.has(unit)) return;
+        const endJob = windowsKillJob(pid);
+        if (endJob !== undefined) endJobByUnit.set(unit, endJob);
+      }),
+    stop: (unit) =>
+      Effect.sync(() => {
+        const endJob = endJobByUnit.get(unit);
+        endJobByUnit.delete(unit);
+        endJob?.();
+      }),
+  };
+}
+
 export const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
+  if (platform === "win32") return makeWindows();
   if (platform !== "linux") return AgentScope.defaultValue();
 
   const runner = yield* ProcessRunner.ProcessRunner;
@@ -529,6 +558,7 @@ export const make = Effect.gen(function* () {
     }),
     oomKilled,
     stop,
+    hold: () => Effect.void,
     kill,
     controlGroups,
     clear,

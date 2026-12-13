@@ -1,8 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import {
-  makeQueuedRunEditStore,
-  makeQueuedRunsAtom,
-} from "@cheche/client-runtime/queued-run-edit";
+import { makeQueuedRunEditStore, makeQueuedRunsAtom } from "@cheche/client-runtime/queued-run-edit";
 import { resumeThread } from "@cheche/client-runtime/state/resume-thread";
 import { runAtomCommand } from "@cheche/client-runtime/state/runtime";
 import { threadRuntimeIsActive } from "@cheche/client-runtime/state/shell";
@@ -145,6 +142,13 @@ export function removeQueuedRun(ref: ThreadRef, runId: RunId) {
   return runAtomCommand(appAtomRegistry, threadEnvironment.cancelQueuedRun, {
     environmentId: ref.environmentId,
     input: { threadId: ref.threadId, runId },
+  });
+}
+
+export function reorderQueuedRun(ref: ThreadRef, runId: RunId, beforeRunId: RunId | null) {
+  return runAtomCommand(appAtomRegistry, threadEnvironment.reorderQueuedRun, {
+    environmentId: ref.environmentId,
+    input: { threadId: ref.threadId, runId, beforeRunId },
   });
 }
 

@@ -4,25 +4,36 @@ import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
-const leases = new Map<string, { semaphore: Semaphore.Semaphore; users: number }>();
-
-export const withWorkspaceLease = <A, E, R>(
-  cwd: string,
-  effect: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> =>
-  Effect.suspend(() => {
-    const lease = leases.get(cwd) ?? { semaphore: Semaphore.makeUnsafe(1), users: 0 };
-    leases.set(cwd, lease);
-    lease.users++;
-    return lease.semaphore.withPermit(effect).pipe(
-      Effect.ensuring(
+/** One independent lock per live key. Waiters count as users until they leave
+ * the queue, including on interruption. Shared readers take one permit each,
+ * while the default exclusive lease takes all of them. */
+export function makeKeyedLease() {
+  const capacity = Number.MAX_SAFE_INTEGER;
+  const leases = new Map<string, { semaphore: Semaphore.Semaphore; users: number }>();
+  return <A, E, R>(
+    key: string,
+    effect: Effect.Effect<A, E, R>,
+    access: "exclusive" | "shared" = "exclusive",
+  ): Effect.Effect<A, E, R> =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        let lease = leases.get(key);
+        if (lease === undefined) {
+          lease = { semaphore: Semaphore.makeUnsafe(capacity), users: 0 };
+          leases.set(key, lease);
+        }
+        lease.users++;
+        return lease;
+      }),
+      (lease) => lease.semaphore.withPermits(access === "shared" ? 1 : capacity)(effect),
+      (lease) =>
         Effect.sync(() => {
-          lease.users--;
-          if (lease.users === 0) leases.delete(cwd);
+          if (--lease.users === 0) leases.delete(key);
         }),
-      ),
     );
-  });
+}
+
+export const withWorkspaceLease = makeKeyedLease();
 
 // A restore rewrites files under its directory, so it must exclude provider
 // startup in any overlapping workspace: symlink aliases, parents, and children.

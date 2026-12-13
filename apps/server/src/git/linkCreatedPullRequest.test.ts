@@ -136,14 +136,14 @@ describe("linkCreatedPullRequest", () => {
 
       expect(
         (yield* Ref.get(commands)).map((command) => "repository" in command && command.repository),
-      ).toEqual(["Oliver649453661/checode", "platform/tracked"]);
+      ).toEqual(["oliver649453661/checode", "platform/tracked"]);
       expect((yield* Ref.get(commands)).slice(0, 1)).toEqual([
         {
           type: "thread.pull-request.link",
           commandId: "server:pr-created-link:test",
           threadId: THREAD_ID,
           host: "github.com",
-          repository: "Oliver649453661/checode",
+          repository: "oliver649453661/checode",
           number: 42,
           url: "https://github.com/Oliver649453661/checode/pull/42",
           source: "created",

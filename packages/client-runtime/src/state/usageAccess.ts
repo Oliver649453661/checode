@@ -77,12 +77,11 @@ export function usageAccessReadsLabel(driver: string, resolve: M = mFallback): s
   switch (driver) {
     case "claudeAgent":
     case "grok":
-    case "antigravity":
       return resolve(msg("Session history and sign-in"));
     case "opencode":
       return resolve(msg("Usage database and Go key"));
     case "antigravity":
-      return resolve(msg("Conversation history and account quota"));
+      return resolve(msg("Conversation history, sign-in and account quota"));
     case "fx":
     case "kiro":
       return resolve(msg("Account quota reported by the CLI"));

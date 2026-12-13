@@ -243,7 +243,19 @@ export const materializePiCheMcpExtension = Effect.fn("materializePiCheMcpExtens
         const stagingDir = yield* fs.makeTempDirectoryScoped({ directory: cacheDir });
         const staging = `${stagingDir.replace(/\\/g, "/")}/${PI_Che_MCP_EXTENSION_FILENAME}`;
         yield* fs.writeFileString(staging, PI_Che_MCP_EXTENSION_SOURCE);
-        yield* fs.rename(staging, dest).pipe(Effect.retry({ times: 3 }));
+        yield* fs.rename(staging, dest).pipe(
+          Effect.catch((error) =>
+            // Another launch may have won the rename while a Windows reader holds the file.
+            // Accept only the exact extension we were going to publish.
+            fs.readFileString(dest).pipe(
+              Effect.orElseSucceed(() => ""),
+              Effect.flatMap((current) =>
+                current === PI_Che_MCP_EXTENSION_SOURCE ? Effect.void : Effect.fail(error),
+              ),
+            ),
+          ),
+          Effect.retry({ times: 3 }),
+        );
       }),
     );
   }

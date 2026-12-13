@@ -15,3 +15,10 @@ export function scheduledTaskWorktreeBaseRef(
   }
   return "main";
 }
+
+/** Example for the machine running a timed task, which may differ from this client. */
+export function scheduledTaskGateExample(os: string | undefined): string {
+  return os === "windows"
+    ? "git status --porcelain | findstr ."
+    : 'test -n "$(git status --porcelain)"';
+}

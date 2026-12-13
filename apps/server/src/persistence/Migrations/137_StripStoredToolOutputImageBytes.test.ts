@@ -36,7 +36,7 @@ layer("137_StripStoredToolOutputImageBytes", (it) => {
   it.effect("strips every stored image across pages inserted out of id order", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      yield* runMigrations({ toMigrationInclusive: 132 });
+      yield* runMigrations({ toMigrationInclusive: 136 });
       // More than one 200-row page, with ids descending so rowid order is the reverse of id order.
       const count = 450;
       for (let index = count; index > 0; index -= 1) {
@@ -51,13 +51,29 @@ layer("137_StripStoredToolOutputImageBytes", (it) => {
         `;
       }
 
-      yield* runMigrations({ toMigrationInclusive: 133 });
+      // A projection rebuilt from the event log must not bring the unserved bytes back.
+      yield* sql`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+          actor_kind, payload_json, metadata_json, application_event_version
+        )
+        SELECT 'event-' || turn_item_id, 'thread', thread_id, ordinal, 'turn-item.updated',
+               updated_at, 'server', payload_json, '{}', 2
+        FROM orchestration_v2_projection_turn_items
+      `;
+      yield* runMigrations({ toMigrationInclusive: 137 });
 
       const [remaining] = yield* sql<{ readonly total: number; readonly withBytes: number }>`
         SELECT COUNT(*) AS total, SUM(instr(payload_json, ${PNG_BASE64}) > 0) AS withBytes
         FROM orchestration_v2_projection_turn_items
       `;
       assert.deepStrictEqual(remaining, { total: count, withBytes: 0 });
+      const [events] = yield* sql`
+        SELECT COUNT(*) AS total, SUM(instr(payload_json, ${PNG_BASE64}) > 0) AS withBytes,
+               SUM(json_extract(payload_json, '$.input.file_path') = '/tmp/shot.png') AS kept
+        FROM orchestration_events WHERE event_type = 'turn-item.updated'
+      `;
+      assert.deepStrictEqual(events, { total: count, withBytes: 0, kept: count });
     }),
   );
 });

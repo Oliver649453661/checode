@@ -25,6 +25,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
 import * as DesktopSavedEnvironments from "../settings/DesktopSavedEnvironments.ts";
@@ -228,7 +229,8 @@ const writeDocument = Effect.fn("desktop.connectionCatalogStore.writeDocument")(
   readonly suffix: string;
 }): Effect.fn.Return<void, DesktopConnectionCatalogStoreWriteError> {
   const directory = input.path.dirname(input.catalogPath);
-  const tempPath = `${input.catalogPath}.${process.pid}.${input.suffix}.tmp`;
+  // A recovery backup already has a digest in its name. Keep the sibling staging path short.
+  const tempPath = input.path.join(directory, `.catalog-${process.pid}-${input.suffix}.tmp`);
   yield* input.fileSystem.makeDirectory(directory, { recursive: true }).pipe(
     Effect.mapError(
       (cause) =>
@@ -450,6 +452,7 @@ export const make = Effect.gen(function* () {
   // good. Read it as empty so the user can reconnect, but keep a copy first: the catalog stays
   // in place until the next save replaces it, and the content-derived name keeps repeated and
   // concurrent reads to one backup.
+  const backupLock = yield* Semaphore.make(1);
   const preserveUndecryptableCatalog = Effect.fn(
     "desktop.connectionCatalogStore.preserveUndecryptableCatalog",
   )(function* (
@@ -493,6 +496,7 @@ export const make = Effect.gen(function* () {
         Effect.catchTags({
           ElectronSafeStorageDecryptError: (error) =>
             preserveUndecryptableCatalog(snapshot.raw, encryptedCatalog, error).pipe(
+              backupLock.withPermits(1),
               Effect.as(Option.none<string>()),
             ),
         }),

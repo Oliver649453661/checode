@@ -6,6 +6,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 const execute = vi.hoisted(() => vi.fn());
 const startEffects = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", () => ({ execFile: execute }));
+vi.mock(import("node:fs/promises"), async (load) => {
+  const fs = await load();
+  return { ...fs, writeFile: vi.fn(fs.writeFile) };
+});
 vi.mock("./NativeCaptureFeedback.ts", () => ({ startNativeCaptureFeedback: startEffects }));
 vi.mock("electron", () => ({
   nativeImage: {
@@ -67,8 +71,16 @@ afterEach(async () => {
   await NodeFSP.rm(directory, { recursive: true, force: true });
 });
 it("installs offline at a stable executable path and probes only capabilities", async () => {
+  const write = vi.mocked(NodeFSP.writeFile).mockClear();
   await setup.perform("install-hyprland-helper");
-  expect((await NodeFSP.stat(hyprlandCaptureExecutable(paths))).mode & 0o777).toBe(0o755);
+  // NTFS cannot report POSIX execute bits. Check the actual mode requested at creation there.
+  expect(write).toHaveBeenCalledWith(expect.any(String), expect.any(Buffer), {
+    mode: 0o755,
+    flag: "wx",
+  });
+  if (NodePath.sep === "/") {
+    expect((await NodeFSP.stat(hyprlandCaptureExecutable(paths))).mode & 0o777).toBe(0o755);
+  }
   expect(await setup.state()).toMatchObject({ status: "ready", feedbackAvailable: true });
   expect(execute.mock.calls.map(([file, args]) => [file, args])).toEqual([
     [hyprlandCaptureExecutable(paths), ["check"]],

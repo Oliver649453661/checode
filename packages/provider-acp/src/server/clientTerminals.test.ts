@@ -77,7 +77,7 @@ describe("AcpClientTerminals", () => {
           command: process.execPath,
           args: [
             "-e",
-            "const env = process.env; process.stdout.write([env.Che_ACP_MCP_AUTHORIZATION ?? '', env.che_Acp_Mcp_Endpoint ?? '', env.CHECODE_THREAD_ID ?? '', env.Che_TEST_INHERITED, ...Object.keys(env).filter((name) => name.toUpperCase() === 'Che_TEST_OVERRIDE').map((name) => name + '=' + env[name])].join('|'))",
+            "const env = process.env; process.stdout.write([env.Che_ACP_MCP_AUTHORIZATION ?? '', env.che_Acp_Mcp_Endpoint ?? '', env.CHECODE_THREAD_ID ?? '', env.Che_TEST_INHERITED, ...Object.keys(env).filter((name) => name.toUpperCase() === 'CHE_TEST_OVERRIDE').map((name) => name + '=' + env[name])].join('|'))",
           ],
           ...(sessionId === "unknown"
             ? {}
@@ -86,6 +86,9 @@ describe("AcpClientTerminals", () => {
                   { name: "Che_TEST_OVERRIDE", value: "first" },
                   { name: "che_Test_Override", value: "second" },
                   { name: "Che_TEST_OVERRIDE", value: "request" },
+                  { name: "checode_THREAD_ID", value: "not-this-thread" },
+                  { name: "CHE_ACP_MCP_AUTHORIZATION", value: "other-token" },
+                  { name: "che_acp_mcp_ENDPOINT", value: "other-endpoint" },
                 ],
               }),
         });

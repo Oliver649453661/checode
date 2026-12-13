@@ -12,6 +12,9 @@ const { registry, phaseAtom, configAtom, runAttachmentUploadCycle } = vi.hoisted
 }));
 
 vi.mock("app-cheuikit", () => ({ CheUIKit: vi.fn() }));
+vi.mock("./preferences.ts", () => ({
+  readPreferences: () => ({ resizeImageAttachments: true }),
+}));
 vi.mock("../platform/native.ts", () => ({ randomUUID: () => "id", chePlatform: () => ({}) }));
 vi.mock("../ui/uikit.ts", () => ({ showAlert: async () => {} }));
 vi.mock("../i18n/messages.ts", () => ({ m: String }));

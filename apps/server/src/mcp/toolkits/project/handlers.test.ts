@@ -22,6 +22,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 
 import * as DocumentText from "../../../provider/DocumentText.ts";
@@ -62,6 +63,10 @@ const clientLaunchHarness = (input: {
   readonly refusedByCeiling?: true;
   /** A thread making the call, instead of a client. */
   readonly callerThread?: OrchestrationV2ThreadShell;
+  readonly completion?: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "waitForThread" | "dispatch"
+  >;
 }) => {
   const projectId = ProjectId.make("project:client-target");
   const modelSelection = {
@@ -127,6 +132,7 @@ const clientLaunchHarness = (input: {
       capabilities: new Set(["orchestration" as const]),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
+      ...input.completion,
       // A thread exists once a launch started it.
       getThreadShell: (threadId) => {
         if (threadId === input.callerThread?.id) return Effect.succeed(input.callerThread);
@@ -173,7 +179,16 @@ const clientLaunchHarness = (input: {
               title: launch.title,
               modelSelection: launch.modelSelection,
             },
-            runs: [],
+            runs:
+              input.completion && launch.initialMessage
+                ? [
+                    {
+                      id: "run:launch",
+                      userMessageId: launch.initialMessage.messageId,
+                      status: "running",
+                    },
+                  ]
+                : [],
           },
           resumed: false,
         } as unknown as ThreadLaunch.ThreadLaunchResult);
@@ -439,6 +454,95 @@ it.effect("a worker launched by a thread starts with that thread's tool override
 
     expect(launched[0]?.toolOverrides).toEqual(toolOverrides);
   }),
+);
+
+it.effect(
+  "notifies the caller only after delegated work and reuses the notice identity on retries",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const waited = yield* Queue.unbounded<ThreadManagement.ThreadManagementWaitInput>();
+      const releases = yield* Queue.unbounded<void>();
+      type Command = Parameters<ThreadManagement.ThreadManagementService["Service"]["dispatch"]>[0];
+      const notifications = yield* Queue.unbounded<Command>();
+      const callerId = ThreadId.make("thread:launcher");
+      const { projectId, modelSelection, dependencies } = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched,
+        callerThread: {
+          id: callerId,
+          projectId: ProjectId.make("project:client-target"),
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus",
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          activeRunId: "run:bot",
+          archivedAt: null,
+          deletedAt: null,
+        } as unknown as OrchestrationV2ThreadShell,
+        completion: {
+          waitForThread: (input) =>
+            Effect.gen(function* () {
+              yield* Queue.offer(waited, input);
+              yield* Queue.take(releases);
+              return {
+                threadId: input.threadId,
+                timedOut: false,
+                run: { status: "completed" } as never,
+                resultRun: { status: "failed" } as never,
+              };
+            }),
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              if (command.type === "message.dispatch") yield* Queue.offer(notifications, command);
+              return {} as never;
+            }),
+        },
+      });
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+      const launch = (notifyOnCompletion: boolean, clientRequestId: string) =>
+        toolkit
+          .handle("che_thread_launch", {
+            title: "Worker",
+            message: "Review the change",
+            modelSelection,
+            projectId,
+            notifyOnCompletion,
+            clientRequestId,
+          })
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+      yield* launch(false, "no-notice");
+      expect(yield* Queue.size(waited)).toBe(0);
+      const sent: Command[] = [];
+      for (let n = 0; n < 2; n++) {
+        yield* launch(true, "notice");
+        expect(yield* Queue.take(waited)).toMatchObject({
+          projectId,
+          threadId: launched[1]!.threadId,
+          runId: "run:launch",
+          untilDelegatedWorkSettled: true,
+        });
+        expect(yield* Queue.size(notifications)).toBe(0);
+        yield* Queue.offer(releases, undefined);
+        sent.push(yield* Queue.take(notifications));
+      }
+      expect(sent[0]).toMatchObject({
+        type: "message.dispatch",
+        threadId: callerId,
+        dispatchMode: { type: "queue_after_active" },
+        notification: { outcome: "failed" },
+      });
+      expect(sent[1]).toEqual(sent[0]);
+    }),
 );
 
 it.effect("a launch with a model its provider does not advertise creates no thread", () =>

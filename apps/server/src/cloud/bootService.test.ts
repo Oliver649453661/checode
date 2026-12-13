@@ -1,6 +1,6 @@
 import { DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@cheche/contracts";
 import * as NodeSqlite from "node:sqlite";
-import * as NodeServices from "@effect/platform-node/NodeServices";
+import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Clock from "effect/Clock";
@@ -358,7 +358,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
   };
 });
 
-it.layer(NodeServices.layer)("boot service install", (it) => {
+it.layer(posixFixtureServices)("boot service install", (it) => {
   it.effect(
     "fails before installing files or validating a runtime when lingering needs an administrator",
     () =>
@@ -807,7 +807,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       expect(commands).toEqual([]);
       expect((yield* other.status).otherBaseDir).toBe(baseDir);
 
-      const quoted = yield* makeService(undefined, "1.2.3", path.join(otherHome, 'Che "Data"'));
+      const quoted = yield* makeService(undefined, "1.2.3", path.join(otherHome, "Che 'Data'"));
       commands.length = 0;
       const unloadable = yield* quoted.install().pipe(Effect.flip);
       expect(unloadable._tag).toBe("BootServiceBaseDirUnsupportedError");

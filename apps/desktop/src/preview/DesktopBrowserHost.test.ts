@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Stands in for an Electron debugger.
 import { describe, expect, it } from "@effect/vitest";
 import { DesktopBrowserEvent } from "@cheche/contracts";
+import * as NodePath from "node:path";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -836,7 +837,7 @@ describe("DesktopBrowserHost", () => {
       debuggee.emit("Page.downloadWillBegin", { guid: "guid-1", suggestedFilename: "r.csv" });
       expect(host.placeDownload(makeDebuggee().tab.webContents, item)).toBe(false);
       expect(host.placeDownload(debuggee.tab.webContents, item)).toBe(true);
-      expect(paths).toEqual(["/srv/downloads/guid-1"]);
+      expect(paths).toEqual([NodePath.join("/srv/downloads", "guid-1")]);
       expect(host.placeDownload(debuggee.tab.webContents, item)).toBe(false);
     }),
   );
@@ -867,7 +868,7 @@ describe("DesktopBrowserHost", () => {
             debuggee.tab.webContents,
             item as unknown as Electron.DownloadItem,
             (source, name) => {
-              expect([source, name]).toEqual(["/srv/downloads/human", "r.csv"]);
+              expect([source, name]).toEqual([NodePath.join("/srv/downloads", "human"), "r.csv"]);
               return Deferred.await(copied);
             },
           ),

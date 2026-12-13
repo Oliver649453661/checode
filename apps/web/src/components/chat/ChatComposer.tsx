@@ -161,6 +161,7 @@ import {
   readComposerImageBytes,
   clipboardImageNotReady,
 } from "./composerAttachmentFiles";
+import { readResizeImageAttachments } from "../../hooks/useResizeImageAttachments";
 import { prepareImageForAttachment } from "../../lib/imageCompression";
 import {
   releaseAttachmentUpload,
@@ -278,7 +279,7 @@ import { m as resolveMessage } from "../../i18n/messages";
 import { ArrowRightIcon, BuildingIcon, PlayIcon, ReplyIcon } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { assistantCitationLabel } from "@cheche/shared/assistantCitations";
-import { assistantCitationNavigation } from "../../lib/assistantCitationNavigation";
+import { openAssistantCitation } from "../../lib/assistantCitationNavigation";
 import { Button } from "../ui/button";
 import { closeOpenPopups } from "../ui/open-popups";
 import { Spinner } from "../ui/spinner";
@@ -1502,8 +1503,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const addComposerImagesToDraft = (images: ComposerImageAttachment[]) =>
     addComposerDraftImages(attachmentDraftTarget, images);
 
-  const addComposerFilesToDraft = (files: ComposerFileAttachment[]) =>
+  const addComposerFilesToDraft = (
+    files: ComposerFileAttachment[],
+    options?: { readonly allowDuplicates?: boolean },
+  ) =>
     addComposerDraftFiles(attachmentDraftTarget, files, {
+      ...options,
       appendReference: questionAttachmentTarget === null,
     });
 
@@ -1616,10 +1621,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const copyComposerSnapshotStable = useStableCallback(copyComposerSnapshot);
   const saveComposerImageEdit = async (imageId: string, file: File) => {
     if (questionAttachmentTarget && activePendingIsResponding) return null;
-    const prepared = await prepareImageForAttachment(
-      file,
-      PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-    ).catch(() => null);
+    const prepared = await prepareImageForAttachment(file, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES, {
+      resize: readResizeImageAttachments(),
+    }).catch(() => null);
     if (!prepared?.ok) return null;
     await readComposerImageBytes(prepared.file);
     // The edited bytes replace the old ones under the same id, so its finished upload is stale.
@@ -2236,7 +2240,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     disabled: dictationDisabled,
     terminalOpen,
     modelPickerOpen: isComposerModelPickerOpen,
-    ...(backgroundThread ? { targetRef: composerFormRef } : {}),
+    // The chord is heard on the main window, so a pop-out's composer takes it only with focus.
+    ...(backgroundThread || ownerWindow !== window ? { targetRef: composerFormRef } : {}),
   });
 
   const resolveActiveComposerTrigger = (): {
@@ -3042,7 +3047,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 const source = readThreadShell(
                   scopeThreadRef(citation.environmentId, citation.threadId),
                 );
-                void navigate(assistantCitationNavigation(citation, source));
+                openAssistantCitation(navigate, citation, source);
               }}
             >
               {assistantCitationLabel(replyTo.citation)}
@@ -3381,6 +3386,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     });
 
   const addComposerAttachmentsAndFocus = (files: File[]) => {
+    if (files.length === 0) return;
+    // The native picker may blur and collapse the mobile composer. Open it
+    // while this draft still owns the gesture so the new attachment is visible.
+    if (isComposerCollapsedMobile) expandMobileComposer();
+
     const draftKey = attachmentTargetKeyRef.current;
     // Inserting a chip refocuses the editor after the draft renders. Intake can finish after a
     // switch to another chat; leave that chat's focus alone.
@@ -3769,7 +3779,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
       const composerSurface = composerSurfaceRef.current;
       const composerForm = composerFormRef.current;
-      const activeElement = document.activeElement;
+      const activeElement = ownerWindow.document.activeElement;
       if (isInsideRestingComposerControlScope(activeElement)) {
         return;
       }
@@ -4216,6 +4226,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
     },
   );
+  const stopShortcutLabel = backgroundThread
+    ? null
+    : shortcutLabelForCommand(keybindings, "thread.stop", {
+        context: { composerEmpty: true, turnRunning: true },
+      });
   const composerForm = (
     <form
       ref={composerFormRef}
@@ -4378,6 +4393,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     key={`${environmentId}:${activeThreadId ?? "new"}`}
                     canOperateThread={canOperateThread}
                     canInterrupt={canInterrupt}
+                    stopShortcutLabel={stopShortcutLabel}
                     runId={activeThread?.runtime?.activeRunId ?? null}
                     hasSendableContent={hasMessageToSend}
                     isEditingQueuedMessage={isEditingQueuedMessage}
@@ -4699,6 +4715,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     followUpBehavior={followUpBehavior}
                     canSteer={canSteer}
                     alternateShortcutLabel={alternateSendShortcutLabel}
+                    stopShortcutLabel={stopShortcutLabel}
                     voiceInputActive={voiceInputActive}
                     isSendBusy={isSendBusy}
                     isSendHeld={composerSendHeld}

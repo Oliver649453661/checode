@@ -1,6 +1,7 @@
 import {
   AntigravitySettings,
   CodexSettings,
+  defaultInstanceIdForDriver,
   ProviderDriverKind,
   type ProviderInstallCancelInput,
   type ProviderInstallState,
@@ -223,19 +224,19 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
       : yield* decodeAntigravitySettings(entries[instanceId]?.config ?? {}).pipe(
           Effect.mapError(invalidConfig),
         );
-    if (isCodex && (!("setupMode" in config) || config.setupMode !== "managed")) {
-      return yield* new ProviderSetupError({
-        instanceId,
-        operation,
-        detail: "Choose managed setup to install Codex in CheCode.",
-      });
-    }
     if (managedOnly && config.binaryPath && (!isCodex || config.binaryPath !== "codex")) {
       return yield* new ProviderSetupError({
         instanceId,
         operation,
         detail:
           "This instance uses a custom executable. Clear its binary path to manage installation in CheCode.",
+      });
+    }
+    if (isCodex && (!("setupMode" in config) || config.setupMode !== "managed")) {
+      return yield* new ProviderSetupError({
+        instanceId,
+        operation,
+        detail: "Choose managed setup to install Codex in CheCode.",
       });
     }
     return { installation, driver: instance.driverKind };
@@ -274,6 +275,22 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     }
   });
 
+  // The Antigravity driver can start an update with no Settings client connected. Observe
+  // the shared controller once and ignore later version checks for the same installation.
+  yield* antigravityInstallation.changes.pipe(
+    Stream.filter((state) => state.operationId !== null && state.phase === "succeeded"),
+    Stream.changesWith((previous, next) => previous.operationId === next.operationId),
+    Stream.runForEach((state) =>
+      syncManagedDriverAdvisories(ANTIGRAVITY, state).pipe(
+        Effect.andThen(
+          refreshManagedDriverInstances(defaultInstanceIdForDriver(ANTIGRAVITY), ANTIGRAVITY),
+        ),
+        Effect.ignore({ log: true }),
+      ),
+    ),
+    Effect.forkIn(scope, { startImmediately: true }),
+  );
+
   const startInternal = Effect.fn("ProviderInstallation.startInternal")(function* (
     input: ProviderSetupInput,
     options?: { readonly skipPostRefresh?: boolean },
@@ -281,7 +298,12 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     const { installation, driver } = yield* requireInstance(input.instanceId, "install", true);
     const started = yield* installation.start.pipe(Effect.mapError(failure(input.instanceId)));
     const opId = started.operationId;
-    if (!options?.skipPostRefresh && opId !== null && !watchedOperations.has(opId)) {
+    if (
+      driver !== ANTIGRAVITY &&
+      !options?.skipPostRefresh &&
+      opId !== null &&
+      !watchedOperations.has(opId)
+    ) {
       watchedOperations.add(opId);
       yield* installation.changes.pipe(
         Stream.filter(
@@ -442,6 +464,13 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
         Option.isSome(result) ? Effect.succeed(result.value) : installation.state,
       ),
     );
+    if (settled.operationId !== opId) {
+      return yield* new ProviderSetupError({
+        instanceId,
+        operation: "install",
+        detail: "Installation changed while waiting for it to finish. Refresh and try again.",
+      });
+    }
     yield* syncManagedDriverAdvisories(driver, settled);
     return settled;
   });

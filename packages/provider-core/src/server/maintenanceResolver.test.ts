@@ -105,7 +105,8 @@ function writeExecutable(path: string) {
 function linkIntoPackage(tempDir: string, name: string, packageSegments: ReadonlyArray<string>) {
   const target = NodePath.join(tempDir, ...packageSegments, "bin", `${name}.js`);
   writeExecutable(target);
-  const link = NodePath.join(tempDir, "bin", name);
+  // Windows command lookup applies PATHEXT even to an explicit path.
+  const link = NodePath.join(tempDir, "bin", NodePath.sep === "\\" ? `${name}.cmd` : name);
   NodeFS.mkdirSync(NodePath.dirname(link), { recursive: true });
   NodeFS.symlinkSync(target, link);
   return link;
@@ -458,6 +459,7 @@ it.layer(
         ]);
         // A version manager's Node, which only the provider's settings put on PATH.
         const providerEnv = { PATH: NodePath.join(tempDir, "bin") };
+        const prefix = tempDir.replaceAll("\\", "/");
 
         const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
           packageToolUpdate,
@@ -474,13 +476,13 @@ it.layer(
           lookupLatestVersion: expect.anything(),
           latestVersionCacheKey: expect.any(String),
           update: {
-            command: `npm install -g --prefix ${tempDir} --allow-scripts=@example/package-tool @example/package-tool@latest`,
+            command: `npm install -g --prefix ${prefix} --allow-scripts=@example/package-tool @example/package-tool@latest`,
             executable: "npm",
             args: [
               "install",
               "-g",
               "--prefix",
-              tempDir,
+              prefix,
               "--allow-scripts=@example/package-tool",
               "@example/package-tool@latest",
             ],

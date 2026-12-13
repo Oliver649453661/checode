@@ -6,7 +6,7 @@ import type * as NodeWorkerThreads from "node:worker_threads";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
@@ -60,12 +60,13 @@ it.effect("upgrades an existing database on a read-write worker connection", () 
         SqlitePersistence.layerFromPath(dbPath).pipe(Layer.provide(NodeServices.layer)),
       ),
     );
-    assert.deepInclude(workerData.slice(startedBefore), {
+    expect(workerData.slice(startedBefore)).toContainEqual({
       filename: dbPath,
       readOnly: false,
       requireWal: false,
       allowExtension: false,
       prepareCacheSize: 200,
+      received: expect.any(Int32Array),
     });
   }).pipe(
     Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true }))),

@@ -6,6 +6,8 @@ Use a separate thread for each task. Choose **New worktree** when a task needs i
 
 In **Settings → Labs**, **Thread groups** groups related threads across projects and connected machines. **Thread pop-out windows** opens a separate desktop window for a thread. Both controls start disabled. The subagents panel shows children, pending requests and links back to the parent.
 
+Open a thread in a separate window to work with its files, diffs and terminal there. For a new worktree, CheCode waits until the checkout is ready. If setup fails, retry it before sending a message. The thread keeps that requirement across server restarts.
+
 Set **Default worktree host** to preselect a machine with one matching repository checkout for new worktrees. The draft shows the selected machine before you send. An existing worktree or a branch-specific action retains its original target.
 
 To use a private Telegram conversation with a thread, see [Telegram bots](telegram-bots.md).

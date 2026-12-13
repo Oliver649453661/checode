@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect } from "react";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { finishCustomSnooze, useCustomSnoozeRequest } from "./customSnoozeDialogStore";
+import { DialogWindow } from "./DialogWindow";
 import { mcpAppDialogRequestAtom } from "./mcp/useInAnotherAppDialogStore";
 
 const LazyCustomSnoozeDialog = lazy(() =>
@@ -25,9 +26,11 @@ export function CustomSnoozeDialogHost() {
   useEffect(() => () => finishCustomSnooze(null), []);
   if (!request) return null;
   return (
-    <Suspense fallback={null}>
-      <LazyCustomSnoozeDialog />
-    </Suspense>
+    <DialogWindow onWindowClosed={() => finishCustomSnooze(null)}>
+      <Suspense fallback={null}>
+        <LazyCustomSnoozeDialog />
+      </Suspense>
+    </DialogWindow>
   );
 }
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as NodePath from "@effect/platform-node/NodePath";
+import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -386,7 +387,7 @@ it.effect.each([
             );
           },
         }),
-        Effect.provide(NodeServices.layer),
+        Effect.provide(posixFixtureServices),
       );
     expect(result.EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS).toBe(expected);
   }),
@@ -405,7 +406,7 @@ it.effect("keeps local Android and iOS available without ffmpeg", () =>
       ["cmdline-tools/latest/bin", "avdmanager"],
     ]) {
       yield* fs.makeDirectory(`${baseDir}/sdk/${directory}`, { recursive: true });
-      yield* fs.writeFileString(`${baseDir}/sdk/${directory}/${tool}`, "");
+      yield* fs.writeFileString(`${baseDir}/sdk/${directory}/${tool}`, "", { mode: 0o755 });
     }
     const onTestHost = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       effect.pipe(
@@ -439,7 +440,7 @@ it.effect("keeps local Android and iOS available without ffmpeg", () =>
       platform: "ios",
       available: true,
     });
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  }).pipe(Effect.scoped, Effect.provide(posixFixtureServices)),
 );
 
 it.effect(

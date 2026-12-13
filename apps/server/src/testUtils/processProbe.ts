@@ -11,17 +11,28 @@ export const makeProcessProbe = Effect.gen(function* () {
   const server = NodeNet.createServer((socket) => {
     sockets.add(socket);
     let output = "";
+    let reported = false;
     socket.on("data", (chunk) => {
       output += chunk.toString();
       if (output.includes("\n")) {
         const pid = Number(output.trim());
         if (Number.isSafeInteger(pid) && pid > 0) {
+          reported = true;
           Deferred.doneUnsafe(started, Effect.succeed(pid));
         }
       }
     });
+    socket.on("error", (error: NodeJS.ErrnoException) => {
+      // Windows terminates the fixture abruptly on cancellation, resetting its loopback socket.
+      // Only count this as an exit after the fixture has identified itself.
+      if (reported && error.code === "ECONNRESET") return;
+      Deferred.doneUnsafe(started, Effect.die(error));
+      Deferred.doneUnsafe(exited, Effect.die(error));
+    });
     socket.on("close", () => {
       sockets.delete(socket);
+      if (!reported)
+        Deferred.doneUnsafe(started, Effect.die("Fixture closed before reporting its PID"));
       Deferred.doneUnsafe(exited, Effect.void);
     });
   });

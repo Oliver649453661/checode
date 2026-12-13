@@ -8,6 +8,7 @@ import {
   threadHandoffClosesComposer,
 } from "@cheche/client-runtime/state/peerLinks";
 import { errorDisplayMessage } from "@cheche/client-runtime/errors";
+import { scopedThreadKey } from "@cheche/client-runtime/environment";
 import { resolveProjectDisplayTitle } from "@cheche/client-runtime/state/project-grouping";
 import {
   executeAtomQuery,
@@ -83,6 +84,7 @@ import {
 } from "../../state/server.ts";
 import { shellEnvironment } from "../../state/shell.ts";
 import { resumeThreadRun, stopThread, useThreadRunControls } from "../../state/threadRun.ts";
+import { type PendingThreadMessage, threadPendingMessageAtom } from "../../state/threadOutbox.ts";
 import {
   composerSettingsAtom,
   environmentProjects,
@@ -274,6 +276,33 @@ const sameIds = (left: ReadonlyArray<string>, right: ReadonlyArray<string>) =>
   (left.length === right.length && left.every((id, index) => id === right[index]));
 
 const NO_EXPANDED_ROWS: ReadonlyArray<string> = [];
+
+/** A new thread's first message as its feed row, until the server lists the real one. */
+function pendingMessageEntry(
+  pending: PendingThreadMessage,
+): Extract<ThreadFeedEntry, { type: "message" }> {
+  return {
+    type: "message",
+    id: `pending-message:${pending.messageId}`,
+    createdAt: pending.createdAt,
+    message: {
+      id: pending.messageId,
+      role: "user",
+      // Local files can't render as server attachments yet; an attachment-only chat names them.
+      text:
+        pending.text.trim().length > 0
+          ? pending.text
+          : pending.attachments.map((attachment) => attachment.name).join(", "),
+      attachments: [],
+      runId: null,
+      streaming: false,
+      visibility: "local",
+      sourceThreadId: pending.threadId,
+      createdAt: pending.createdAt,
+      updatedAt: pending.createdAt,
+    },
+  };
+}
 
 function expandedIdsForEntry(
   entry: ThreadFeedEntry,
@@ -1055,6 +1084,11 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
       };
     }, [projection]);
 
+  const pendingMessage = useAtomValue(threadPendingMessageAtom(scopedThreadKey(threadRef)));
+  const pendingEntry = useMemo(
+    () => (pendingMessage === null ? null : pendingMessageEntry(pendingMessage)),
+    [pendingMessage],
+  );
   const userMessages = useMemo(
     () =>
       items.flatMap((row) =>
@@ -1201,6 +1235,18 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
         data: { setup: worktreeSetupProps, chipCarried: setupFoldRowId !== undefined },
       });
     }
+    if (pendingEntry !== null && presented.length === 0) {
+      listed.unshift({
+        type: "user-message",
+        key: pendingEntry.id,
+        data: {
+          entry: pendingEntry,
+          expandedRowIds: NO_EXPANDED_ROWS,
+          showAssistantMeta: false,
+          compactionActive: false,
+        },
+      });
+    }
     if (hasMoreHistory || historyError !== null) {
       listed.unshift({
         type: "history",
@@ -1300,6 +1346,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
     latestRun,
     locale,
     m,
+    pendingEntry,
     pendingGuestMessages,
     preparingWorktree,
     projection,
@@ -1480,6 +1527,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
           worktreeSetupProps === null &&
           activeWorkStartedAt === null &&
           pendingGuestMessages.length === 0 &&
+          pendingEntry === null &&
           !historyLoading &&
           !hasMoreHistory ? (
             <EmptyThreadPlaceholder left={contentSides.left} right={contentSides.right} />

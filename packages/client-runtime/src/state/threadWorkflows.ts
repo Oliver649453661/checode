@@ -4,7 +4,6 @@ import {
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ProviderCapabilities,
 } from "@cheche/contracts";
-import { copySorted } from "@cheche/shared/Array";
 import { isSlashCommand } from "@cheche/shared/composerTrigger";
 import { mFallback, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
@@ -41,6 +40,7 @@ export interface ThreadQueueWorkflowState {
   readonly activeRun: Run | null;
   readonly queuedRuns: ReadonlyArray<QueuedThreadRun>;
   readonly isHeld: boolean;
+  readonly holdReason?: Run["queueHoldReason"];
   readonly canPromoteToSteer: boolean;
   /** The active run is a compaction, so promoting a queued message stops it instead of steering. */
   readonly promoteSkipsCompaction: boolean;
@@ -74,8 +74,10 @@ export function resolveLatestMergeBackRun(projection: Projection): Run | null {
   return hasNewerActiveRun ? null : latestProviderFinishedRun;
 }
 
-function resolveThreadProviderSession(projection: Projection): ProviderSession | null {
-  const activeRun = resolveActiveThreadRun(projection);
+function resolveThreadProviderSession(
+  projection: Projection,
+  activeRun = resolveActiveThreadRun(projection),
+): ProviderSession | null {
   const providerThreadId = activeRun?.providerThreadId ?? projection.thread.activeProviderThreadId;
   const activeProviderThread =
     providerThreadId === null
@@ -113,16 +115,30 @@ function supportsSteering(turns: OrchestrationV2ProviderCapabilities["turns"]): 
   );
 }
 
+// The composer and queue controls ask the same question of the same immutable items.
+const lastStopQuery = new WeakMap<
+  Projection["turnItems"],
+  {
+    readonly runId: Run["id"];
+    readonly requested: boolean;
+  }
+>();
+
 /** The server rejects a steer into a run that Stop has reached, though the run still reads as running. */
 export function runStopRequested(
   projection: Pick<Projection, "turnItems"> | null | undefined,
   runId: Run["id"] | null | undefined,
 ): boolean {
   if (projection == null || runId == null) return false;
-  return projection.turnItems.some(
+  const { turnItems } = projection;
+  const cached = lastStopQuery.get(turnItems);
+  if (cached?.runId === runId) return cached.requested;
+  const requested = turnItems.some(
     (item) =>
-      item.runId === runId && item.type === "run_interrupt_request" && item.status !== "cancelled",
+      item.type === "run_interrupt_request" && item.runId === runId && item.status !== "cancelled",
   );
+  lastStopQuery.set(turnItems, { runId, requested });
+  return requested;
 }
 
 export function threadCanSteer(
@@ -166,51 +182,105 @@ export function threadSupportsProviderHandoff(projection: Projection | null | un
   );
 }
 
+interface QueueRuns {
+  readonly activeRun: Run | null;
+  readonly heldRun: Run | undefined;
+  readonly queued: ReadonlyArray<Run>;
+}
+
+// The projection replaces its immutable runs array on status, hold and order changes.
+// Share just the small queue summary across the composer, count and queue controls.
+const queueRunsByHistory = new WeakMap<Projection["runs"], QueueRuns>();
+
+function queueRunsFor(runs: Projection["runs"]): QueueRuns {
+  const cached = queueRunsByHistory.get(runs);
+  if (cached !== undefined) return cached;
+
+  let activeRun: Run | null = null;
+  let heldRun: Run | undefined;
+  const queued: Run[] = [];
+  for (const run of runs) {
+    if (run.status === "queued") {
+      queued.push(run);
+      if (run.queueHeld && heldRun === undefined) heldRun = run;
+    } else if (ACTIVE_RUN_STATUSES.has(run.status)) {
+      activeRun = run;
+    }
+  }
+  const summary = { activeRun, heldRun, queued };
+  queueRunsByHistory.set(runs, summary);
+  return summary;
+}
+
+// Message ids are unique. A queued send generally lives at the tail of a long
+// conversation. Keep only requested ids, even if a message hasn't arrived yet.
+function queuedMessagesFor(queued: ReadonlyArray<Run>, messages: Projection["messages"]) {
+  const matches = new Map<Run["userMessageId"], Message | undefined>();
+  for (const run of queued) matches.set(run.userMessageId, undefined);
+  let missing = matches.size;
+  for (let i = messages.length - 1; missing > 0 && i >= 0; i--) {
+    const message = messages[i]!;
+    if (matches.has(message.id)) {
+      matches.set(message.id, message);
+      missing--;
+    }
+  }
+  return matches;
+}
+
+function userQueue(queued: ReadonlyArray<Run>, messages: Projection["messages"]) {
+  const entries: Array<{ run: Run; message: Message | undefined }> = [];
+  // Avoid an index for a single pending send, the most common case.
+  const matches = queued.length > 1 ? queuedMessagesFor(queued, messages) : null;
+  for (const run of queued) {
+    const message =
+      matches === null
+        ? messages.findLast((candidate) => candidate.id === run.userMessageId)
+        : matches.get(run.userMessageId);
+    if (message?.delegatedCompletion === undefined && message?.notification === undefined) {
+      entries.push({ run, message });
+    }
+  }
+  return entries;
+}
+
 export function getUserQueuedThreadRuns(
   projection: Pick<Projection, "runs" | "messages">,
 ): ReadonlyArray<Run> {
-  if (!projection.runs.some((run) => run.status === "queued")) return [];
-
-  const automaticCompletionMessageIds = new Set(
-    projection.messages
-      .filter(
-        (message) =>
-          message.delegatedCompletion !== undefined || message.notification !== undefined,
-      )
-      .map((message) => message.id),
-  );
-  return projection.runs.filter(
-    (run) => run.status === "queued" && !automaticCompletionMessageIds.has(run.userMessageId),
-  );
+  const { queued } = queueRunsFor(projection.runs);
+  if (queued.length === 0) return queued;
+  return userQueue(queued, projection.messages).map(({ run }) => run);
 }
 
 export function deriveThreadQueueWorkflowState(
   projection: Projection,
   resolve: M = mFallback,
 ): ThreadQueueWorkflowState {
-  const activeRun = resolveActiveThreadRun(projection);
-  const session = resolveThreadProviderSession(projection);
+  const { activeRun, heldRun, queued } = queueRunsFor(projection.runs);
+  const session = resolveThreadProviderSession(projection, activeRun);
   const capabilities = session?.capabilities.turns;
   const canSteer = capabilities !== undefined && supportsSteering(capabilities);
-  const activeMessage = projection.messages.find(
-    (message) => message.id === activeRun?.userMessageId,
-  );
+  const activeMessage =
+    activeRun === null
+      ? undefined
+      : projection.messages.findLast((message) => message.id === activeRun.userMessageId);
   const promoteSkipsCompaction =
     activeMessage !== undefined && isCompactionCommandMessage(activeMessage);
   const hasSteerableProviderTurn =
     activeRun?.status === "running" &&
     activeRun.activeAttemptId !== null &&
-    projection.providerTurns.some(
+    projection.providerTurns.findLast(
       (turn) => turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
-    );
+    ) !== undefined;
   const stopRequested = runStopRequested(projection, activeRun?.id) && !promoteSkipsCompaction;
-  const queuedRuns = copySorted(
-    getUserQueuedThreadRuns(projection),
-    (left, right) =>
-      (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal) ||
-      left.ordinal - right.ordinal,
-  ).map((run) => {
-    const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+  const entries = userQueue(queued, projection.messages);
+  if (entries.length > 1)
+    entries.sort(
+      ({ run: left }, { run: right }) =>
+        (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal) ||
+        left.ordinal - right.ordinal,
+    );
+  const queuedRuns = entries.map(({ run, message }) => {
     return {
       run,
       // A queued guest message shows the guest's words; the agent still gets the attributed text.
@@ -226,7 +296,8 @@ export function deriveThreadQueueWorkflowState(
   return {
     activeRun,
     queuedRuns,
-    isHeld: projection.runs.some((run) => run.status === "queued" && run.queueHeld === true),
+    isHeld: heldRun !== undefined,
+    ...(heldRun?.queueHoldReason ? { holdReason: heldRun.queueHoldReason } : {}),
     canSendNow:
       activeRun === null &&
       projection.thread.archivedAt == null &&
@@ -238,6 +309,44 @@ export function deriveThreadQueueWorkflowState(
       (hasSteerableProviderTurn && canSteer),
     promoteSkipsCompaction,
   };
+}
+
+export function queuePauseLabel(reason: Run["queueHoldReason"], resolve: M = mFallback): string {
+  switch (reason) {
+    case "stopped":
+      return resolve(msg("Queue paused after you stopped the turn."));
+    case "restart":
+      return resolve(msg("Queue paused after restart. Check earlier work before resuming."));
+    case "worktree":
+      return resolve(msg("Queue paused. Finish setting up the worktree first."));
+    case "provider_disabled":
+      return resolve(msg("Queue paused. The selected provider is disabled."));
+    case "provider_failed":
+      return resolve(msg("Queue paused because the provider reported an error."));
+    case "usage_limit":
+      return resolve(msg("Queue paused. The provider's usage limit was reached."));
+    case "background_work":
+      return resolve(msg("Queue paused while the previous provider finishes background work."));
+    default:
+      return resolve(msg("Queue paused"));
+  }
+}
+
+/** A move inserts before the destination's successor. Null appends, undefined disables. */
+export function queuedRunMoves(
+  queued: ReadonlyArray<{ readonly run: Pick<Run, "id"> }>,
+  index: number,
+  resolve: M = mFallback,
+) {
+  if (queued.length < 2 || !queued[index]) return [];
+  return [
+    { id: "moveUp", title: resolve(msg("Move up")), beforeRunId: queued[index - 1]?.run.id },
+    {
+      id: "moveDown",
+      title: resolve(msg("Move down")),
+      beforeRunId: queued[index + 1] ? (queued[index + 2]?.run.id ?? null) : undefined,
+    },
+  ] as const;
 }
 
 export function canForkProjectedAssistantItem(input: {

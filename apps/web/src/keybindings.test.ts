@@ -15,6 +15,7 @@ import {
   formatShortcutLabel,
   isRichTextBoldShortcut,
   isSidebarToggleShortcut,
+  isTerminalFindShortcut,
   isTerminalNewShortcut,
   isTerminalSplitShortcut,
   resolveChatShortcutCommand,
@@ -35,6 +36,20 @@ function event(overrides: Partial<ShortcutEventLike> = {}): ShortcutEventLike {
     ...overrides,
   };
 }
+
+describe("terminal find", () => {
+  it("keeps shell Ctrl+F and handles only the terminal shortcut on keydown", () => {
+    const ctrl = event({ key: "f", ctrlKey: true });
+    assert.isFalse(isTerminalFindShortcut(ctrl, "Win32"));
+    const find = { ...ctrl, shiftKey: true };
+    assert.isTrue(isTerminalFindShortcut(find, "Win32"));
+    assert.isTrue(isTerminalFindShortcut(find, "Linux x86_64"));
+    assert.isFalse(isTerminalFindShortcut({ ...find, type: "keyup" }, "Win32"));
+    assert.isFalse(isTerminalFindShortcut({ ...find, altKey: true }, "Win32"));
+    assert.isFalse(isTerminalFindShortcut(find, "MacIntel"));
+    assert.isTrue(isTerminalFindShortcut(event({ key: "f", metaKey: true }), "MacIntel"));
+  });
+});
 
 describe("terminal word navigation", () => {
   it.each(["Win32"])("leaves Ctrl+Arrow to the terminal encoder on %s", (platform) => {

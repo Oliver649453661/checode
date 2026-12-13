@@ -97,6 +97,37 @@ const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 const OPENCODE_SERVER_RESTART_MESSAGE =
   "OpenCode CLI updated. Restart the configured local OpenCode server to use the new version.";
 
+const INSTALLATION_CHANGED = "Provider installation changed. Refresh and try again.";
+
+// A single package manager lock can cover several installations and different executables.
+function sameUpdateTarget(
+  previous: ProviderMaintenanceCapabilities,
+  current: ProviderMaintenanceCapabilities,
+): boolean {
+  if (
+    previous.provider !== current.provider ||
+    previous.installPath !== current.installPath ||
+    previous.packageName !== current.packageName
+  )
+    return false;
+  const before = previous.update;
+  const after = current.update;
+  if (!before || !after) {
+    return (
+      !before &&
+      !after &&
+      previous.managedUpdate !== undefined &&
+      previous.managedUpdate.lockKey === current.managedUpdate?.lockKey
+    );
+  }
+  return (
+    before.lockKey === after.lockKey &&
+    before.executable === after.executable &&
+    before.args.length === after.args.length &&
+    before.args.every((arg, index) => arg === after.args[index])
+  );
+}
+
 const needsOpenCodeServerRestart = (providers: ReadonlyArray<ServerProvider>) =>
   providers.some(
     (provider) =>
@@ -434,14 +465,9 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
     const capabilities = isManagedUpdate
       ? undefined
       : yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(instanceId, provider);
-    const update = capabilities?.update ?? null;
-    if (!isManagedUpdate && !update) {
-      return yield* new ServerProviderUpdateError({
-        provider,
-        reason: "This provider does not support one-click updates.",
-      });
-    }
-
+    const update =
+      capabilities?.update ??
+      (targetVersion === undefined ? capabilities?.managedUpdate : undefined);
     const startedAtRef = yield* Ref.make<string | null>(null);
     const settled = yield* Ref.make(false);
     const setUpdateState = (state: ServerProviderUpdateState | null) =>
@@ -616,7 +642,13 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
         ),
       );
     }
-    const activeUpdate = update!;
+    if (!capabilities || !update) {
+      return yield* new ServerProviderUpdateError({
+        provider,
+        reason: "This provider does not support one-click updates.",
+      });
+    }
+    const lockKey = update.lockKey;
 
     const runProviderUpdate = Effect.fn("ProviderMaintenanceRunner.runProviderUpdate")(
       function* () {
@@ -644,57 +676,73 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               provider,
               { fresh: true },
             );
-            if (!fresh.update || fresh.update.lockKey !== activeUpdate.lockKey) {
+            if (!sameUpdateTarget(capabilities, fresh)) {
               return yield* finish(
                 makeUpdateState({
                   status: "failed",
                   startedAt,
                   finishedAt: yield* nowIso,
-                  message: "Provider installation changed. Refresh and try again.",
+                  message: INSTALLATION_CHANGED,
                 }),
               );
             }
 
-            const manifest = yield* manifestService.current;
-            // Check compatibility against what an unpinned command would install now.
-            const candidateVersion =
-              targetVersion ??
-              (yield* invalidateLatestProviderVersion(fresh).pipe(
-                Effect.andThen(resolveLatestProviderVersion(fresh)),
-                Effect.provideService(HttpClient.HttpClient, httpClient),
-                Effect.provideService(
-                  ProviderLatestVersions.ProviderLatestVersions,
-                  latestVersions,
-                ),
-              ));
-            const advisory = ModelManifest.providerCompatibility(
-              manifest,
-              provider,
-              candidateVersion,
-            );
-            const command =
-              targetVersion !== undefined
-                ? makeTargetedProviderUpdateAction(fresh, targetVersion)
-                : resolveLatestProviderUpdateAction(fresh, candidateVersion);
-            const rejected =
-              targetVersion !== undefined
-                ? !command ||
+            const resolveAction = Effect.fnUntraced(function* (
+              current: ProviderMaintenanceCapabilities,
+            ) {
+              // The release manifest may change while the live version lookup is pending.
+              const version =
+                targetVersion ??
+                (yield* invalidateLatestProviderVersion(current).pipe(
+                  Effect.andThen(resolveLatestProviderVersion(current)),
+                  Effect.provideService(HttpClient.HttpClient, httpClient),
+                  Effect.provideService(
+                    ProviderLatestVersions.ProviderLatestVersions,
+                    latestVersions,
+                  ),
+                ));
+              if (
+                targetVersion === undefined &&
+                (fresh.requireVerifiedLatestVersion || current.requireVerifiedLatestVersion) &&
+                !version?.trim()
+              ) {
+                return yield* new ProviderMaintenanceCommandError({
+                  message:
+                    "Could not verify the latest provider version. Check the network connection and try again.",
+                });
+              }
+              const advisory = ModelManifest.providerCompatibility(
+                yield* manifestService.current,
+                provider,
+                version,
+              );
+              if (targetVersion !== undefined) {
+                const command = makeTargetedProviderUpdateAction(current, targetVersion);
+                if (
+                  !command ||
                   advisory?.recommendedVersion !== targetVersion ||
                   advisory.status !== "supported"
-                : advisory?.status === "broken" || advisory?.status === "unsupported";
-            if (rejected || !command) {
-              return yield* finish(
-                makeUpdateState({
-                  status: "failed",
-                  startedAt,
-                  finishedAt: yield* nowIso,
+                ) {
+                  return yield* new ProviderMaintenanceCommandError({
+                    message:
+                      "This version is no longer recommended or this installer cannot install a specific version. Refresh provider settings.",
+                  });
+                }
+                return { kind: "command", command } as const;
+              }
+              if (advisory?.status === "broken" || advisory?.status === "unsupported") {
+                return yield* new ProviderMaintenanceCommandError({
                   message:
-                    targetVersion !== undefined
-                      ? "This version is no longer recommended or this installer cannot install a specific version. Refresh provider settings."
-                      : "The latest provider version is incompatible with this CheCode release. Review provider settings.",
-                }),
-              );
-            }
+                    "The latest provider version is incompatible with this CheCode release. Review provider settings.",
+                });
+              }
+              const command = resolveLatestProviderUpdateAction(current, version);
+              if (command) return { kind: "command", command } as const;
+              if (current.managedUpdate)
+                return { kind: "managed", managed: current.managedUpdate } as const;
+              return yield* new ProviderMaintenanceCommandError({ message: INSTALLATION_CHANGED });
+            });
+            const action = yield* resolveAction(fresh);
 
             if (targetVersion === undefined) {
               const prior = (yield* providerRegistry.getProviders).find(
@@ -732,43 +780,77 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               }
             }
 
-            const sharingInstances = yield* instancesSharingInstallation(
-              instanceId,
-              provider,
-              activeUpdate.lockKey,
-            );
-            const runGatedCommand = setRunningMessage(`Running ${describeCommand(command)}`).pipe(
-              Effect.andThen(runMaintenanceCommand(command, setRunningMessage)),
-            );
-            let result: ProviderMaintenanceCommandResult;
-            if (onlyIfIdle) {
-              const hasActiveSessions =
-                Option.isSome(sessionManagerOpt) && sessionManagerOpt.value.hasActiveSessions
-                  ? yield* sessionManagerOpt.value.hasActiveSessions(sharingInstances)
-                  : false;
-              if (hasActiveSessions) {
-                yield* Ref.set(settled, true);
-                const providers = yield* setUpdateState(null);
-                return { providers };
-              }
-              const attempted = installationGate.tryUpdate
-                ? yield* installationGate.tryUpdate(sharingInstances, runGatedCommand)
-                : Option.some(yield* installationGate.update(sharingInstances, runGatedCommand));
-              if (Option.isNone(attempted)) {
-                yield* Ref.set(settled, true);
-                const providers = yield* setUpdateState(null);
-                return { providers };
-              }
-              result = attempted.value;
+            let result: ProviderMaintenanceCommandResult | undefined;
+            if (action.kind === "managed") {
+              // These installers publish beside the active runtime. Existing sessions retain it.
+              yield* setRunningMessage("Installing the latest version");
+              yield* action.managed.run(setRunningMessage);
             } else {
-              yield* setRunningMessage("Waiting for running provider work to finish.");
-              result = yield* installationGate.update(sharingInstances, runGatedCommand);
+              const sharingInstances = yield* instancesSharingInstallation(
+                instanceId,
+                provider,
+                lockKey,
+              );
+              const runGatedCommand = Effect.gen(function* () {
+                // An active session may hold the gate for minutes. Revalidate ownership inside it.
+                const current =
+                  yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
+                    instanceId,
+                    provider,
+                    { fresh: true },
+                  );
+                if (!sameUpdateTarget(fresh, current)) {
+                  return yield* new ProviderMaintenanceCommandError({
+                    message: INSTALLATION_CHANGED,
+                  });
+                }
+                let command = action.command;
+                if (
+                  targetVersion !== undefined ||
+                  fresh.requireVerifiedLatestVersion ||
+                  current.requireVerifiedLatestVersion
+                ) {
+                  yield* setRunningMessage("Checking for the latest version");
+                  const checked = yield* resolveAction(current);
+                  if (checked.kind !== "command") {
+                    return yield* new ProviderMaintenanceCommandError({
+                      message: INSTALLATION_CHANGED,
+                    });
+                  }
+                  command = checked.command;
+                }
+                yield* setRunningMessage(`Running ${describeCommand(command)}`);
+                return yield* runMaintenanceCommand(command, setRunningMessage);
+              });
+              if (onlyIfIdle) {
+                const hasActiveSessions =
+                  Option.isSome(sessionManagerOpt) && sessionManagerOpt.value.hasActiveSessions
+                    ? yield* sessionManagerOpt.value.hasActiveSessions(sharingInstances)
+                    : false;
+                if (hasActiveSessions) {
+                  yield* Ref.set(settled, true);
+                  const providers = yield* setUpdateState(null);
+                  return { providers };
+                }
+                const attempted = installationGate.tryUpdate
+                  ? yield* installationGate.tryUpdate(sharingInstances, runGatedCommand)
+                  : Option.some(yield* installationGate.update(sharingInstances, runGatedCommand));
+                if (Option.isNone(attempted)) {
+                  yield* Ref.set(settled, true);
+                  const providers = yield* setUpdateState(null);
+                  return { providers };
+                }
+                result = attempted.value;
+              } else {
+                yield* setRunningMessage("Waiting for running provider work to finish.");
+                result = yield* installationGate.update(sharingInstances, runGatedCommand);
+              }
             }
             const finishedAt = yield* nowIso;
-            if (result.exitCode !== 0) {
+            if (result && result.exitCode !== 0) {
               yield* Effect.logWarning("Provider update command failed", {
                 provider,
-                command: describeCommand(command),
+                command: action.kind === "command" ? describeCommand(action.command) : undefined,
                 exitCode: result.exitCode,
                 output: commandOutput(result),
               });
@@ -837,7 +919,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                     : needsOpenCodeServerRestart(verifiedProviders)
                       ? OPENCODE_SERVER_RESTART_MESSAGE
                       : "Provider updated.",
-                output: commandOutput(result),
+                output: result ? commandOutput(result) : null,
               }),
             );
           },
@@ -867,7 +949,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
     const updateFiber = yield* commandCoordinator
       .withCommandLock({
         targetKey,
-        lockKey: activeUpdate.lockKey,
+        lockKey,
         onQueued: setQueuedState,
         run: runProviderUpdate(),
       })

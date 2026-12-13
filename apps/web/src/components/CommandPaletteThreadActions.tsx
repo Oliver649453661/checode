@@ -60,6 +60,10 @@ const ICONS: Record<string, LucideIcon> = {
 // The palette has its own rows for these, and no inline title editor for rename.
 const SKIPPED: ReadonlySet<ThreadActionMenuId> = new Set(["rename", "project-settings"]);
 
+const SEARCH_TERMS: Partial<Record<ThreadActionMenuId, ReadonlyArray<string>>> = {
+  popout: ["popout", "pop out", "detach", "window", "new window", "main window"],
+};
+
 const SHORTCUTS: Partial<Record<ThreadActionMenuId, KeybindingCommand>> = {
   settle: "thread.settle",
   unsettle: "thread.settle",
@@ -84,7 +88,7 @@ export function useCommandPaletteThreadActions(input: {
     const Icon = item.icon ? ICONS[item.icon] : undefined;
     const shared = {
       value: `thread-action:${item.id}`,
-      searchTerms: [],
+      searchTerms: [...(SEARCH_TERMS[item.id] ?? [])],
       title: item.label,
       icon: Icon ? <Icon className={ITEM_ICON_CLASS} /> : null,
       ...(item.detail ? { description: item.detail } : {}),

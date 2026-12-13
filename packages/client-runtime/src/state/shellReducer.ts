@@ -16,27 +16,51 @@ export function sameThreadPullRequests(
 
 /**
  * Links are compared apart from the rest of the row because a deferred snapshot arrives without
- * them; such a row keeps its links until they fill in.
+ * them; such a row keeps its links until they fill in. Pass `deferredLinks: false` for a snapshot
+ * whose rows carry their links, so an omitted field is not filled from the previous row.
  */
 export function reuseUnchangedThreadShells(
   previous: OrchestrationV2ShellSnapshot | null,
   next: OrchestrationV2ShellSnapshot,
+  deferredLinks = true,
 ): OrchestrationV2ShellSnapshot {
-  if (previous === null || previous.threads.length === 0) return next;
-  const previousById = new Map(previous.threads.map((thread) => [thread.id, thread] as const));
+  if (previous === null || previous.threads.length === 0 || previous.threads === next.threads) {
+    return next;
+  }
+  // Reconnects normally keep both the order and content of every row. Avoid
+  // building an id index or copying the list until the first divergence.
+  let byId: Map<OrchestrationV2ThreadShell["id"], OrchestrationV2ThreadShell> | undefined;
+  let rows: OrchestrationV2ThreadShell[] | undefined;
   let changed = false;
-  const threads = next.threads.map((thread) => {
-    const prior = previousById.get(thread.id);
-    if (prior === undefined) return thread;
-    const candidate =
-      thread.pullRequests === undefined && prior.pullRequests !== undefined
-        ? { ...thread, pullRequests: prior.pullRequests }
-        : thread;
-    const retained = sameData(prior, candidate) ? prior : candidate;
+  for (let i = 0; i < next.threads.length; i++) {
+    const thread = next.threads[i]!;
+    const atIndex = previous.threads[i];
+    let prior = atIndex;
+    if (atIndex?.id !== thread.id) {
+      if (byId === undefined) {
+        byId = new Map();
+        for (const row of previous.threads) byId.set(row.id, row);
+      }
+      prior = byId.get(thread.id);
+    }
+    let retained = thread;
+    if (prior !== undefined && prior !== thread) {
+      const candidate =
+        deferredLinks && thread.pullRequests === undefined && prior.pullRequests !== undefined
+          ? { ...thread, pullRequests: prior.pullRequests }
+          : thread;
+      retained = sameData(prior, candidate) ? prior : candidate;
+    }
     if (retained !== thread) changed = true;
-    return retained;
-  });
-  return changed ? { ...next, threads } : next;
+    if (rows === undefined && retained !== atIndex) rows = previous.threads.slice(0, i);
+    rows?.push(retained);
+  }
+  if (rows === undefined && previous.threads.length === next.threads.length) {
+    return { ...next, threads: previous.threads };
+  }
+  return changed
+    ? { ...next, threads: rows ?? previous.threads.slice(0, next.threads.length) }
+    : next;
 }
 
 function upsertById<T extends { readonly id: unknown }>(

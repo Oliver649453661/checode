@@ -474,7 +474,8 @@ describe("pasteAsText", () => {
       const layer = Layer.mergeAll(
         Layer.mock(ElectronWindow.ElectronWindow)({ main: Effect.succeedSome(mainWindow) }),
         Layer.mock(DesktopWindow.DesktopWindow)({
-          isThreadPopout: (candidate) => candidate === popoutWindow,
+          threadPopout: (name) =>
+            Effect.succeed(name === "thread-popout" ? Option.some(popoutWindow) : Option.none()),
         }),
       );
       const fromMainRenderer = { sender: { id: 1 } };
@@ -487,12 +488,17 @@ describe("pasteAsText", () => {
 
         focusedWebContents.mockReturnValue({ isDestroyed: () => false, paste: pastePopout });
         ownerWindow.mockReturnValue(popoutWindow);
+        // Focus moved after the main window prepared a paste; never redirect that clipboard event.
         yield* pasteAsText.handler(undefined, fromMainRenderer).pipe(Effect.provide(layer));
+        yield* pasteAsText.handler("expired-window", fromMainRenderer).pipe(Effect.provide(layer));
+        assert.strictEqual(pastePopout.mock.calls.length, 0);
+        yield* pasteAsText.handler("thread-popout", fromMainRenderer).pipe(Effect.provide(layer));
         assert.strictEqual(pastePopout.mock.calls.length, 1);
 
         focusedWebContents.mockReturnValue({ isDestroyed: () => false, paste: pasteForeign });
         ownerWindow.mockReturnValue(foreignPopup);
         yield* pasteAsText.handler(undefined, fromMainRenderer).pipe(Effect.provide(layer));
+        yield* pasteAsText.handler("thread-popout", fromMainRenderer).pipe(Effect.provide(layer));
         assert.strictEqual(pasteForeign.mock.calls.length, 0);
       } finally {
         focusedWebContents.mockReset();

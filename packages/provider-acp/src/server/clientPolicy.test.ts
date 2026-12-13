@@ -284,6 +284,20 @@ describe("acpPermissionDisposition", () => {
         "deny",
         "physical symlink traversal must be resolved before parent segments",
       );
+      assert.equal(
+        acpPermissionDisposition(
+          realPolicy,
+          permissionRequest("edit", [{ path: "new/../linked-directory/new-file.ts" }]),
+        ),
+        "deny",
+      );
+      assert.equal(
+        acpPermissionDisposition(
+          realPolicy,
+          permissionRequest("edit", [{ path: "new/../normal.ts" }]),
+        ),
+        "allow",
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 

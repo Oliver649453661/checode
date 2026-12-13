@@ -121,13 +121,13 @@ it("hands the draft screen the same project ref across re-renders", async () => 
   const container = document.createElement("div");
   const root = createRoot(container);
   using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
-  act(() =>
+  await act(async () => {
     root.render(
       <NewTaskDraftRouteScreen
         route={{ key: "stable-route", name: "Thread", params: draft } as never}
       />,
-    ),
-  );
+    );
+  });
   await vi.waitFor(() => expect(container.textContent).toBe("draft on other"));
 
   // The draft screen re-applies its route project when this identity changes,

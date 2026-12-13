@@ -63,10 +63,15 @@ export function latestExecutedRun(
   runs: ReadonlyArray<OrchestrationV2Run>,
 ): OrchestrationV2Run | null {
   let latest: OrchestrationV2Run | null = null;
+  let lastEnd = -Infinity;
   for (const run of runs) {
     if (run.status === "queued") continue;
     if (run.status === "cancelled" && run.startedAt === null) continue;
-    if (latest === null || runRanAfter(run, latest)) latest = run;
+    const end = completionTime(run);
+    if (latest === null || end > lastEnd || (end === lastEnd && run.ordinal > latest.ordinal)) {
+      latest = run;
+      lastEnd = end;
+    }
   }
   return latest;
 }
@@ -80,9 +85,9 @@ export function orchestrationV2WorktreePending(
   worktreePath: string | null,
   runs: ReadonlyArray<OrchestrationV2Run>,
 ): boolean {
+  if (worktreePath !== null) return false;
   const latest = latestExecutedRun(runs);
   return (
-    worktreePath === null &&
     (latest?.status === "preparing" ||
       latest?.status === "failed" ||
       latest?.status === "interrupted") &&
@@ -91,16 +96,18 @@ export function orchestrationV2WorktreePending(
   );
 }
 
+function completionTime(run: Pick<OrchestrationV2Run, "completedAt">): number {
+  return run.completedAt ? DateTime.toEpochMillis(run.completedAt) : Infinity;
+}
+
 /** Held queues can execute out of ordinal order; unfinished runs count as latest. */
 export function runRanAfter(
   run: Pick<OrchestrationV2Run, "ordinal" | "completedAt">,
   other: Pick<OrchestrationV2Run, "ordinal" | "completedAt">,
 ): boolean {
-  const end = (candidate: typeof run) =>
-    !candidate.completedAt
-      ? Number.POSITIVE_INFINITY
-      : DateTime.toEpochMillis(candidate.completedAt);
-  return end(run) === end(other) ? run.ordinal > other.ordinal : end(run) > end(other);
+  const end = completionTime(run);
+  const otherEnd = completionTime(other);
+  return end === otherEnd ? run.ordinal > other.ordinal : end > otherEnd;
 }
 
 export function usageLimitBlockedRun(
@@ -130,24 +137,46 @@ export function latestUnheldRun(
   let latest: OrchestrationV2Run | null = null;
   for (const run of runs) {
     if (run.status === "queued" && run.queueHeld === true) continue;
-    if (outlivedBeforeStart(run, runs)) continue;
     if (latest === null || run.ordinal > latest.ordinal) latest = run;
   }
-  return latest;
+  if (latest === null || !cancelledBeforeStart(latest)) return latest;
+
+  // Steering can cancel a queued turn before it starts. Such a cancellation is hidden
+  // when a lower ordinal was still running at that instant. The first ordinal with the
+  // latest end time is itself visible and hides every later pre-start cancellation.
+  // This also works for out-of-order history pages, without rescanning per cancellation.
+  let boundary = latest;
+  let lastEnd = completionTime(latest);
+  let ordinary: OrchestrationV2Run | null = null;
+  for (const run of runs) {
+    if (run.status === "queued" && run.queueHeld === true) continue;
+    if (!cancelledBeforeStart(run) && (ordinary === null || run.ordinal > ordinary.ordinal)) {
+      ordinary = run;
+    }
+    if (run.status === "queued") continue;
+    const end = completionTime(run);
+    if (end > lastEnd || (end === lastEnd && run.ordinal < boundary.ordinal)) {
+      boundary = run;
+      lastEnd = end;
+    }
+  }
+  if (ordinary !== null && ordinary.ordinal > boundary.ordinal) return ordinary;
+
+  // Preserve the first visible row if overlapping pages supplied the same ordinal twice.
+  let priorEnd = -Infinity;
+  for (const run of runs) {
+    if (run.ordinal < boundary.ordinal && run.status !== "queued") {
+      priorEnd = Math.max(priorEnd, completionTime(run));
+    }
+  }
+  for (const run of runs) {
+    if (run.ordinal !== boundary.ordinal || (run.status === "queued" && run.queueHeld === true))
+      continue;
+    if (!cancelledBeforeStart(run) || completionTime(run) > priorEnd) return run;
+  }
+  return boundary;
 }
 
-// Steering a queued message cancels its run before it starts and hands the message to the
-// earlier run, which outlives the cancellation; that earlier run then presents as latest.
-function outlivedBeforeStart(
-  run: OrchestrationV2Run,
-  runs: ReadonlyArray<OrchestrationV2Run>,
-): boolean {
-  if (run.status !== "cancelled" || run.startedAt !== null || !run.completedAt) return false;
-  const cancelledAt = DateTime.toEpochMillis(run.completedAt);
-  return runs.some(
-    (earlier) =>
-      earlier.ordinal < run.ordinal &&
-      earlier.status !== "queued" &&
-      (!earlier.completedAt || DateTime.toEpochMillis(earlier.completedAt) >= cancelledAt),
-  );
+function cancelledBeforeStart(run: OrchestrationV2Run): boolean {
+  return run.status === "cancelled" && run.startedAt === null && !!run.completedAt;
 }

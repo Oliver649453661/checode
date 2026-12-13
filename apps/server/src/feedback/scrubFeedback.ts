@@ -2,6 +2,9 @@ const FEEDBACK_TEXT_MAX_CHARS = 300;
 
 const REDACTED = "[redacted]";
 
+/** An account or machine name can be private even when it consists of a single character. */
+export type FeedbackSensitiveValue = string | { readonly identity: string };
+
 const escapeRegExp = (value: string) => value.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
 const TOKEN_PREFIX =
@@ -79,7 +82,7 @@ const redactAll = (text: string, patterns: ReadonlyArray<RegExp>) => {
  */
 export function scrubFeedbackText(
   text: string,
-  sensitive: ReadonlyArray<string>,
+  sensitive: ReadonlyArray<FeedbackSensitiveValue>,
   maxChars = FEEDBACK_TEXT_MAX_CHARS,
 ): { readonly text: string; readonly cut: boolean } {
   // Bounds the scrubbing cost; the margin keeps a secret that crosses the cap whole.
@@ -99,13 +102,16 @@ export function scrubFeedbackText(
   if (next !== undefined && next !== "\n") {
     scrubbed = `${scrubbed.slice(0, scrubbed.lastIndexOf("\n") + 1)}${REDACTED}`;
   }
-  // Values under three characters would redact ordinary words. A value that holds line breaks is
-  // matched line by line, every line however short, so no known value can match across lines.
+  // Very short project and branch names would match ordinary words. Explicit identities are
+  // always private. Match each line separately so no known value can match across lines.
   const known = [
     ...new Set(
       sensitive
-        .map((value) => value.trim())
-        .filter((value) => value.length >= 3)
+        .map((value) => {
+          if (typeof value !== "string") return value.identity.trim();
+          const trimmed = value.trim();
+          return trimmed.length >= 3 ? trimmed : "";
+        })
         .flatMap((value) => value.split("\n").map((line) => line.trim()))
         .filter((line) => line.length > 0),
     ),
@@ -126,6 +132,6 @@ export function scrubFeedbackText(
 
 export const scrubFeedback = (
   text: string,
-  sensitive: ReadonlyArray<string>,
+  sensitive: ReadonlyArray<FeedbackSensitiveValue>,
   maxChars = FEEDBACK_TEXT_MAX_CHARS,
 ): string => scrubFeedbackText(text, sensitive, maxChars).text;

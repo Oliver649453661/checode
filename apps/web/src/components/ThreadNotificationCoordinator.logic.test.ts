@@ -4,6 +4,7 @@ import {
   createThreadNotificationGate,
   isSnoozedForNotification,
   RELEASED_COMPLETION_GRACE_MS,
+  THREAD_SILENCE_MS,
   type ThreadNotificationObservation,
 } from "./ThreadNotificationCoordinator.logic";
 
@@ -46,6 +47,29 @@ function harness() {
 }
 
 describe("createThreadNotificationGate", () => {
+  it("notifies once after continuous silence, ignoring disconnects, progress and known waits", () => {
+    using _clock = fakeTimers();
+    const { gate, notify, observe } = harness();
+    const active = { ...working, activity: { runId: "run", stamp: "first" } };
+    observe(active);
+    vi.advanceTimersByTime(THREAD_SILENCE_MS - 1);
+    gate.pause();
+    vi.advanceTimersByTime(THREAD_SILENCE_MS);
+    observe(active);
+    vi.advanceTimersByTime(THREAD_SILENCE_MS - 1);
+    const updated = { ...working, activity: { runId: "run", stamp: "next" } };
+    observe(updated);
+    vi.advanceTimersByTime(THREAD_SILENCE_MS - 1);
+    expect(notify).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    observe(updated);
+    vi.advanceTimersByTime(THREAD_SILENCE_MS);
+    observe({ ...working, activity: { runId: "next", stamp: "pending" } });
+    observe(working);
+    vi.advanceTimersByTime(THREAD_SILENCE_MS);
+    expect(notify.mock.calls).toEqual([["thread", "stalled"]]);
+    gate.clear();
+  });
   it("skips a completion seen while snoozed, but still notifies attention", () => {
     const { notify, observe } = harness();
     observe(working);

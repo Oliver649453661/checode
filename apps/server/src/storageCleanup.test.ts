@@ -337,7 +337,7 @@ const cleanupFixture = (
     let deletedThreads: OrchestrationV2ThreadShell[] = [];
     let storedWorktreePaths: string[] = [worktree];
     let projectRoots = [repo];
-    let editBeforeRemoval = false;
+    let editBeforeRemoval: "before" | "after" | null = null;
     let pendingSettleThreadIds: ReadonlyArray<string> = [];
     let openSessionCwd: string | null = null;
     let sessionLive = true;
@@ -365,13 +365,15 @@ const cleanupFixture = (
           Effect.gen(function* () {
             gitInspections++;
             if (input.args[0] === "status") statusCommands++;
-            // Before Git's own clean check: inside `git worktree remove`, or on
-            // Windows the same status check the removal makes before deleting.
-            if (
-              editBeforeRemoval &&
-              (input.args.includes("remove") || input.args.includes("--porcelain"))
-            )
-              yield* fs.writeFileString(`${worktree}/tracked.txt`, "late edit\n");
+            if (editBeforeRemoval && input.args.includes("--porcelain")) {
+              const timing = editBeforeRemoval;
+              editBeforeRemoval = null;
+              const edit = fs.writeFileString(`${worktree}/tracked.txt`, "late edit\n");
+              if (timing === "before") yield* edit;
+              const result = yield* git.execute(input);
+              if (timing === "after") yield* edit;
+              return result;
+            }
             return yield* git.execute(input);
           }),
         statusDetailsLocal: (...args) => {
@@ -536,8 +538,8 @@ const cleanupFixture = (
         Effect.sync(() => {
           terminals = next;
         }),
-      editBeforeRemoval: () => {
-        editBeforeRemoval = true;
+      editBeforeRemoval: (timing: "before" | "after") => {
+        editBeforeRemoval = timing;
       },
       setPendingSettleScripts: (threadIds: ReadonlyArray<string>) => {
         pendingSettleThreadIds = threadIds;
@@ -1012,24 +1014,21 @@ it.live("removes a task folder's clean worktrees and keeps the one with uncommit
           expect.objectContaining({ path, outcome: "kept" }),
         ),
       );
-      expect(yield* fs.exists(`${root}/dist/api`)).toBe(false);
-      // Some filesystems allow metadata removal despite a read-only directory. Verify the
-      // reported result against the filesystem, including the retry when removal is still blocked.
-      const cleanup = yield* service.runNow;
-      const metadataRemains = yield* fs.exists(adminDir);
       const apiCheckout = (yield* Path.Path).join(root, "dist", "api");
+      // A partial Git failure must leave both the checkout and registration usable for a retry.
+      expect(yield* fs.readFileString(`${apiCheckout}/tracked.txt`)).toBe("original\n");
+      expect((yield* command(apiCheckout, ["status", "--porcelain"])).stdout.trim()).toBe("");
+      yield* fs.chmod(stuck, 0o755);
+      const cleanup = yield* service.runNow;
       expect(cleanup.entries.filter((entry) => entry.path?.startsWith(root))).toEqual([
         expect.objectContaining({
           path: apiCheckout,
-          outcome: metadataRemains ? "failed" : "removed",
+          outcome: "removed",
         }),
         expect.objectContaining({ path: root, outcome: "removed" }),
       ]);
       expect(yield* fs.exists(root)).toBe(false);
-      if (metadataRemains) yield* fs.chmod(stuck, 0o755);
-      expect((yield* service.runNow).entries).toEqual(
-        metadataRemains ? [expect.objectContaining({ path: apiCheckout, outcome: "removed" })] : [],
-      );
+      expect((yield* service.runNow).entries).toEqual([]);
       expect(yield* fs.exists(adminDir)).toBe(false);
       expect(yield* fs.readFileString(`${api.path}/tracked.txt`)).toBe("original\n");
     }),
@@ -2890,23 +2889,27 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
-  it.live("preserves tracked edits written after the final status check", () =>
-    runCleanupTest(
-      Effect.gen(function* () {
-        const fixture = yield* cleanupFixture();
-        fixture.setPolicy("tracked-changes");
-        fixture.editBeforeRemoval();
-        yield* fixture.fs.writeFileString(`${fixture.worktree}/notes.txt`, "untracked\n");
-        const report = yield* fixture.service.runNow;
-        expect(report.entries[0]).toMatchObject({ outcome: "failed", bytes: null, files: null });
-        expect(report.bytesFreed).toBe(0);
-        expect(report.entries[0]?.reason).toContain("contains modified or untracked files");
-        expect(yield* fixture.fs.readFileString(`${fixture.worktree}/tracked.txt`)).toBe(
-          "late edit\n",
-        );
-        expect(yield* fixture.fs.exists(`${fixture.worktree}/notes.txt`)).toBe(false);
-      }),
-    ),
+  it.live.each(["before", "after"] as const)(
+    "preserves tracked and untracked files on an edit %s the last live status check",
+    (timing) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* cleanupFixture();
+          fixture.setPolicy("tracked-changes");
+          fixture.editBeforeRemoval(timing);
+          yield* fixture.fs.writeFileString(`${fixture.worktree}/notes.txt`, "untracked\n");
+          const report = yield* fixture.service.runNow;
+          expect(report.entries[0]).toMatchObject({ outcome: "failed", bytes: null, files: null });
+          expect(report.bytesFreed).toBe(0);
+          expect(report.entries[0]?.reason).toContain("contains modified or untracked files");
+          expect(yield* fixture.fs.readFileString(`${fixture.worktree}/tracked.txt`)).toBe(
+            "late edit\n",
+          );
+          expect(yield* fixture.fs.readFileString(`${fixture.worktree}/notes.txt`)).toBe(
+            "untracked\n",
+          );
+        }),
+      ),
   );
   it.live("keeps staged edits in tracked-only mode", () =>
     runCleanupTest(

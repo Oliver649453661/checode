@@ -6,7 +6,18 @@ import {
 } from "@cheche/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveUsageAccess, unansweredUsageAccessRequests } from "./usageAccess.ts";
+import {
+  resolveUsageAccess,
+  unansweredUsageAccessRequests,
+  usageAccessReadsLabel,
+} from "./usageAccess.ts";
+
+it("includes the account quota in the Antigravity consent explanation", () => {
+  expect(usageAccessReadsLabel("antigravity")).toBe(
+    "Conversation history, sign-in and account quota",
+  );
+  expect(usageAccessReadsLabel("claudeAgent")).toBe("Session history and sign-in");
+});
 
 describe("resolveUsageAccess", () => {
   it.each(["offline"] as const)(

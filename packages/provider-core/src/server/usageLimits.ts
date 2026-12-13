@@ -78,7 +78,7 @@ export function applyUsageLimitsUpdate(input: {
       changed = true;
     }
   }
-  if (!changed && previous !== undefined) {
+  if (!changed && previous !== undefined && !previous.lastProbeFailedAt) {
     return previous;
   }
   const unavailable =
@@ -120,7 +120,10 @@ export function resolveUsageLimitsAfterProbe(input: {
   // Consent changes clear the previous reading independently of its clock or the refresh order.
   if (probed?.needsUsageAccess || published?.needsUsageAccess) return probed;
   if (probed?.unavailable?.reason === "probeFailed" && published && !published.unavailable) {
-    return published;
+    const lastAttempt = published.lastProbeFailedAt ?? published.checkedAt;
+    return Date.parse(probed.checkedAt) > Date.parse(lastAttempt)
+      ? { ...published, lastProbeFailedAt: probed.checkedAt }
+      : published;
   }
   if (
     published &&

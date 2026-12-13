@@ -426,7 +426,12 @@ it.effect("reads nothing from a host with no implementation, but reports it", ()
     const listed: string[] = [];
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "checode", workspaceRoot: "/a", repository: "Oliver649453661/checode" }),
+        project({
+          id: "p1",
+          title: "checode",
+          workspaceRoot: "/a",
+          repository: "Oliver649453661/checode",
+        }),
         project({ id: "p2", title: "notes", workspaceRoot: "/b" }),
         project({
           id: "p3",
@@ -472,7 +477,12 @@ it.effect("says where each repository carries on, and from nothing it has run ou
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "checode", workspaceRoot: "/a", repository: "Oliver649453661/checode" }),
+        project({
+          id: "p1",
+          title: "checode",
+          workspaceRoot: "/a",
+          repository: "Oliver649453661/checode",
+        }),
         project({ id: "p2", title: "web", workspaceRoot: "/b", repository: "acme/web" }),
       ],
       providers: [
@@ -490,7 +500,7 @@ it.effect("says where each repository carries on, and from nothing it has run ou
     const result = yield* service.list({ state: "open" });
 
     assert.deepStrictEqual(result.nextCursors, {
-      "github.com Oliver649453661/checode": "2026-07-02T00:00:00Z|1|1",
+      "github.com oliver649453661/checode": "2026-07-02T00:00:00Z|1|1",
     });
   }),
 );
@@ -558,7 +568,12 @@ it.effect("keeps a row already sent at the boundary instant from arriving twice"
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "checode", workspaceRoot: "/a", repository: "Oliver649453661/checode" }),
+        project({
+          id: "p1",
+          title: "checode",
+          workspaceRoot: "/a",
+          repository: "Oliver649453661/checode",
+        }),
       ],
       providers: [
         fakePullRequestProvider(SourceControlProviderKind.make("github"), {
@@ -578,7 +593,7 @@ it.effect("keeps a row already sent at the boundary instant from arriving twice"
 
     const result = yield* service.list({
       state: "open",
-      cursors: { "github.com Oliver649453661/checode": "2026-07-02T00:00:00Z|1|7" },
+      cursors: { "github.com oliver649453661/checode": "2026-07-02T00:00:00Z|1|7" },
     });
 
     assert.deepStrictEqual(
@@ -586,7 +601,7 @@ it.effect("keeps a row already sent at the boundary instant from arriving twice"
       [8, 9],
     );
     assert.deepStrictEqual(result.nextCursors, {
-      "github.com Oliver649453661/checode": "2026-07-01T00:00:00Z|3|9",
+      "github.com oliver649453661/checode": "2026-07-01T00:00:00Z|3|9",
     });
   }),
 );
@@ -739,7 +754,12 @@ it.effect("reads a repository once when several worktrees share it", () =>
     let calls = 0;
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "checode", workspaceRoot: "/a", repository: "Oliver649453661/checode" }),
+        project({
+          id: "p1",
+          title: "checode",
+          workspaceRoot: "/a",
+          repository: "Oliver649453661/checode",
+        }),
         project({
           id: "p2",
           title: "checode worktree",
@@ -773,8 +793,18 @@ it.effect("keeps healthy repositories when one of them cannot be read", () =>
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "checode", workspaceRoot: "/a", repository: "Oliver649453661/checode" }),
-        project({ id: "p2", title: "broken", workspaceRoot: "/b", repository: "Oliver649453661/broken" }),
+        project({
+          id: "p1",
+          title: "checode",
+          workspaceRoot: "/a",
+          repository: "Oliver649453661/checode",
+        }),
+        project({
+          id: "p2",
+          title: "broken",
+          workspaceRoot: "/b",
+          repository: "Oliver649453661/broken",
+        }),
       ],
       providers: [
         fakePullRequestProvider(SourceControlProviderKind.make("github"), {
@@ -1288,7 +1318,12 @@ it.effect("refuses a repository that does not belong to the requested project", 
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "checode", workspaceRoot: "/a", repository: "Oliver649453661/checode" }),
+        project({
+          id: "p1",
+          title: "checode",
+          workspaceRoot: "/a",
+          repository: "Oliver649453661/checode",
+        }),
       ],
       providers: [fakePullRequestProvider(SourceControlProviderKind.make("github"))],
     });
@@ -1610,7 +1645,12 @@ it.effect("reads a host's repositories in one search, and files the rows back un
     const separately: string[] = [];
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "checode", workspaceRoot: "/a", repository: "Oliver649453661/checode" }),
+        project({
+          id: "p1",
+          title: "checode",
+          workspaceRoot: "/a",
+          repository: "Oliver649453661/checode",
+        }),
         project({ id: "p2", title: "web", workspaceRoot: "/b", repository: "acme/web" }),
         project({
           id: "p3",
@@ -1668,7 +1708,12 @@ it.effect("carries every repository of a slice on from the oldest row in it", ()
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "checode", workspaceRoot: "/a", repository: "Oliver649453661/checode" }),
+        project({
+          id: "p1",
+          title: "checode",
+          workspaceRoot: "/a",
+          repository: "Oliver649453661/checode",
+        }),
         project({ id: "p2", title: "web", workspaceRoot: "/b", repository: "acme/web" }),
         project({ id: "p3", title: "docs", workspaceRoot: "/c", repository: "acme/docs" }),
       ],
@@ -1692,7 +1737,7 @@ it.effect("carries every repository of a slice on from the oldest row in it", ()
 
     assert.isTrue(result.truncated);
     assert.deepStrictEqual(result.nextCursors, {
-      "github.com Oliver649453661/checode": "2026-07-02T00:00:00Z|1|2",
+      "github.com oliver649453661/checode": "2026-07-02T00:00:00Z|1|2",
       "github.com acme/web": "2026-07-02T00:00:00Z|2|3",
     });
   }),
@@ -2771,7 +2816,11 @@ it.effect(
           }),
         ],
       });
-      const ref = { projectId: "p1" as ProjectId, repository: "Oliver649453661/checode", number: 1 };
+      const ref = {
+        projectId: "p1" as ProjectId,
+        repository: "Oliver649453661/checode",
+        number: 1,
+      };
 
       yield* service.diff(ref);
       yield* service.diff({ ...ref, cursor: "2" });

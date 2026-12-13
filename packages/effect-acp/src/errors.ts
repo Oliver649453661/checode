@@ -2,7 +2,16 @@ import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
 import type * as SchemaIssue from "effect/SchemaIssue";
 
-import * as AcpSchema from "./_generated/schema.gen.ts";
+import type * as AcpSchema from "./_generated/schema.gen.ts";
+
+// Startup and error reporting need only the JSON-RPC error envelope. Keep
+// its validation in sync with the generated wire codec (see errors.test.ts).
+const errorCode = Schema.Number.check(Schema.isInt());
+const protocolError = Schema.Struct({
+  code: errorCode,
+  message: Schema.String,
+  data: Schema.optionalKey(Schema.Json),
+}) satisfies Schema.Codec<AcpSchema.Error>;
 
 const AcpRequestOperation = Schema.Literals([
   "decode-extension-request-payload",
@@ -262,7 +271,7 @@ export class AcpInputStreamEndedError extends Schema.TaggedError<AcpInputStreamE
 }
 
 export class AcpRequestError extends Schema.TaggedError<AcpRequestError>()("AcpRequestError", {
-  code: AcpSchema.ErrorCode,
+  code: errorCode,
   errorMessage: Schema.String,
   data: Schema.optional(Schema.Unknown),
   method: Schema.optionalKey(Schema.String),
@@ -434,7 +443,7 @@ export class AcpRequestError extends Schema.TaggedError<AcpRequestError>()("AcpR
   }
 
   toProtocolError() {
-    return AcpSchema.Error.make({
+    return protocolError.make({
       code: this.code,
       message: this.errorMessage,
       ...(this.data !== undefined ? { data: this.data } : {}),

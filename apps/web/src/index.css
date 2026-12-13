@@ -540,13 +540,13 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
   }
 }
 
+/* The popup provides the glass effect. Re-filtering the whole viewport for
+   every caret blink or keystroke stalls the compositor on high-DPI screens. */
 @utility dialog-backdrop {
-  background: color-mix(in srgb, var(--background) 60%, transparent);
-  -webkit-backdrop-filter: blur(4px);
-  backdrop-filter: blur(4px);
+  background: color-mix(in srgb, var(--background) 70%, transparent);
 
   @variant dark {
-    background: color-mix(in srgb, var(--background) 64%, transparent);
+    background: color-mix(in srgb, var(--background) 74%, transparent);
   }
 }
 
@@ -862,7 +862,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
       transparent
     );
   }
-  :root[data-citation-comment-highlights] ::highlight(che-assistant-citation-comment) {
+  body[data-citation-comment-highlights] ::highlight(che-assistant-citation-comment) {
     background-color: color-mix(in oklab, var(--primary) 45%, transparent);
   }
   :root {

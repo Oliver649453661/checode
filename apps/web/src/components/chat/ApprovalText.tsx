@@ -4,7 +4,7 @@ import {
 } from "@cheche/client-runtime/state/thread-requests";
 import { T, useGT, plural, part as gtPart } from "gt-react";
 import { useState } from "react";
-import { observeResize } from "~/lib/observeResize";
+import { observeResizeOnFrame } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 
 /**
@@ -89,7 +89,8 @@ function ApprovalTextBox({
     if (fromEnd) box.scrollTop = box.scrollHeight;
     const measure = () => onClipped(box.scrollHeight > box.clientHeight + 1);
     measure();
-    return observeResize(box, measure);
+    // A changed warning adds a line to the same virtual row that was measured.
+    return observeResizeOnFrame(box, measure);
   };
   return (
     <code

@@ -314,7 +314,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
         ),
       );
       for (const line of input.prints ?? []) {
-        expect(lines.join("\n")).toContain(line.replace("<baseDir>", baseDir));
+        const flag =
+          (yield* HostProcess.Platform) === "win32"
+            ? `"--base-dir" "${baseDir}"`
+            : `--base-dir ${baseDir}`;
+        expect(lines.join("\n")).toContain(line.replace("--base-dir <baseDir>", () => flag));
       }
       if (input.omits !== undefined) {
         expect(lines.join("\n")).not.toContain(input.omits);

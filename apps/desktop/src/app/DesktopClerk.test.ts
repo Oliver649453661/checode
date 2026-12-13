@@ -101,7 +101,7 @@ const layerDesktopClerk = (
   return DesktopClerk.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
-        NodePathLayer.layerPosix,
+        NodePathLayer.layer,
         Layer.succeed(DesktopEnvironment.DesktopEnvironment, environment),
         Layer.succeed(ElectronApp.ElectronApp, electronApp),
         Layer.succeed(ElectronShell.ElectronShell, shell),
@@ -156,7 +156,7 @@ describe("DesktopClerk", () => {
       );
 
       assert.deepEqual(events, [
-        `setPath:userData:${userData}`,
+        `setPath:userData:${NodePath.normalize(userData)}`,
         "requestSingleInstanceLock",
         "on:second-instance",
         "on:open-url",
@@ -279,7 +279,7 @@ describe("DesktopClerk", () => {
 
         assert.isTrue(Exit.hasInterrupts(exit));
         assert.deepEqual(events, [
-          "setPath:userData:/tmp/app-data/checode-v2",
+          `setPath:userData:${NodePath.normalize("/tmp/app-data/checode-v2")}`,
           "requestSingleInstanceLock",
           "quit",
         ]);

@@ -65,6 +65,9 @@ import * as DesktopPreReadyPlatform from "./DesktopPreReadyPlatform.ts";
 
 describe("DesktopPreReadyPlatform", () => {
   beforeEach(() => {
+    vi.stubEnv("CHECODE_DATA_HOME", "/tmp/che-pre-ready");
+    vi.stubEnv("CHECODE_HOME", "/tmp/che-pre-ready");
+    vi.stubEnv("CHE_HOME", "/tmp/che-pre-ready");
     appendSwitchMock.mockReset();
     getSwitchValueMock.mockReset();
     hasSwitchMock.mockReset();

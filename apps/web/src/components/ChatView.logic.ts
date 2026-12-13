@@ -5,6 +5,7 @@ import { msg, plural, part } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
 import {
   findProviderHandoffAtRewindBoundary,
+  matchesHandoffRewindCheckpoint,
   type OrchestrationV2ProviderTurn,
   type RunAttemptId,
 } from "@cheche/contracts";
@@ -1729,28 +1730,39 @@ export function deriveThreadPendingBackgroundTasks(
     projection.providerSessions.findLast(
       (session) => session.providerInstanceId === projection.thread.providerInstanceId,
     )?.lastError ?? null;
-  const liveRunIds = new Set(
-    projection.runs.filter((run) => LIVE_RUN_STATUSES.has(run.status)).map((run) => run.id),
-  );
+  const liveRunIds = new Set<RunId>();
+  for (const run of projection.runs) {
+    if (LIVE_RUN_STATUSES.has(run.status)) liveRunIds.add(run.id);
+  }
   const foregroundTaskIds = new Set<string>();
-  for (const item of projection.turnItems) {
-    if (item.runId === null || !liveRunIds.has(item.runId)) continue;
-    if (item.nativeItemRef?.nativeId) foregroundTaskIds.add(item.nativeItemRef.nativeId);
+  if (liveRunIds.size > 0) {
+    for (const item of projection.turnItems) {
+      if (item.runId === null || !liveRunIds.has(item.runId)) continue;
+      if (item.nativeItemRef?.nativeId) foregroundTaskIds.add(item.nativeItemRef.nativeId);
+    }
   }
   const latestRun =
     usageLimitRunPresentedAsLatest(projection.runs, projection.turnItems, sessionError) ??
-    latestUnheldRun(projection.runs.filter((run) => !liveRunIds.has(run.id)));
+    latestUnheldRun(
+      liveRunIds.size === 0
+        ? projection.runs
+        : projection.runs.filter((run) => !liveRunIds.has(run.id)),
+    );
   return derivePendingBackgroundWork({
     latestRun,
-    providerThreads: projection.providerThreads.map((thread) => ({
-      ...thread,
-      pendingBackgroundTasks: thread.pendingBackgroundTasks?.filter(
-        (task) => !foregroundTaskIds.has(task.taskId),
-      ),
-    })),
-    turnItems: projection.turnItems.filter(
-      (item) => item.runId === null || !liveRunIds.has(item.runId),
-    ),
+    providerThreads:
+      foregroundTaskIds.size === 0
+        ? projection.providerThreads
+        : projection.providerThreads.map((thread) => ({
+            ...thread,
+            pendingBackgroundTasks: thread.pendingBackgroundTasks?.filter(
+              (task) => !foregroundTaskIds.has(task.taskId),
+            ),
+          })),
+    turnItems:
+      liveRunIds.size === 0
+        ? projection.turnItems
+        : projection.turnItems.filter((item) => item.runId === null || !liveRunIds.has(item.runId)),
     activeProviderThreadId: projection.thread.activeProviderThreadId,
     hasActiveRun: false,
     runs: projection.runs,
@@ -1770,43 +1782,52 @@ export function deriveAvailableRevertTurnCounts(projection: ThreadStructure | nu
   )
     return available;
   available.set(null, 0);
-  const captured = new Set(
-    projection.checkpoints.flatMap((checkpoint) =>
+  const captured = new Set<RunId>();
+  for (const checkpoint of projection.checkpoints) {
+    if (
       checkpoint.runId !== null &&
       checkpoint.appRunOrdinal !== null &&
       checkpoint.status !== "stale"
-        ? [checkpoint.runId]
-        : [],
-    ),
-  );
-  const attemptsById = new Map(projection.attempts.map((attempt) => [attempt.id, attempt]));
-  const providerTurnsById = new Map<
-    OrchestrationV2ProviderTurn["id"],
-    OrchestrationV2ProviderTurn
-  >();
+    )
+      captured.add(checkpoint.runId);
+  }
+  if (captured.size === 0 && projection.contextHandoffs.length === 0) return available;
   const latestTurnByAttempt = new Map<RunAttemptId, OrchestrationV2ProviderTurn>();
   for (const turn of projection.providerTurns) {
-    providerTurnsById.set(turn.id, turn);
     if (turn.runAttemptId === null) continue;
     const latest = latestTurnByAttempt.get(turn.runAttemptId);
     if (latest === undefined || turn.ordinal > latest.ordinal) {
       latestTurnByAttempt.set(turn.runAttemptId, turn);
     }
   }
+  let legacyTurns: Map<RunAttemptId, OrchestrationV2ProviderTurn | undefined> | undefined;
   for (const run of projection.runs) {
     if (
       providerThread.firstRunOrdinal === run.ordinal + 1 &&
       findProviderHandoffAtRewindBoundary(providerThread, run, projection.contextHandoffs)?.delivery
         ?.status === "inline" &&
-      findRevertCheckpoint(projection, run.ordinal)?.conversationOnly
+      matchesHandoffRewindCheckpoint(run, findRevertCheckpoint(projection, run.ordinal))
     ) {
       available.set(run.id, run.ordinal);
     }
     if (run.activeAttemptId === null || !captured.has(run.id)) continue;
-    const attempt = attemptsById.get(run.activeAttemptId);
-    const providerTurn =
-      latestTurnByAttempt.get(run.activeAttemptId) ??
-      (attempt?.providerTurnId == null ? undefined : providerTurnsById.get(attempt.providerTurnId));
+    let providerTurn = latestTurnByAttempt.get(run.activeAttemptId);
+    if (providerTurn === undefined && projection.providerTurns.length > 0) {
+      // Older snapshots can link a turn only from its attempt. Avoid two extra indexes
+      // on each live update when all the visible turns already name their attempts.
+      if (!legacyTurns) {
+        const byId = new Map<OrchestrationV2ProviderTurn["id"], OrchestrationV2ProviderTurn>();
+        for (const turn of projection.providerTurns) byId.set(turn.id, turn);
+        legacyTurns = new Map();
+        for (const attempt of projection.attempts) {
+          legacyTurns.set(
+            attempt.id,
+            attempt.providerTurnId == null ? undefined : byId.get(attempt.providerTurnId),
+          );
+        }
+      }
+      providerTurn = legacyTurns.get(run.activeAttemptId);
+    }
     // A ready file checkpoint alone cannot restore the provider conversation.
     if (providerTurn?.providerThreadId === providerThread.id) available.set(run.id, run.ordinal);
   }

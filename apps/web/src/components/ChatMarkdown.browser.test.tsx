@@ -219,7 +219,8 @@ it("paints the block and the repeated word being read aloud, and clears them on 
   const painted = (name: string) => [...(CSS.highlights.get(name) ?? [])].map(String);
   expect(painted("che-read-aloud-word")).toEqual(["cat"]);
   expect(
-    [...(CSS.highlights.get("che-read-aloud-word") ?? [])][0]?.startContainer.parentElement?.tagName,
+    [...(CSS.highlights.get("che-read-aloud-word") ?? [])][0]?.startContainer.parentElement
+      ?.tagName,
   ).toBe("STRONG");
   expect(painted("che-read-aloud-block")).toEqual(["The cat saw the cat nap."]);
   readAloudController.stop();
@@ -480,20 +481,23 @@ describe("Markdown fence previews", () => {
       setup();
       const source = "# Release notes\n\nThis is **ready**.";
       const text = [`\`\`\`${language}`, source, "```"].join("\n");
-      const message = (isStreaming: boolean) => (
+      const message = (isStreaming: boolean, content = text) => (
         <ChatMarkdown
           cwd="/tmp/project"
-          text={text}
+          text={content}
           isStreaming={isStreaming}
           previewMarkdownFences
         />
       );
 
-      await using screen = await render(message(true));
+      // A finished fence can be previewed while the rest of the reply is still arriving.
+      await using screen = await render(message(true, text.slice(0, -3)));
       const showPreview = screen.getByRole("button", { name: "Show rendered markdown" });
       const heading = screen.getByRole("heading", { name: "Release notes" });
       await expect.element(showPreview).not.toBeInTheDocument();
 
+      await screen.rerender(message(true));
+      await expect.element(showPreview).toBeVisible();
       await screen.rerender(message(false));
       await expect.element(heading).not.toBeInTheDocument();
       await showPreview.click();

@@ -1,5 +1,7 @@
 import {
+  AuthOrchestrationReadScope,
   AuthProvidersManageScope,
+  PROVIDER_DISPLAY_NAMES,
   type EnvironmentId,
   type ProviderConsumeResetCreditOutcome,
   ProviderConsumeResetCreditInput,
@@ -28,7 +30,7 @@ import { environmentPresentations } from "../../state/presentation";
 import { useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { formatUpcomingTimestamp } from "../../timestampFormat";
+import { formatDateTimeTimestamp, formatUpcomingTimestamp } from "../../timestampFormat";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -40,7 +42,9 @@ import {
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
-import { formatResetsIn, resetCreditChoices } from "@cheche/shared/usageLimitsCopy";
+import { formatResetsIn, limitsNotice, resetCreditChoices } from "@cheche/shared/usageLimitsCopy";
+import { RefreshIcon } from "../ui/refresh-icon";
+import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
 import { PROVIDER_PRESENTATION } from "./usageProviders";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
@@ -374,15 +378,98 @@ export function ResetCredits({
   );
 }
 
+function AccountReading({
+  environmentId,
+  machine,
+  provider,
+  connected,
+  refreshing,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly machine: string;
+  readonly provider: ServerProvider;
+  readonly connected: boolean;
+  readonly refreshing: boolean;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  const canRefresh = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const refresh = useAtomCommand(serverEnvironment.refreshProviders, { reportFailure: false });
+  const [pending, setPending] = useState(false);
+  const [failedOn, setFailedOn] = useState<string | null>(null);
+  const limits = provider.usageLimits;
+  if (!limits) return null;
+  const account =
+    provider.displayName ?? PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.instanceId;
+  const attempt = limits.lastProbeFailedAt ?? limits.checkedAt;
+  const stale = failedOn === attempt || !!limits.lastProbeFailedAt;
+  const last = formatDateTimeTimestamp(limits.checkedAt, timestampFormat);
+  const busy = refreshing || pending;
+  const update = async () => {
+    if (busy || !connected || !canRefresh) return;
+    setPending(true);
+    const result = await refresh({
+      environmentId,
+      input: { instanceId: provider.instanceId, limitsOnly: true, fresh: true },
+    });
+    setFailedOn(result._tag === "Failure" ? attempt : null);
+    setPending(false);
+  };
+  const label = busy
+    ? gt`Reading limits…`
+    : !connected
+      ? gt`Disconnected`
+      : (limitsNotice(limits, m) ??
+        (stale ? gt`Refresh failed. Showing data from ${{ last }}.` : gt`Updated ${{ last }}`));
+  return (
+    <li className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-baseline gap-x-2 text-sm">
+          <span className="truncate font-medium">{account}</span>
+          <span className="truncate text-xs text-muted-foreground">{machine}</span>
+          {provider.auth.email ? (
+            <RedactedSensitiveText
+              value={provider.auth.email}
+              ariaLabel={gt`Toggle account email visibility`}
+              revealTooltip={gt`Click to reveal email`}
+              hideTooltip={gt`Click to hide email`}
+              className="w-fit text-xs"
+            />
+          ) : null}
+        </div>
+        <p role="status" className="text-xs break-words text-muted-foreground">
+          {label}
+        </p>
+      </div>
+      {canRefresh && !limits.needsUsageAccess ? (
+        <Button
+          variant="ghost-muted"
+          size="xs"
+          onClick={() => void update()}
+          disabled={!connected || busy}
+          aria-busy={busy}
+          aria-label={gt`Refresh limits for ${{ account }} on ${{ machine }}`}
+        >
+          <RefreshIcon size="sm" refreshing={busy} />
+          {stale || limits.unavailable?.reason === "probeFailed" ? gt`Retry` : gt`Refresh`}
+        </Button>
+      ) : null}
+    </li>
+  );
+}
+
 /** Advance now only on explicit refresh to avoid page repaints from ticking. */
 export function UsageLimitsSection({
   selectedEnvironmentIds,
   hiddenProviders,
   now,
+  refreshing = false,
 }: {
   readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
   readonly hiddenProviders: ReadonlySet<UsageProviderKind>;
   readonly now: number;
+  readonly refreshing?: boolean;
 }) {
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
   const hiddenDrivers = new Set<ServerProvider["driver"]>(
@@ -414,5 +501,43 @@ export function UsageLimitsSection({
       ];
     }),
   );
-  return <UsageLimitsPooled presentations={selected} now={now} />;
+  const accounts = [...selected].flatMap(([environmentId, presentation]) =>
+    (presentation.serverConfig?.providers ?? [])
+      .filter(
+        (provider) =>
+          provider.enabled &&
+          provider.installed &&
+          provider.usageLimits &&
+          !provider.usageLimits.externalUsage &&
+          provider.usageLimits.unavailable?.reason !== "unsupported",
+      )
+      .map((provider) => (
+        <AccountReading
+          key={JSON.stringify([
+            environmentId,
+            provider.instanceId,
+            provider.auth.email,
+            provider.auth.workspaceId,
+          ])}
+          environmentId={environmentId}
+          machine={presentation.entry.target.label}
+          provider={provider}
+          connected={presentation.connection.phase === "connected"}
+          refreshing={refreshing}
+        />
+      )),
+  );
+  return (
+    <div className="flex flex-col gap-6">
+      <UsageLimitsPooled presentations={selected} now={now} />
+      {accounts.length ? (
+        <section>
+          <h2 className="text-sm font-medium">
+            <T>Account refresh status</T>
+          </h2>
+          <ul className="divide-y divide-border/50">{accounts}</ul>
+        </section>
+      ) : null}
+    </div>
+  );
 }

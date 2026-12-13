@@ -183,6 +183,56 @@ function UsageModelDialogHost({
   );
 }
 
+function DailyProviderCosts({
+  day,
+  partial,
+}: {
+  readonly day: MergedUsage["daily"][number];
+  readonly partial: boolean;
+}) {
+  const gt = useGT();
+  const locale = useLocale();
+  const date = formatDayShort(day.day, locale);
+  return (
+    <section className="mt-6 space-y-2 border-t pt-4">
+      <h2 className="text-sm font-medium">{gt`API costs on ${{ date }}`}</h2>
+      <p className="text-xs text-muted-foreground">
+        {partial
+          ? gt`Some sources are missing. Amounts cover only the available data.`
+          : gt`Across selected machines. Estimates use API rates, excluding subscription fees.`}
+      </p>
+      <ul className="divide-y divide-border/50">
+        {[...day.byProvider].map(([provider, totals]) => {
+          const unpriced = totals.unpricedRecords > 0;
+          const unknown = totals.records === 0 || totals.unpricedRecords >= totals.records;
+          const amount = formatUsd(totals.costUsd, locale);
+          return (
+            <li key={provider} className="flex items-baseline justify-between gap-3 py-2 text-sm">
+              <span className="truncate">{providerLabel(provider)}</span>
+              <span className="ms-auto text-xs text-muted-foreground">
+                {unknown
+                  ? gt`Price unavailable`
+                  : unpriced
+                    ? gt`Some prices missing`
+                    : totals.reportedRecords === totals.records
+                      ? gt`Provider reported`
+                      : gt`API estimate`}
+              </span>
+              <span className="shrink-0 tabular-nums">
+                {unknown
+                  ? gt`${{ usedTokens: formatTokens(totals.totalTokens, locale) }} tokens used`
+                  : unpriced
+                    ? gt`At least ${{ amount }}`
+                    : amount}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 export function UsagePage() {
   const [preferences, setPreferences] = useState(readUsagePagePreferences);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
@@ -371,6 +421,10 @@ export function UsagePage() {
     if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
   }, [showingLimits, connectedLimitsEnvironments]);
 
+  const dailyCosts =
+    showingLimits && canReadDiagnostics && shown
+      ? merged.daily.find((day) => day.day === shownWindow.untilDay)
+      : undefined;
   const days = enumerateDays(shownWindow.sinceDay, shownWindow.untilDay);
   const hours =
     shownWindow.sinceTime === undefined || shownWindow.untilTime === undefined
@@ -555,11 +609,15 @@ export function UsagePage() {
                     : gt`Select an environment to see usage.`}
               </p>
             ) : showingLimits ? (
-              <UsageLimitsSection
-                selectedEnvironmentIds={selectedEnvironmentIds}
-                hiddenProviders={hiddenProviders}
-                now={limitsNow}
-              />
+              <>
+                <UsageLimitsSection
+                  selectedEnvironmentIds={selectedEnvironmentIds}
+                  hiddenProviders={hiddenProviders}
+                  now={limitsNow}
+                  refreshing={isRefreshing}
+                />
+                {dailyCosts ? <DailyProviderCosts day={dailyCosts} partial={isPartial} /> : null}
+              </>
             ) : shown === null ? (
               <UsageSkeleton />
             ) : !canReadDiagnostics ? (

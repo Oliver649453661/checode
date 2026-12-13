@@ -201,19 +201,21 @@ export function startThreadNotifications(
     const tone: NotificationBadgeTone =
       kind === "completion" ? "completion" : status === "failed" ? "failed" : "attention";
     const title =
-      kind === "completion"
-        ? m(msg("Thread completed"))
-        : status === "approval"
-          ? m(msg("Approval needed"))
-          : status === "limited"
-            ? m(msg("Usage limit reached"))
-            : status === "failed"
-              ? m(msg("Thread failed"))
-              : status === "request"
-                ? m(msg("Guest request"))
-                : m(msg("Input needed"));
+      kind === "stalled"
+        ? m(msg("No thread updates for two hours"))
+        : kind === "completion"
+          ? m(msg("Thread completed"))
+          : status === "approval"
+            ? m(msg("Approval needed"))
+            : status === "limited"
+              ? m(msg("Usage limit reached"))
+              : status === "failed"
+                ? m(msg("Thread failed"))
+                : status === "request"
+                  ? m(msg("Guest request"))
+                  : m(msg("Input needed"));
     if (hasNotificationSound(mode)) {
-      void playNotificationSound(kind, () =>
+      void playNotificationSound(kind === "stalled" ? "input" : kind, () =>
         hasNotificationSound(getClientSettings().notificationMode),
       );
     }
@@ -355,6 +357,14 @@ export function startThreadNotifications(
         settled,
         completedAt: settled ? completedAt : null,
         backgroundWake: rawThread.latestRunBackgroundWake === true,
+        ...(status === "working" &&
+        rawThread.activeRunId &&
+        rawThread.activityRunStatus === "running" &&
+        !rawThread.blockedOnThreadWait &&
+        !rawThread.pendingBackgroundTasks?.length &&
+        !rawThread.runningSubagentCount
+          ? { activity: { runId: rawThread.activeRunId, stamp: thread.updatedAt } }
+          : {}),
       };
       next.set(thread.id, state);
       changed.push([prior, state]);

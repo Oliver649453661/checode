@@ -1,8 +1,14 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { collectComposerModelMentions } from "@cheche/client-runtime/composer-model-mentions";
 import { queuedRunEditBlockedReason } from "@cheche/client-runtime/queued-run-edit";
+import { queuePauseLabel, queuedRunMoves } from "@cheche/client-runtime/state/thread-workflows";
 import { resolveUserMessagePresentation } from "@cheche/client-runtime/user-message";
-import type { EnvironmentId, RunId, ThreadId } from "@cheche/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  type EnvironmentId,
+  type RunId,
+  type ThreadId,
+} from "@cheche/contracts";
 import { assistantCitationsToPlainText } from "@cheche/shared/assistantCitations";
 import {
   isAttachmentOnlyBootstrapPrompt,
@@ -24,9 +30,11 @@ import { renderRoot, Text, View, ViewController } from "nitro-ui-renderer";
 
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
+import { useEnvironmentScope } from "../../state/server.ts";
 import {
   beginQueuedRunEdit,
   removeQueuedRun,
+  reorderQueuedRun,
   resumeQueue,
   sendQueuedRunNow,
   useQueuedRunEdit,
@@ -42,6 +50,8 @@ import { loadComposerDraft } from "./Composer.tsx";
 import { useMissingWorkspace } from "./useThreadWorkspace.ts";
 
 type QueueTarget = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
+
+type QueueAction = "steer" | "edit" | "moveUp" | "moveDown" | "remove";
 
 const targetAtom = Atom.make<QueueTarget | null>(null).pipe(Atom.keepAlive);
 
@@ -73,8 +83,10 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
   const editing = useQueuedRunEdit(target);
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
   const [resuming, setResuming] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
+  const [failure, setFailure] = useState<{ reason: string; move?: boolean } | null>(null);
   const queuedRuns = workflow?.queuedRuns ?? [];
+  const canOperate = useEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope);
+  const movesFor = (index: number) => (canOperate ? queuedRunMoves(queuedRuns, index, m) : []);
   const editBlockedReason = queuedRunEditBlockedReason(
     { openQuestionCount: pendingRequests?.userInputs.length ?? 0 },
     m,
@@ -88,9 +100,10 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
     else if (hadQueuedRuns.current) uikit().dismissSheet();
   }, [queuedRuns.length]);
 
-  const act = async (runId: RunId, action: "steer" | "edit" | "remove") => {
-    if (busyRunId !== null) return;
-    const entry = queuedRuns.find(({ run }) => run.id === runId);
+  const act = async (runId: RunId, action: QueueAction) => {
+    if (resuming || busyRunId !== null) return;
+    const index = queuedRuns.findIndex(({ run }) => run.id === runId);
+    const entry = queuedRuns[index];
     if (entry === undefined) return;
     if (action === "edit") {
       if (editBlockedReason !== null) return;
@@ -119,16 +132,21 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
       uikit().dismissSheet();
       return;
     }
+    const beforeRunId = movesFor(index).find(({ id }) => id === action)?.beforeRunId;
+    if (action !== "steer" && action !== "remove" && beforeRunId === undefined) return;
     if (action === "steer" && workspaceMissing) return;
     setBusyRunId(runId);
     setFailure(null);
     const result =
-      action === "remove"
-        ? await removeQueuedRun(target, runId)
-        : await sendQueuedRunNow(target, runId);
+      beforeRunId !== undefined
+        ? await reorderQueuedRun(target, runId, beforeRunId)
+        : action === "remove"
+          ? await removeQueuedRun(target, runId)
+          : await sendQueuedRunNow(target, runId);
     setBusyRunId(null);
-    if (action === "steer" && result?._tag === "Failure") {
-      setFailure(Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again.")));
+    if (action !== "remove" && result?._tag === "Failure") {
+      const reason = Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again."));
+      setFailure({ reason, move: beforeRunId !== undefined });
     }
   };
 
@@ -137,7 +155,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
       {workflow?.isHeld && queuedRuns.length > 0 ? (
         <View key="held" layout={{ gap: 8, paddingTop: 12, paddingBottom: 12 }}>
           <Text fontSize={14} color={theme.muted}>
-            {m(msg("Queue paused"))}
+            {queuePauseLabel(workflow.holdReason, m)}
           </Text>
           <Button
             label={m(msg("Resume queue"))}
@@ -147,8 +165,11 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
               setResuming(true);
               void resumeQueue(target).then((result) => {
                 setResuming(false);
-                if (result._tag === "Failure")
-                  setFailure(Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again.")));
+                if (result._tag === "Failure") {
+                  const reason =
+                    Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again."));
+                  setFailure({ reason });
+                }
               });
             }}
           />
@@ -156,7 +177,9 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
       ) : null}
       {failure === null ? null : (
         <Text key="failure" fontSize={14} color={theme.danger} layout={{ paddingTop: 12 }}>
-          {m(msg`Could not send queued message. ${{ reason: failure }}`)}
+          {failure.move
+            ? failure.reason
+            : m(msg`Could not send queued message. ${{ reason: failure.reason }}`)}
         </Text>
       )}
       {editBlockedReason !== null && queuedRuns.length > 0 ? (
@@ -182,7 +205,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
       ) : null}
       {queuedRuns.map(({ run, text, attachments, context, message }, index) => {
         const isEditing = editing?.runId === run.id;
-        const busy = busyRunId !== null;
+        const busy = resuming || busyRunId !== null;
         const canSteer =
           !workspaceMissing &&
           (workflow?.canPromoteToSteer ?? false) &&
@@ -248,6 +271,14 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
                           },
                         ]
                       : []),
+                    ...movesFor(index).map(({ id, title, beforeRunId }) => ({
+                      id,
+                      title,
+                      systemImage: id === "moveUp" ? "chevron.up" : "chevron.down",
+                      disabled: busy || beforeRunId === undefined,
+                      group: "",
+                      on: false,
+                    })),
                     {
                       id: "edit",
                       title: m(msg({ context: "verb, menu action" })`Edit`),
@@ -265,7 +296,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
                       on: false,
                     },
                   ]}
-                  onSelect={(id) => void act(run.id, id as "steer" | "edit" | "remove")}
+                  onSelect={(id) => void act(run.id, id as QueueAction)}
                   onPress={() => void act(run.id, "edit")}
                 />
               </Pressable>

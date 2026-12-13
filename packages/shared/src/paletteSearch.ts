@@ -17,7 +17,8 @@ const COMBINING_MARKS = /\p{M}/gu;
 // Accents with no composed form ("ẹ́", "е́") survive NFC; Indic and Thai vowel signs are not among them.
 const COMBINING_ACCENTS = /[\u0300-\u036f]/g;
 // A decomposed accent ("e\u0301") stays in folded text; a query is folded composed, without it.
-const COMBINING_ACCENT = /[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\ufe20-\ufe2f]/;
+const COMBINING_ACCENT = /(?:[\u0300-\u036f]|[\u1ab0-\u1aff]|[\u1dc0-\u1dff]|[\ufe20-\ufe2f])/;
+const NON_ASCII = /[\u0080-\uffff]/;
 // Emoji and other symbols can be searched for, so they start words too.
 const SYMBOL = /\p{So}/u;
 const JOIN_CONTROL = /[\u200C\u200D]/;
@@ -27,8 +28,9 @@ const CURLY_APOSTROPHES = /[\u2018\u2019]/g;
 interface SearchField {
   /** Case- and accent-folded text, one UTF-16 unit per source unit. */
   readonly text: string;
-  /** 1 where a word starts in `text`. */
-  readonly wordStarts: Uint8Array;
+  /** One bit per UTF-16 position. Short names need no separate allocation. */
+  readonly wordStarts: number | Uint32Array;
+  readonly firstWordStart: number;
   readonly accented: boolean;
 }
 
@@ -43,6 +45,7 @@ export interface SearchRange {
 // field is a few bytes per character.
 const fieldCache = new Map<string, SearchField>();
 const FIELD_CACHE_LIMIT = 100_000;
+let evictionCursor: MapIterator<string> | undefined;
 
 // Letters with a stroke or no dot do not decompose, so NFKD leaves them; each has one plain look-alike.
 const STROKE_LETTERS: Readonly<Record<string, string>> = {
@@ -71,8 +74,10 @@ function foldCharacter(character: string): string {
  * letter that folds to more or less than one unit ("ß", "ﬁ") stays as it is.
  */
 function foldInPlace(text: string): string {
+  // Unified Han ideographs in these two blocks have no case or compatibility
+  // decomposition. Keep compatibility ideographs and kana on the full path.
   return text
-    .replace(/[\u0080-\uffff]/g, (character) => {
+    .replace(/[\u0080-\u33ff\u4dc0-\u4dff\ua000-\uffff]/g, (character) => {
       const folded = foldCharacter(character);
       return folded.length === 1 ? folded : character;
     })
@@ -137,12 +142,12 @@ function isWordStart(
     (ALPHANUMERIC.test(character) || SYMBOL.test(character)) &&
     !afterApostrophe &&
     (previous === "" ||
+      isCjk(character) ||
       !continuesWord(previous, character) ||
       (LOWERCASE.test(previous) && UPPERCASE.test(character)) ||
       // The last capital of an acronym starts the next word: "JSONSchema".
       (UPPERCASE.test(previous) && UPPERCASE.test(character) && LOWERCASE.test(next)) ||
-      DIGIT.test(previous) !== DIGIT.test(character) ||
-      isCjk(character))
+      DIGIT.test(previous) !== DIGIT.test(character))
   );
 }
 
@@ -154,28 +159,72 @@ function skipAccents(characters: ArrayLike<string>, from: number): number {
   return position;
 }
 
+function hasWordStart(field: SearchField, index: number): boolean {
+  const bits = field.wordStarts;
+  const word = typeof bits === "number" ? (index < 32 ? bits : 0) : (bits[index >>> 5] ?? 0);
+  return (word & (1 << (index & 31))) !== 0;
+}
+
+const ASCII_DIGIT = 1;
+const ASCII_UPPER = 2;
+const ASCII_LOWER = 3;
+const ASCII_KIND = new Uint8Array(128)
+  .fill(ASCII_DIGIT, 48, 58)
+  .fill(ASCII_UPPER, 65, 91)
+  .fill(ASCII_LOWER, 97, 123);
+
 function foldSearchField(source: string): SearchField {
-  const wordStarts = new Uint8Array(source.length);
-  const characters = Array.from(source);
+  let wordStarts: number | Uint32Array =
+    source.length <= 32 ? 0 : new Uint32Array(Math.ceil(source.length / 32));
+  let firstWordStart = -1;
+  const mark = (index: number) => {
+    if (firstWordStart === -1) firstWordStart = index;
+    if (typeof wordStarts === "number") wordStarts |= 1 << index;
+    else wordStarts[index >>> 5]! |= 1 << (index & 31);
+  };
+  if (!NON_ASCII.test(source)) {
+    // The ASCII subset of isWordStart needs no Unicode property tests or accent lookahead.
+    let previous = 0;
+    let before = 0;
+    for (let i = 0; i < source.length; i++) {
+      const kind = ASCII_KIND[source.charCodeAt(i)]!;
+      if (
+        kind !== 0 &&
+        (previous === 0
+          ? before === 0 || source[i - 1] !== "'"
+          : (kind === ASCII_DIGIT) !== (previous === ASCII_DIGIT) ||
+            (kind === ASCII_UPPER &&
+              (previous === ASCII_LOWER || ASCII_KIND[source.charCodeAt(i + 1)] === ASCII_LOWER)))
+      )
+        mark(i);
+      before = previous;
+      previous = kind;
+    }
+    return { text: source.toLowerCase(), wordStarts, firstWordStart, accented: false };
+  }
+  const characters = /[\u{10000}-\u{10ffff}]/u.test(source) ? Array.from(source) : source;
+  const accented = COMBINING_ACCENT.test(source);
   // A decomposed accent takes its letter's place, so "Cafe\u0301Tools" splits as "CaféTools" does.
   let beforePrevious = "";
   let previous = "";
   let index = 0;
   let nextPosition = 0;
-  for (const [position, character] of characters.entries()) {
+  for (let position = 0; position < characters.length; position++) {
+    const character = characters[position]!;
     // One cursor per accent run: rescanning it from every mark is quadratic.
-    if (nextPosition <= position) nextPosition = skipAccents(characters, position + 1);
+    if (!accented) nextPosition = position + 1;
+    else if (nextPosition <= position) nextPosition = skipAccents(characters, position + 1);
     const next = characters[nextPosition] ?? "";
     if (isWordStart(beforePrevious, previous, character, next)) {
-      wordStarts[index] = 1;
+      mark(index);
     }
-    if (!COMBINING_ACCENT.test(character) || previous === "") {
+    if (!accented || !COMBINING_ACCENT.test(character) || previous === "") {
       beforePrevious = previous;
       previous = character;
     }
     index += character.length;
   }
-  return { text: foldInPlace(source), wordStarts, accented: COMBINING_ACCENT.test(source) };
+  return { text: foldInPlace(source), wordStarts, firstWordStart, accented };
 }
 
 function prepareSearchField(source: string): SearchField {
@@ -184,7 +233,10 @@ function prepareSearchField(source: string): SearchField {
   // Oldest first out. A read does not re-insert: that would cost more than the
   // fold it saves, and the limit holds far more fields than a keystroke reads.
   if (fieldCache.size >= FIELD_CACHE_LIMIT) {
-    fieldCache.delete(fieldCache.keys().next().value!);
+    // A live Map iterator sees later insertions. Restarting it on each miss
+    // repeatedly scans all the deleted slots at the front of a full cache.
+    evictionCursor ??= fieldCache.keys();
+    fieldCache.delete(evictionCursor.next().value!);
   }
   const field = foldSearchField(source);
   fieldCache.set(source, field);
@@ -240,7 +292,11 @@ function exactPhrase(normalizedQuery: string): string | null {
 
 function wordEnd(field: SearchField, index: number): number {
   let end = index + 1;
-  while (end < field.text.length && !field.wordStarts[end] && ALPHANUMERIC.test(field.text[end]!)) {
+  while (
+    end < field.text.length &&
+    !hasWordStart(field, end) &&
+    ALPHANUMERIC.test(field.text[end]!)
+  ) {
     end++;
   }
   return end;
@@ -308,14 +364,14 @@ function matchToken(
     if (end === -1) continue;
     // A token that opens with punctuation (".ts") brings its own boundary, as in messages.
     if (
-      field.wordStarts[index] ||
+      hasWordStart(field, index) ||
       (ownBoundary ??= !ALPHANUMERIC.test(token[0]!) && !SYMBOL.test(token[0]!))
     ) {
       // Whole when the match ends where a word ends: "t3c" is a prefix of
       // "checode", ".ts" whole in "index.ts" but a prefix in "parser.tsx".
       const whole =
         end >= field.text.length ||
-        field.wordStarts[end] === 1 ||
+        hasWordStart(field, end) ||
         !ALPHANUMERIC.test(field.text[end]!);
       let runEnd = index + token.length;
       for (let at = end; at < field.text.length && ALPHANUMERIC.test(field.text[at]!); runEnd++)
@@ -339,7 +395,7 @@ function matchToken(
   // Numbers skip typos to keep pull requests distinct. Words with digits ("checode") do not.
   if (LETTER.test(token)) {
     for (let index = 0; index < field.text.length; index++) {
-      if (!field.wordStarts[index]) continue;
+      if (!hasWordStart(field, index)) continue;
       // People rarely mistype the first letter, so a typo keeps it, unless it
       // swaps the first two of a longer word ("ing" is not "nig…").
       const first = field.text[index];
@@ -381,7 +437,7 @@ function matchJoinedWords(field: SearchField, token: string): TokenMatch | null 
     start !== -1;
     start = field.text.indexOf(token[0]!, start + 1)
   ) {
-    if (!field.wordStarts[start]) continue;
+    if (!hasWordStart(field, start)) continue;
     const runs: SearchRange[] = [];
     let at = start;
     let rest = token;
@@ -401,7 +457,7 @@ function matchJoinedWords(field: SearchField, token: string): TokenMatch | null 
           rest.length <= wordEnd(field, at + 1) - at - 1 &&
           field.text.startsWith(rest, at + 1);
         if (endsAfterApostrophe) at++;
-        else while (at < field.text.length && !field.wordStarts[at]) at++;
+        else while (at < field.text.length && !hasWordStart(field, at)) at++;
       } else {
         break;
       }
@@ -411,7 +467,7 @@ function matchJoinedWords(field: SearchField, token: string): TokenMatch | null 
     if (
       last.end === wordEnd(field, last.start) ||
       last.end - last.start >= 3 ||
-      start === field.wordStarts.indexOf(1) ||
+      start === field.firstWordStart ||
       runs.slice(0, -1).every((run) => run.end - run.start >= 3)
     ) {
       return { score: JOINED_WORDS, start, end: last.end, letters: runs };
@@ -506,13 +562,10 @@ function wordEndAt(text: string, word: string, at: number): number {
   let end = at;
   let afterLetter = false;
   for (let index = 0; index < word.length; index++) {
-    while (
-      afterLetter &&
-      end < text.length &&
-      word[index] !== text[end] &&
-      COMBINING_ACCENT.test(text[end]!)
-    ) {
-      end++;
+    if (afterLetter) {
+      while (end < text.length && word[index] !== text[end] && COMBINING_ACCENT.test(text[end]!)) {
+        end++;
+      }
     }
     if (word[index] !== text[end]) return -1;
     if (!COMBINING_ACCENT.test(text[end]!)) afterLetter = ALPHANUMERIC.test(text[end]!);
@@ -532,7 +585,7 @@ function findWholePhrase(field: SearchField, words: ReadonlyArray<string>): Sear
     start !== -1;
     start = text.indexOf(first[0]!, start + 1)
   ) {
-    if (!field.wordStarts[start] && !ownBoundary) continue;
+    if (!hasWordStart(field, start) && !ownBoundary) continue;
     let end = wordEndAt(text, first, start);
     for (let word = 1; word < words.length && end !== -1; word++) {
       let separator = end;
@@ -547,7 +600,7 @@ function findWholePhrase(field: SearchField, words: ReadonlyArray<string>): Sear
     const endsWord =
       end >= text.length ||
       (!marksContinueWord(text, end) &&
-        (field.wordStarts[end] === 1 || !ALPHANUMERIC.test(text[end]!)));
+        (hasWordStart(field, end) || !ALPHANUMERIC.test(text[end]!)));
     if (endsWord) return { start, end };
   }
   return null;
@@ -760,7 +813,6 @@ export function isMessagePhraseMatch(quality: number | undefined): boolean {
   return (quality ?? 0) >= 1 + MESSAGE_PHRASE_BONUS;
 }
 
-const NON_ASCII = /[\u0080-\uffff]/;
 // A message token shorter than this must start a word: "fts" is not in "drafts".
 const MESSAGE_WORD_START_LENGTH = 4;
 const MESSAGE_PREFIX = 0.8;
@@ -962,10 +1014,11 @@ export function messageMatcher(query: string): (text: string) => MessageMatch | 
       let found = findMessageToken(text, plain, token, tokens.length === 1);
       // Accents typed or left out: "cafe" finds "Café", also after "cafeteria".
       if (found?.quality !== 1 && foldedToken.length > 0 && (nonAscii || NON_ASCII.test(text))) {
+        decomposed ??= DROPPED_ACCENT.test(text);
         const foldedFound = findMessageToken(
           text,
           (folded ??= foldInPlace(text)),
-          (decomposed ??= DROPPED_ACCENT.test(text)) ? accented : foldedToken,
+          decomposed ? accented : foldedToken,
           tokens.length === 1,
         );
         if (foldedFound !== null && (found === null || foldedFound.quality >= found.quality)) {
@@ -1091,7 +1144,7 @@ export function findSearchTokenRanges(text: string, query: string): SearchRange[
       // An exact single word lights up only as a whole word, as it matches.
       const skipped = exact
         ? !startsWordAt(text, start) || !endsWordAt(end)
-        : needsWordStart && !ownBoundary && !field.wordStarts[start];
+        : needsWordStart && !ownBoundary && !hasWordStart(field, start);
       if (skipped || isInteriorHexHit(start, end)) continue;
       // Keep trailing decomposed accents inside the highlight so splitSearchText never detaches them.
       const matchEnd =

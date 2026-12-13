@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodePath from "@effect/platform-node/NodePath";
 import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -36,13 +37,15 @@ describe("tailClaudeTaskOutput", () => {
         }).pipe(Effect.forkScoped);
 
         yield* fileSystem.makeDirectory(tasks, { recursive: true });
-        // Split the two-byte é across writes.
-        const encoded = new TextEncoder().encode("café 1\n");
+        // Split a two-byte character and a three-byte character across separate writes.
+        const encoded = new TextEncoder().encode("café 中文 1\n");
         yield* fileSystem.writeFile(file, encoded.subarray(0, 4));
         assert.equal(yield* Queue.take(chunks), "caf");
 
+        yield* fileSystem.writeFile(file, encoded.subarray(0, 8));
+        assert.equal(yield* Queue.take(chunks), "é ");
         yield* fileSystem.writeFile(file, encoded);
-        assert.equal(yield* Queue.take(chunks), "é 1\n");
+        assert.equal(yield* Queue.take(chunks), "中文 1\n");
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -76,6 +79,22 @@ describe("tailClaudeTaskOutput", () => {
 });
 
 describe("claudeTaskOutputRoot", () => {
+  it.effect("uses the Windows agent's local temp root, including per-instance overrides", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const root = (environment: Record<string, string>) =>
+        claudeTaskOutputRoot(environment, path, "D:\\work", "win32");
+      assert.equal(root({ TEMP: "D:\\scratch", TMP: "D:\\fallback" }), "D:\\scratch\\claude");
+      assert.equal(
+        root({ CLAUDE_CODE_TMPDIR: ".tmp", TEMP: "D:\\scratch" }),
+        "D:\\work\\.tmp\\claude",
+      );
+      assert.equal(root({ TMP: "E:\\agent" }), "E:\\agent\\claude");
+      assert.isUndefined(root({ TEMP: "\\\\fileserver\\share" }));
+      assert.isUndefined(root({}));
+    }).pipe(Effect.provide(NodePath.layerWin32)),
+  );
+
   it.effect.skipIf(process.getuid === undefined)(
     "uses the temp dir Claude Code resolves from its environment on each platform",
     () =>

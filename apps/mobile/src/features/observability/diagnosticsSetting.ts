@@ -8,12 +8,15 @@ export function setConnectionTracesEnabled(enabled: boolean): void {
   sending = enabled;
 }
 
-// Imported lazily so the persistence graph never runs ahead of the imports `index.ts` orders first.
-void import("../../persistence/imperative")
-  .then(({ loadPreferences }) => loadPreferences())
-  .then((preferences) => {
+// Persistence builds the runtime, which imports this module for its trace gate.
+// Reading at module evaluation time can see a half-initialized preferences API.
+export async function loadConnectionTracesSetting() {
+  if (changedSinceLoad) return;
+  try {
+    const { loadPreferences } = await import("../../persistence/imperative");
+    const preferences = await loadPreferences();
     if (!changedSinceLoad) sending = preferences.connectionTracesEnabled !== false;
-  })
-  .catch((error: unknown) => {
+  } catch (error) {
     console.warn("[tracing] could not read the connection traces setting", error);
-  });
+  }
+}

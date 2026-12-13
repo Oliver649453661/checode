@@ -865,14 +865,55 @@ describe("deriveAvailableRevertTurnCounts", () => {
           taskFolder: { projectIsWorktree: false },
         }),
       ).toBeNull();
+      // The source provider can persist a failed turn's own snapshot. The destination still
+      // needs its original inline handoff, and an unrelated snapshot must not unlock a rewind.
+      if (delivered) {
+        const { conversationOnly: _conversationOnly, ...boundary } = state.checkpoints[0]!;
+        const snapshot = {
+          ...boundary,
+          runId: a.id,
+          appRunOrdinal: a.ordinal,
+          nodeId: NodeId.make("source-node"),
+        };
+        const captured = {
+          ...state,
+          runs: [
+            { ...state.runs[0]!, checkpointId: snapshot.id, rootNodeId: snapshot.nodeId },
+            ...state.runs.slice(1),
+          ],
+          checkpoints: [snapshot, ...state.checkpoints.slice(1)],
+        };
+        expect(deriveAvailableRevertTurnCounts(captured).get(a.id)).toBe(
+          handoffDelivery === "inline" ? 1 : undefined,
+        );
+        expect(
+          deriveAvailableRevertTurnCounts({
+            ...captured,
+            checkpoints: [{ ...snapshot, id: CheckpointId.make("other") }],
+          }).has(a.id),
+        ).toBe(false);
+      }
     },
   );
 
   it("offers the thread start and runs whose latest turn is on the active provider thread", () => {
-    const available = deriveAvailableRevertTurnCounts(
-      projection({ providerSessionId: ProviderSessionId.make("session") }),
-    );
+    const state = projection({ providerSessionId: ProviderSessionId.make("session") });
+    const available = deriveAvailableRevertTurnCounts(state);
     expect([...available.values()].toSorted()).toEqual([0, 1, 3]);
+    // A legacy turn can be linked only by its attempt. Another attempt may point at a
+    // superseded turn, which must not override the latest turn's provider ownership.
+    const legacy = {
+      ...state,
+      attempts: state.attempts.map((attempt) => ({
+        ...attempt,
+        providerTurnId:
+          state.providerTurns.find((turn) => turn.runAttemptId === attempt.id)?.id ?? null,
+      })),
+      providerTurns: state.providerTurns.map((turn, index) =>
+        index === 0 ? { ...turn, runAttemptId: null } : turn,
+      ),
+    };
+    expect(deriveAvailableRevertTurnCounts(legacy)).toEqual(available);
   });
 });
 

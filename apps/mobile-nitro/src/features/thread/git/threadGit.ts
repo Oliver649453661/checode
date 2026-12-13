@@ -48,7 +48,7 @@ import {
   threadEnvironment,
 } from "../../../state/threads.ts";
 import { vcsActionManager, vcsEnvironment } from "../../../state/vcs.ts";
-import { hideToast, showAlert, showToast } from "../../../ui/uikit.ts";
+import { showAlert, showTimedToast } from "../../../ui/uikit.ts";
 
 type Navigation = StackNavigationProp<DetailRoutes>;
 
@@ -131,18 +131,17 @@ export function useThreadGit(threadRef: ScopedThreadRef) {
 }
 
 const RESULT_DISMISS_MS = 5_000;
-let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** apps/mobile's git result toast: five seconds, with View when the action left a PR. */
 function showResult(title: string, description?: string, prUrl?: string, onOpen?: () => void) {
-  clearTimeout(toastTimer);
-  showToast({
-    message: description ? `${title}\n${description}` : title,
-    actionTitle: prUrl ? m(msg({ context: "verb, opens the pull request" })`View`) : "",
-    onAction: () => onOpen?.(),
-    onDismiss: () => clearTimeout(toastTimer),
-  });
-  toastTimer = setTimeout(hideToast, RESULT_DISMISS_MS);
+  showTimedToast(
+    {
+      message: description ? `${title}\n${description}` : title,
+      actionTitle: prUrl ? m(msg({ context: "verb, opens the pull request" })`View`) : "",
+      onAction: () => onOpen?.(),
+    },
+    RESULT_DISMISS_MS,
+  );
 }
 
 function showFailure(message: string) {

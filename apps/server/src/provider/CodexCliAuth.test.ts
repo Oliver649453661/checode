@@ -7,6 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Stream from "effect/Stream";
 
 import { makeCodexCliAuth } from "./CodexCliAuth.ts";
@@ -31,31 +32,37 @@ const makeHarness = Effect.fn("CodexCliAuth.test.makeHarness")(function* (
   const path = yield* Path.Path;
   const dir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-codex-login-" });
   const log = path.join(dir, "requests.jsonl");
-  const binaryPath = path.join(dir, "codex");
   const peer = path.join(import.meta.dirname, "testFixtures", "codexLoginMockPeer.mjs");
-  yield* fileSystem.writeFileString(
-    binaryPath,
-    `#!/bin/sh\nexec "${process.execPath}" "${peer}" "$@"\n`,
+  // Spawn the protocol fixture directly so cancellation targets its real PID on every OS.
+  const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const fixture = ChildProcessSpawner.make((command) =>
+    ChildProcess.isStandardCommand(command) && command.command === process.execPath
+      ? delegate.spawn(
+          ChildProcess.make(process.execPath, [peer, ...command.args], command.options),
+        )
+      : delegate.spawn(command),
   );
-  yield* fileSystem.chmod(binaryPath, 0o755);
   let changed = 0;
   const controller = yield* makeCodexCliAuth({
     instanceId,
     credentialKey: "codex:test",
     launch: {
-      binaryPath: options.missingBinary ? path.join(dir, "missing-codex") : binaryPath,
+      binaryPath: options.missingBinary ? path.join(dir, "missing-codex") : process.execPath,
       homePath: dir,
       environment: { Che_CODEX_LOGIN_LOG: log, Che_CODEX_LOGIN_SCENARIO: scenario },
     },
     onChanged: Effect.sync(() => {
       changed += 1;
     }),
-  });
+  }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fixture));
   const phase = (phase: ProviderAuthState["phase"]) =>
     controller.subscribe("owner").pipe(
-      Stream.filter((state) => state.phase === phase),
+      Stream.filter((state) => state.phase === phase || state.phase === "failed"),
       Stream.runHead,
       Effect.map(Option.getOrThrow),
+      Effect.tap((state) =>
+        Effect.sync(() => assert.equal(state.phase, phase, state.message ?? "")),
+      ),
     );
   const requests = fileSystem.readFileString(log).pipe(
     Effect.map((text) =>

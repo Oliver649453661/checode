@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { OrchestrationV2ThreadProjection } from "@cheche/contracts";
+import { RunId, type OrchestrationV2ThreadProjection } from "@cheche/contracts";
 
 import {
   canForkProjectedAssistantItem,
   deriveThreadQueueWorkflowState,
+  getUserQueuedThreadRuns,
   resolveLatestMergeBackRun,
+  queuedRunMoves,
   threadCanSteer,
   threadSupportsProviderHandoff,
 } from "./threadWorkflows.ts";
@@ -33,6 +35,54 @@ const capabilities = (input?: {
   }) as never;
 
 describe("thread workflows", () => {
+  it("tracks reordered runs, late messages, automatic holds and immutable run replacements", () => {
+    const projection = {
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        { id: "early", status: "queued", ordinal: 1, queuePosition: 2, userMessageId: "a" },
+        {
+          id: "auto",
+          status: "queued",
+          ordinal: 2,
+          userMessageId: "n",
+          queueHeld: true,
+          queueHoldReason: "restart",
+        },
+        { id: "late", status: "queued", ordinal: 3, queuePosition: 1, userMessageId: "b" },
+        { id: "completion", status: "queued", ordinal: 4, userMessageId: "c" },
+      ],
+      messages: [
+        { id: "n", text: "Background", notification: {} },
+        { id: "a", text: "Earlier" },
+        { id: "c", text: "Completion", delegatedCompletion: {} },
+      ],
+      turnItems: [],
+      providerThreads: [],
+      providerSessions: [],
+      providerTurns: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    expect(getUserQueuedThreadRuns(projection).map((run) => run.id)).toEqual(["early", "late"]);
+    const initial = deriveThreadQueueWorkflowState(projection);
+    expect(initial.holdReason).toBe("restart");
+    expect(initial.queuedRuns.map((row) => row.text)).toEqual(["Queued message", "Earlier"]);
+    const received = {
+      ...projection,
+      messages: [
+        ...projection.messages,
+        { id: "b", text: "Arrived", context: { guest: { text: "Guest" } } },
+      ],
+    } as unknown as OrchestrationV2ThreadProjection;
+    expect(deriveThreadQueueWorkflowState(received).queuedRuns.map((row) => row.text)).toEqual([
+      "Guest",
+      "Earlier",
+    ]);
+    const resumed = { ...received, runs: received.runs.slice(0, 1) };
+    const current = deriveThreadQueueWorkflowState(resumed);
+    expect(current.isHeld).toBe(false);
+    expect(current.queuedRuns.map((row) => row.text)).toEqual(["Earlier"]);
+    expect(deriveThreadQueueWorkflowState(projection)).toEqual(initial);
+  });
+
   it.each([
     ["queue only", { queued: true }, false, false, false],
     ["session still attaching", undefined, false, false, true],
@@ -456,4 +506,18 @@ describe("thread workflows", () => {
       expect(resolveLatestMergeBackRun(projection)).toBeNull();
     },
   );
+
+  it("resolves queued run reorder targets for move up and move down", () => {
+    const a = RunId.make("run-a");
+    const b = RunId.make("run-b");
+    const c = RunId.make("run-c");
+    const queued = [a, b, c].map((id) => ({ run: { id } }));
+    const targets = (index: number) =>
+      queuedRunMoves(queued, index).map((move) => move.beforeRunId);
+    expect(targets(0)).toEqual([undefined, c]);
+    expect(targets(1)).toEqual([a, null]);
+    expect(targets(2)).toEqual([b, undefined]);
+    expect(targets(-1)).toEqual([]);
+    expect(queuedRunMoves(queued.slice(0, 1), 0)).toEqual([]);
+  });
 });

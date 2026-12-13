@@ -2,7 +2,7 @@ import type { OrchestrationV2Run, OrchestrationV2TurnItem } from "@cheche/contra
 import * as DateTime from "effect/DateTime";
 
 import { FEEDBACK_TRACE_TURNS, type FeedbackTrace, resolveCheToolName } from "./FeedbackReport.ts";
-import { scrubFeedbackText } from "./scrubFeedback.ts";
+import { type FeedbackSensitiveValue, scrubFeedbackText } from "./scrubFeedback.ts";
 
 const MAX_ENTRIES = 80;
 const MAX_TEXT_CHARS = 1_000;
@@ -71,7 +71,7 @@ export const buildFeedbackTrace = (input: {
   readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
   readonly turns: number;
   readonly withText: boolean;
-  readonly sensitive: ReadonlyArray<string>;
+  readonly sensitive: ReadonlyArray<FeedbackSensitiveValue>;
   readonly cheTools: ReadonlyArray<string>;
   readonly driverOf: (run: OrchestrationV2Run) => string | undefined;
   readonly submittingRunId: OrchestrationV2Run["id"];

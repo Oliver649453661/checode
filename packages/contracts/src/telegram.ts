@@ -1,5 +1,8 @@
 import * as Schema from "effect/Schema";
 import { ThreadId } from "./baseSchemas.ts";
+import { ChatFileAttachment } from "./chatAttachment.ts";
+
+export const TELEGRAM_ATTACHMENT_LIMIT = 20 * 1024 * 1024;
 
 export const TelegramBotCommand = Schema.Union([
   Schema.Struct({ action: Schema.Literal("list") }),
@@ -12,6 +15,12 @@ export const TelegramBotCommand = Schema.Union([
     pinModel: Schema.Boolean,
   }),
   Schema.Struct({ action: Schema.Literal("disconnect"), botId: Schema.String }),
+  Schema.Struct({
+    action: Schema.Literal("sendFile"),
+    botId: Schema.String,
+    bindingId: Schema.String,
+    attachment: ChatFileAttachment,
+  }),
 ]);
 export type TelegramBotCommand = typeof TelegramBotCommand.Type;
 
@@ -24,6 +33,8 @@ export const TelegramBotResult = Schema.Struct({
       paired: Schema.Boolean,
       model: Schema.NullOr(Schema.String),
       configured: Schema.Boolean,
+      /** Ties an explicit file send to the pairing selected before the upload began. */
+      bindingId: Schema.optionalKey(Schema.String),
     }),
   ),
   pairingLink: Schema.optionalKey(Schema.String),

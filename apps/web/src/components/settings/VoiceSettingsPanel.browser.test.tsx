@@ -396,6 +396,8 @@ it("tests the selected model after download and preserves its transcript across 
 it.each([{ tier: "cpu", legacy: false }] as const)(
   "loads relay models using the server tier $tier (legacy: $legacy)",
   async ({ tier, legacy }) => {
+    // Both fixtures carry English measurements only. The host may prefer other languages.
+    using _languages = vi.spyOn(navigator, "languages", "get").mockReturnValue(["en-US"]);
     const target = new RelayConnectionTarget({
       environmentId: EnvironmentId.make("voice-relay"),
       label: "MacBook Pro",

@@ -1,12 +1,9 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
-import {
-  DEFAULT_SERVER_SETTINGS,
-  ProviderDriverKind,
-  ProviderInstanceId,
-} from "@cheche/contracts";
+import { DEFAULT_SERVER_SETTINGS, ProviderDriverKind, ProviderInstanceId } from "@cheche/contracts";
 import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { SpawnExecutableResolution } from "@cheche/shared/shell";
@@ -54,15 +51,42 @@ function settings(input: Partial<AcpRegistrySettings> = {}): AcpRegistrySettings
   });
 }
 
+// The fixtures model a Linux PATH. On Windows use sh for the two fixture scripts and
+// keep their filesystem writes on the drive that owns the scoped temporary directory.
+const fixtureShell = Layer.effect(
+  ChildProcessSpawner.ChildProcessSpawner,
+  Effect.gen(function* () {
+    const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const drive = HostProcess.WorkingDirectory.defaultValue().slice(0, 2);
+    const host = HostProcess.Environment.defaultValue();
+    return ChildProcessSpawner.make((command) => {
+      if (
+        !ChildProcess.isStandardCommand(command) ||
+        !/\/(?:fake-node\/bin\/npm|fake-uv\/bin\/uv)$/.test(command.command)
+      ) {
+        return delegate.spawn(command);
+      }
+      return delegate.spawn(
+        ChildProcess.make("sh.exe", [drive + command.command, ...command.args], {
+          ...command.options,
+          shell: false,
+          env: { ...command.options.env, PATH: host.PATH, FAKE_HOST_DRIVE: drive },
+        }),
+      );
+    });
+  }),
+).pipe(Layer.provide(NodeServices.layer));
+
 function layerResolver(
   execute: Parameters<typeof HttpClient.make>[0],
   environment: NodeJS.ProcessEnv = process.env,
 ) {
   return Layer.mergeAll(
-    NodeServices.layer,
+    posixFixtureServices,
+    HostProcess.Platform.defaultValue() === "win32" ? fixtureShell : Layer.empty,
     NodeCrypto.layer,
     TestProviderHost.layer().pipe(
-      Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Layer.provide(Layer.mergeAll(posixFixtureServices, NodeCrypto.layer)),
     ),
     Layer.succeed(HostProcess.Platform, "linux"),
     Layer.succeed(HostProcess.Architecture, "x64"),
@@ -87,9 +111,7 @@ const makeFakeNpmToolchain = Effect.fn("AcpRegistrySupport.test.makeFakeNpmToolc
   yield* fileSystem.makeDirectory(globalPrefix, { recursive: true });
   yield* fileSystem.writeFileString(logPath, "");
   yield* fileSystem.copyFile(
-    yield* path.fromFileUrl(
-      new URL("./testing/AcpRegistrySupport.npm.fixture.sh", import.meta.url),
-    ),
+    path.join(import.meta.dirname, "testing", "AcpRegistrySupport.npm.fixture.sh"),
     npmPath,
   );
   yield* fileSystem.chmod(npmPath, 0o755);
@@ -127,7 +149,7 @@ const makeFakeUvToolchain = Effect.fn("AcpRegistrySupport.test.makeFakeUvToolcha
   yield* fileSystem.makeDirectory(toolchainBin, { recursive: true });
   yield* fileSystem.writeFileString(logPath, "");
   yield* fileSystem.copyFile(
-    yield* path.fromFileUrl(new URL("./testing/AcpRegistrySupport.uv.fixture.sh", import.meta.url)),
+    path.join(import.meta.dirname, "testing", "AcpRegistrySupport.uv.fixture.sh"),
     uvPath,
   );
   yield* fileSystem.chmod(uvPath, 0o755);
@@ -295,7 +317,7 @@ describe("AcpRegistrySupport", () => {
         cacheDir,
         toolsDir: `${cacheDir}/tools`,
         registryUrl,
-      });
+      }).pipe(Effect.provideService(HostProcess.Platform, HostProcess.Platform.defaultValue()));
       const environment = { PATH: cacheDir };
       const unconfigured = decodeAcpRegistrySettings({ source: "local" });
       expect(yield* resolver.inspect(unconfigured, environment)).toEqual({
@@ -787,10 +809,10 @@ describe("AcpRegistrySupport", () => {
       Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
-          NodeServices.layer,
+          posixFixtureServices,
           NodeCrypto.layer,
           TestProviderHost.layer().pipe(
-            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            Layer.provide(Layer.mergeAll(posixFixtureServices, NodeCrypto.layer)),
           ),
         ),
       ),
@@ -1320,11 +1342,12 @@ describe("AcpRegistrySupport", () => {
       yield* fileSystem.makeDirectory(`${cacheDir}/acp-registry`, { recursive: true });
       yield* fileSystem.writeFileString(`${cacheDir}/acp-registry/registry.json`, makeRegistry(v1));
 
+      const toolchain = yield* makeFakeNpmToolchain(cacheDir);
       const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
         cacheDir,
         toolsDir: `${cacheDir}/tools`,
         registryUrl,
-      });
+      }).pipe(Effect.provideService(HostProcess.Environment, toolchain.environment));
 
       expect(yield* resolver.inspect(settings())).toMatchObject({
         status: "ready",

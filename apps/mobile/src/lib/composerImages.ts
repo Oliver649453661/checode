@@ -339,6 +339,7 @@ export async function removeDocumentPickerCacheFiles(uris: ReadonlyArray<string>
 export async function pickComposerFiles(input: {
   readonly existingCount: number;
   readonly maxBytes?: number;
+  readonly resizeImages?: boolean;
   readonly acceptSelection?: () => boolean;
 }): Promise<{
   readonly files: ReadonlyArray<DraftComposerAttachment>;
@@ -407,7 +408,11 @@ export async function pickComposerFiles(input: {
         }
         let fileUri = attachment.fileUri;
         try {
-          const candidate = await fitComposerImageFile({ uri: fileUri, mimeType });
+          const candidate = await fitComposerImageFile({
+            uri: fileUri,
+            mimeType,
+            resize: input.resizeImages,
+          });
           const fitted =
             candidate !== null && candidate.sizeBytes <= PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
               ? candidate
@@ -448,7 +453,10 @@ async function loadImagePicker() {
   }
 }
 
-export async function pickComposerImages(input: { readonly existingCount: number }): Promise<{
+export async function pickComposerImages(input: {
+  readonly existingCount: number;
+  readonly resizeImages?: boolean;
+}): Promise<{
   readonly images: ReadonlyArray<DraftComposerImageAttachment>;
   readonly error: string | null;
 }> {
@@ -472,6 +480,7 @@ async function isCameraUnavailableIosSimulator(): Promise<boolean> {
 export async function pickComposerMedia(input: {
   readonly existingCount: number;
   readonly source?: ComposerMediaSource;
+  readonly resizeImages?: boolean;
   readonly maxVideoBytes?: number;
   readonly acceptSelection?: () => boolean;
 }): Promise<{
@@ -612,6 +621,7 @@ export async function pickComposerMedia(input: {
         const fitted = await fitComposerImageFile({
           uri: asset.uri,
           mimeType: originalMimeType,
+          resize: input.resizeImages,
         });
         image = {
           sizeBytes: fitted?.sizeBytes ?? sourceBytes!,
@@ -620,7 +630,9 @@ export async function pickComposerMedia(input: {
           uri: fitted?.uri ?? asset.uri,
         };
       } else {
-        const rendered = await renderPhotoFile(asset.uri);
+        const rendered = await renderPhotoFile(asset.uri, "jpeg", {
+          resize: input.resizeImages,
+        });
         image = {
           sizeBytes: rendered.sizeBytes,
           mimeType: "image/jpeg",
@@ -695,6 +707,7 @@ export async function convertPastedImagesToAttachments(input: {
   readonly uris: ReadonlyArray<string>;
   readonly existingCount?: number;
   readonly previewNames?: ReadonlyArray<string>;
+  readonly resizeImages?: boolean;
 }): Promise<{
   readonly attachments: ReadonlyArray<DraftComposerImageAttachment>;
   readonly error: string | null;
@@ -728,9 +741,19 @@ export async function convertPastedImagesToAttachments(input: {
       let mimeType = isProviderSendTurnSupportedImageMimeType(sourceMimeType)
         ? sourceMimeType
         : "image/jpeg";
-      const rendered = mimeType === sourceMimeType ? null : await renderPhoto(uri);
+      const rendered =
+        mimeType === sourceMimeType
+          ? null
+          : await renderPhoto(uri, "jpeg", { resize: input.resizeImages });
       const pastedBase64 = rendered?.base64 ?? previewBase64 ?? (await file.base64());
-      const fitted = rendered ?? (await fitComposerImage({ uri, mimeType, base64: pastedBase64 }));
+      const fitted =
+        rendered ??
+        (await fitComposerImage({
+          uri,
+          mimeType,
+          base64: pastedBase64,
+          resize: input.resizeImages,
+        }));
       if (fitted !== null) {
         temporaryUris.push(fitted.uri);
       }
@@ -740,7 +763,7 @@ export async function convertPastedImagesToAttachments(input: {
         rendered === null &&
         estimateBase64ByteSize(base64) > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
       ) {
-        const jpeg = await renderPhoto(uri);
+        const jpeg = await renderPhoto(uri, "jpeg", { resize: input.resizeImages });
         temporaryUris.push(jpeg.uri);
         mimeType = "image/jpeg";
         base64 = jpeg.base64;

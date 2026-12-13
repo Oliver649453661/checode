@@ -755,7 +755,10 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           { path: plain, git: null, threadCount: 1 },
           {
             path: repo,
-            git: { remoteKey: "github.com/Oliver649453661/checode", repository: "Oliver649453661/checode" },
+            git: {
+              remoteKey: "github.com/oliver649453661/checode",
+              repository: "Oliver649453661/checode",
+            },
             threadCount: 2,
           },
         ]);

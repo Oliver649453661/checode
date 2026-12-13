@@ -290,6 +290,8 @@ const Preferences = Schema.Struct({
   liveActivitiesEnabled: Schema.Boolean,
   /** Whether haptic ticks play while assistant replies stream in. */
   streamingHapticsEnabled: Schema.Boolean,
+  /** Scale attached images down to 2000px on the longest edge. */
+  resizeImageAttachments: Schema.Boolean,
 });
 export type Preferences = typeof Preferences.Type;
 
@@ -335,6 +337,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   microphones: [],
   liveActivitiesEnabled: true,
   streamingHapticsEnabled: false,
+  resizeImageAttachments: true,
 };
 
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -517,6 +520,11 @@ export function decodePreferences(raw: string | undefined): Preferences {
       Schema.Boolean,
       record.streamingHapticsEnabled,
       DEFAULT_PREFERENCES.streamingHapticsEnabled,
+    ),
+    resizeImageAttachments: fieldOr(
+      Schema.Boolean,
+      record.resizeImageAttachments,
+      DEFAULT_PREFERENCES.resizeImageAttachments,
     ),
   };
 }

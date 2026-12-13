@@ -212,11 +212,16 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
       // The socket is a barrier, not a race against the speed of compression.
       const connected = Promise.withResolvers<NodeNet.Socket>();
       const sockets = new Set<NodeNet.Socket>();
+      const socketErrors: Error[] = [];
       let released = false;
       const server = yield* Effect.acquireRelease(
         Effect.sync(() =>
           NodeNet.createServer((socket) => {
             sockets.add(socket);
+            socket.on("error", (error: NodeJS.ErrnoException) => {
+              // Stopping the filter closes its socket abruptly on Windows.
+              if (error.code !== "ECONNRESET" || stop === "success") socketErrors.push(error);
+            });
             connected.resolve(socket);
             // Git can run the filter again while refreshing the staged entry.
             if (released) socket.end();
@@ -241,7 +246,7 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
       const filter = path.join(sandbox, "filter.cjs");
       yield* fs.writeFileString(
         filter,
-        `const s = require('node:net').connect(${address.port}, '127.0.0.1'); s.resume(); process.stdin.resume(); s.on('end', () => process.exit(0));`,
+        `const s = require('node:net').connect(${address.port}, '127.0.0.1'); s.resume(); process.stdin.resume(); s.on('end', () => s.end());`,
       );
       yield* git(["config", "filter.barrier.clean", `"${process.execPath}" "${filter}"`]);
       yield* git(["config", "filter.barrier.required", "true"]);
@@ -273,14 +278,16 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
           ),
         ),
       );
-      const packs = (yield* fs.readDirectory(path.join(objectDirectory, "pack"))).filter(
-        (name) => name.startsWith("tmp_pack_") && name !== "tmp_pack_other_operation",
+      // With batched fsync, Git writes the unfinished pack inside another
+      // temporary directory. Only inspect this capture's private store.
+      const packs = (yield* fs.readDirectory(objectDirectory, { recursive: true })).filter(
+        (name) =>
+          path.basename(name).startsWith("tmp_pack_") &&
+          path.basename(path.dirname(name)) === "pack",
       );
       assert.strictEqual(packs.length, 1);
-      assert.isAbove(
-        Number((yield* fs.stat(path.join(objectDirectory, "pack", packs[0]!))).size),
-        1024 * 1024,
-      );
+      const privatePack = path.join(objectDirectory, packs[0]!);
+      assert.isAbove(Number((yield* fs.stat(privatePack)).size), 1024 * 1024);
       // An overlapping capture publishes the same large blob while the first
       // still owns an unfinished pack. Its objects/ref must survive either exit.
       const concurrentRef = CheckpointRef.make("refs/che/checkpoints/concurrent");
@@ -322,7 +329,7 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
         sharedPackBytes,
       );
       assert.strictEqual((yield* git(["rev-parse", concurrentRef])).stdout, concurrentOid);
-      assert.isFalse(yield* fs.exists(path.join(objectDirectory, "pack", packs[0]!)));
+      assert.isFalse(yield* fs.exists(privatePack));
       assert.isFalse(yield* fs.exists(objectDirectory));
       assert.strictEqual(yield* fs.readFileString(sharedPack), "owned by another Git operation");
       if (stop !== "success")
@@ -341,6 +348,7 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
       );
       yield* fs.remove(sharedPack);
       yield* git(["fsck", "--full"]);
+      assert.deepEqual(socketErrors, []);
     }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 

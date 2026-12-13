@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { observeResize } from "../lib/observeResize";
+import { observeResizeOnFrame } from "../lib/observeResize";
 
 const HEIGHT_TRANSITION_FALLBACK_MS = 250;
 
@@ -36,8 +36,6 @@ export function AnimatedHeight({
     if (holdHeight) return;
     const element = contentRef.current;
     if (!element) return;
-    let firstFrameId: number | null = null;
-    let secondFrameId: number | null = null;
 
     const updateHeight = () => {
       const nextHeight = Math.ceil(element.scrollHeight || element.getBoundingClientRect().height);
@@ -49,35 +47,8 @@ export function AnimatedHeight({
         };
       });
     };
-    const cancelPendingFrames = () => {
-      if (firstFrameId !== null) {
-        window.cancelAnimationFrame(firstFrameId);
-        firstFrameId = null;
-      }
-      if (secondFrameId !== null) {
-        window.cancelAnimationFrame(secondFrameId);
-        secondFrameId = null;
-      }
-    };
-    const updateHeightAfterPaint = () => {
-      cancelPendingFrames();
-      updateHeight();
-      firstFrameId = window.requestAnimationFrame(() => {
-        firstFrameId = null;
-        updateHeight();
-        secondFrameId = window.requestAnimationFrame(() => {
-          secondFrameId = null;
-          updateHeight();
-        });
-      });
-    };
-
-    updateHeightAfterPaint();
-    const stopObserving = observeResize(element, updateHeightAfterPaint);
-    return () => {
-      stopObserving();
-      cancelPendingFrames();
-    };
+    updateHeight();
+    return observeResizeOnFrame(element, updateHeight);
   }, [holdHeight]);
 
   return (

@@ -19,15 +19,13 @@ import { appAtomRegistry } from "../../state/registry.ts";
 import { useEnvironmentScope } from "../../state/server.ts";
 import { vcsActionManager, vcsEnvironment } from "../../state/vcs.ts";
 import type { HeaderMenu } from "../../ui/NavigationBar.tsx";
-import { alert, hideToast, showToast } from "../../ui/uikit.ts";
+import { alert, showTimedToast } from "../../ui/uikit.ts";
 import { openExistingPullRequest } from "../thread/git/threadGit.ts";
 import {
   compactBranchLabel,
   compactStatus,
   quickActionIcon,
 } from "../thread/git/useThreadGitMenu.ts";
-
-let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
 const NO_STATUS = Atom.make(AsyncResult.initial<VcsStatusResult | null>()).pipe(
   Atom.withLabel("nitro:draft-git:no-status"),
@@ -132,14 +130,15 @@ export function useDraftGitMenu(
       return;
     }
     const { title, description } = result.value.toast;
-    clearTimeout(toastTimer);
-    showToast({
-      message: description ? `${title}\n${description}` : title,
-      actionTitle: "",
-      onAction: () => {},
-      onDismiss: () => clearTimeout(toastTimer),
-    });
-    toastTimer = setTimeout(hideToast, 5_000);
+
+    showTimedToast(
+      {
+        message: description ? `${title}\n${description}` : title,
+        actionTitle: "",
+        onAction: () => {},
+      },
+      5_000,
+    );
   };
 
   const afterFirstMessage = m(msg("Available after the first message"));

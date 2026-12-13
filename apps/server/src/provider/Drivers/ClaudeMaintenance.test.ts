@@ -1,4 +1,4 @@
-import * as NodeServices from "@effect/platform-node/NodeServices";
+import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import { expect, it } from "@effect/vitest";
 import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@cheche/contracts";
 import * as HostProcess from "@cheche/shared/HostProcess";
@@ -146,7 +146,7 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
   };
 });
 
-it.layer(NodeServices.layer)("ClaudeMaintenance", (it) => {
+it.layer(posixFixtureServices)("ClaudeMaintenance", (it) => {
   it.effect.each([
     {
       name: "stable channel",

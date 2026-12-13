@@ -56,7 +56,9 @@ vi.mock("node:fs/promises", async (importOriginal) => ({
     const exact = host.disksByPath[path];
     const resolved = exact
       ? { ...exact }
-      : { ...(path.endsWith("/worktrees") && host.worktreesDisk ? host.worktreesDisk : host.disk) };
+      : {
+          ...(/[\\/]worktrees$/.test(path) && host.worktreesDisk ? host.worktreesDisk : host.disk),
+        };
     if (host.deferredStatfs.has(path)) {
       return new Promise<typeof resolved>((resolve) => {
         host.deferredStatfs.set(path, () => resolve(resolved));
@@ -239,43 +241,45 @@ describe("HostResources.layer", () => {
     }).pipe(Effect.provide(linuxHost(unlimitedCgroup))),
   );
 
-  it.effect("reports deduplicated local storage disks sorted with symlinked Che storage first", () =>
-    Effect.gen(function* () {
-      setup();
-      const config = yield* Config.ServerConfig;
-      const workDisk = { bavail: 750 * 1024 * 1024, blocks: 1500 * 1024 * 1024, bsize: 1024 };
-      host.disksByPath = {
-        "/": { bavail: 20 * 1024 * 1024, blocks: 100 * 1024 * 1024, bsize: 1024 },
-        "/work": workDisk,
-        [config.baseDir]: workDisk,
-        "/run/media/theo/Backup": {
-          bavail: 1000 * 1024 * 1024,
-          blocks: 2000 * 1024 * 1024,
-          bsize: 1024,
-        },
-      };
-      host.realPaths = {
-        [config.baseDir]: "/work/.che",
-        [config.worktreesDir]: "/work/.che/worktrees",
-      };
-      const mountInfo = [
-        "34 48 0:30 / /run rw,nosuid,nodev - tmpfs tmpfs rw",
-        "48 1 252:0 / / rw,relatime - ext4 /dev/mapper/vg-root rw",
-        "54 48 259:2 / /boot rw,relatime - ext4 /dev/nvme0n1p2 rw",
-        "67 48 252:4 / /work rw,noatime - xfs /dev/mapper/vg-work rw",
-        "410 48 259:3 / /run/media/theo/Backup rw,noatime - exfat /dev/nvme1n1p1 rw",
-      ].join("\n");
+  it.effect(
+    "reports deduplicated local storage disks sorted with symlinked Che storage first",
+    () =>
+      Effect.gen(function* () {
+        setup();
+        const config = yield* Config.ServerConfig;
+        const workDisk = { bavail: 750 * 1024 * 1024, blocks: 1500 * 1024 * 1024, bsize: 1024 };
+        host.disksByPath = {
+          "/": { bavail: 20 * 1024 * 1024, blocks: 100 * 1024 * 1024, bsize: 1024 },
+          "/work": workDisk,
+          [config.baseDir]: workDisk,
+          "/run/media/theo/Backup": {
+            bavail: 1000 * 1024 * 1024,
+            blocks: 2000 * 1024 * 1024,
+            bsize: 1024,
+          },
+        };
+        host.realPaths = {
+          [config.baseDir]: "/work/.che",
+          [config.worktreesDir]: "/work/.che/worktrees",
+        };
+        const mountInfo = [
+          "34 48 0:30 / /run rw,nosuid,nodev - tmpfs tmpfs rw",
+          "48 1 252:0 / / rw,relatime - ext4 /dev/mapper/vg-root rw",
+          "54 48 259:2 / /boot rw,relatime - ext4 /dev/nvme0n1p2 rw",
+          "67 48 252:4 / /work rw,noatime - xfs /dev/mapper/vg-work rw",
+          "410 48 259:3 / /run/media/theo/Backup rw,noatime - exfat /dev/nvme1n1p1 rw",
+        ].join("\n");
 
-      const snapshot = yield* read.pipe(
-        Effect.provide(linuxHost({ ...unlimitedCgroup, "/proc/self/mountinfo": [mountInfo] })),
-      );
+        const snapshot = yield* read.pipe(
+          Effect.provide(linuxHost({ ...unlimitedCgroup, "/proc/self/mountinfo": [mountInfo] })),
+        );
 
-      expect(snapshot.disks).toEqual([
-        { mount: "/work", freeBytes: 750 * GiB, totalBytes: 1500 * GiB, isCheStorage: true },
-        { mount: "/run/media/theo/Backup", freeBytes: 1000 * GiB, totalBytes: 2000 * GiB },
-        { mount: "/", freeBytes: 20 * GiB, totalBytes: 100 * GiB },
-      ]);
-    }).pipe(Effect.provide(layerConfig)),
+        expect(snapshot.disks).toEqual([
+          { mount: "/work", freeBytes: 750 * GiB, totalBytes: 1500 * GiB, isCheStorage: true },
+          { mount: "/run/media/theo/Backup", freeBytes: 1000 * GiB, totalBytes: 2000 * GiB },
+          { mount: "/", freeBytes: 20 * GiB, totalBytes: 100 * GiB },
+        ]);
+      }).pipe(Effect.provide(layerConfig)),
   );
 
   it.effect("bounds total in-flight native FS probes when realpath and statfs stall", () =>

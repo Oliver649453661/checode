@@ -40,7 +40,10 @@ import {
   WEBHOOK_FILTER_OPS,
   type WebhookFilterDraft,
 } from "@cheche/client-runtime/scheduled-task-webhook";
-import { scheduledTaskWorktreeBaseRef } from "@cheche/client-runtime/scheduled-task-worktree";
+import {
+  scheduledTaskGateExample,
+  scheduledTaskWorktreeBaseRef,
+} from "@cheche/client-runtime/scheduled-task-worktree";
 import { scheduleTimeZoneLabel } from "@cheche/client-runtime/scheduled-task-time-zone";
 import type { MessageResolver } from "../../i18n/messages";
 import { useRef, useState, type ReactNode } from "react";
@@ -803,6 +806,7 @@ function TaskForm({
     config?.environment.capabilities.oneTimeSchedules === true ||
     draft.task?.schedule.type === "once";
   const offersThreadModes = config?.environment.capabilities.scheduledTaskThreadModes === true;
+  const offersGateScripts = config?.environment.capabilities.scheduledTaskGateScripts === true;
   const save = async () => {
     const current = readEditor();
     if (!current || current.environmentId !== environmentId) return;
@@ -896,6 +900,7 @@ function TaskForm({
       runtimeMode:
         clampManagedRuntimeMode(config?.managedPolicy, draft.runtimeMode) ?? draft.runtimeMode,
       interactionMode: draft.task?.interactionMode ?? "default",
+      ...(offersGateScripts ? { gateScript: draft.gateScript.trim() || null } : {}),
       creationSource: draft.task?.creationSource ?? "mobile",
     };
     submissionPending.current = true;
@@ -1437,6 +1442,21 @@ function TaskForm({
               ) : null}
             </>
           )}
+          {offersGateScripts && draft.schedule.mode !== "webhook" ? (
+            <>
+              <FormField
+                label={gt`Gate script (optional)`}
+                value={draft.gateScript}
+                placeholder={scheduledTaskGateExample(config?.environment.platform.os)}
+                disabled={saving}
+                borderTop
+                onChange={(gateScript) => setDraft((current) => ({ ...current, gateScript }))}
+              />
+              <Text className="px-4 pb-3 text-sm text-foreground-muted">
+                <T>Runs before each scheduled run. The agent starts only if it exits 0.</T>
+              </Text>
+            </>
+          ) : null}
           <View className="min-h-14 flex-row items-center gap-3 border-t border-border-subtle px-4 py-3">
             <Text textRole="body" className="min-w-0 flex-1 text-foreground">
               {gt({ context: "switch label, whether the task runs" })`Enabled`}

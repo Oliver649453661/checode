@@ -122,6 +122,17 @@ describe("resolveUsageLimitsAfterProbe", () => {
     const failed = { checkedAt, windows: [], unavailable: { reason: "probeFailed" as const } };
     const unsupported = { checkedAt, windows: [], unavailable: { reason: "unsupported" as const } };
     expect(resolveUsageLimitsAfterProbe({ published, probed: failed })).toBe(published);
+    const later = "2026-09-03T12:01:00.000Z";
+    const stale = resolveUsageLimitsAfterProbe({
+      published,
+      probed: { ...failed, checkedAt: later },
+    });
+    expect(stale).toEqual({ ...published, lastProbeFailedAt: later });
+    expect(resolveUsageLimitsAfterProbe({ published: stale, probed: failed })).toBe(stale);
+    expect(
+      resolveUsageLimitsAfterProbe({ published: stale, probed: { ...published, checkedAt: later } })
+        ?.lastProbeFailedAt,
+    ).toBeUndefined();
     expect(resolveUsageLimitsAfterProbe({ published, probed: unsupported })).toBe(unsupported);
     expect(resolveUsageLimitsAfterProbe({ published: undefined, probed: failed })).toBe(failed);
   });

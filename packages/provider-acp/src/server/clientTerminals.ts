@@ -162,6 +162,13 @@ function acpTerminalCommand(input: {
   });
 }
 
+// The process that launched the provider can outlive the launching thread.
+// Only the server-side session lookup can supply these values to a terminal.
+const sessionVariable = (name: string) => {
+  const key = name.toUpperCase();
+  return key.startsWith("CHE_ACP_MCP_") || key === "CHECODE_THREAD_ID";
+};
+
 // Windows variable names are case-insensitive and Node passes only one spelling to the child,
 // so a later layer's `Path` must replace an earlier `PATH` rather than sit beside it.
 function mergeEnvironments(
@@ -247,18 +254,14 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
             );
           }
           // Thread credentials and identity must come from the requesting session.
-          const inheritedEnvironment = Object.fromEntries(
-            Object.entries(options.environment ?? (yield* HostProcess.Environment)).filter(
-              ([name]) =>
-                !name.toUpperCase().startsWith("Che_ACP_MCP_") &&
-                name.toUpperCase() !== "CHECODE_THREAD_ID",
-            ),
-          );
+          const inherited = options.environment ?? (yield* HostProcess.Environment);
           const sessionEnvironment = options.environmentForSession?.(request.sessionId);
           const environment = mergeEnvironments(isWindows, [
-            Object.entries(inheritedEnvironment),
+            Object.entries(inherited).filter(([name]) => !sessionVariable(name)),
             Object.entries(sessionEnvironment ?? {}),
-            (request.env ?? []).map((variable) => [variable.name, variable.value] as const),
+            (request.env ?? [])
+              .filter(({ name }) => !sessionVariable(name))
+              .map(({ name, value }) => [name, value] as const),
           ]);
           // Agents that send shell source write bash; Node's shell on Windows is cmd.exe.
           const gitExecutable =

@@ -18,6 +18,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { EDITORS } from "@cheche/contracts";
 import { resolveEditorCommand } from "@cheche/shared/editor";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import { SpawnExecutableResolution } from "@cheche/shared/shell";
 import * as ExternalLauncher from "./externalLauncher.ts";
 import { WindowsVerbatimSpawn } from "./windowsVerbatimSpawn.ts";
@@ -63,6 +64,7 @@ const layerTest = (input: {
   readonly platform: NodeJS.Platform;
   readonly env?: Record<string, string>;
   readonly path?: Path.Path;
+  readonly fileSystem?: FileSystem.FileSystem;
   readonly resolveExecutable?: (command: string) => string | undefined;
   readonly onSpawn?: (command: ChildProcess.StandardCommand) => void;
   readonly onUnref?: () => void;
@@ -99,11 +101,11 @@ const layerTest = (input: {
           Layer.effect(
             FileSystem.FileSystem,
             Effect.map(FileSystem.FileSystem, (fileSystem) => ({
-              ...fileSystem,
+              ...(input.fileSystem ?? fileSystem),
               exists: (path: string) =>
                 input.existingPaths?.includes(path)
                   ? Effect.succeed(true)
-                  : fileSystem.exists(path),
+                  : (input.fileSystem ?? fileSystem).exists(path),
             })),
           ).pipe(Layer.provide(NodeServices.layer)),
         ),
@@ -677,9 +679,14 @@ it.effect.each([
       ),
     );
 
+    const powershell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const hasPowerShell = windowsHost && (yield* fileSystem.exists(powershell));
     assert.deepEqual(
       spawned.map((command) => command.command),
-      Array(3).fill("C:\\Windows\\System32\\reg.exe"),
+      [
+        ...Array(3).fill("C:\\Windows\\System32\\reg.exe"),
+        ...(!native && hasPowerShell ? [powershell] : []),
+      ],
     );
     if (native) {
       assert.isTrue(Exit.isSuccess(exit));
@@ -688,7 +695,12 @@ it.effect.each([
       ]);
     } else {
       assert.deepEqual(verbatim, []);
-      // The PowerShell launch is reached; this host has no powershell.exe to run it.
+      if (hasPowerShell) {
+        assert.isTrue(Exit.isSuccess(exit));
+        assert.include(spawned.at(-1)!.args, "-EncodedCommand");
+        return;
+      }
+      // Without PowerShell the launcher must name the unavailable command.
       assert.isTrue(Exit.isFailure(exit));
       if (Exit.isFailure(exit)) {
         const error = Cause.squash(exit.cause);
@@ -850,6 +862,8 @@ it.effect.each([
         Effect.provide(
           layerTest({
             platform: "darwin",
+            path,
+            fileSystem: fs,
             env: { HOME: home, PATH: path.join(home, "empty") },
             onSpawn: (command) => {
               spawned = command;
@@ -868,7 +882,7 @@ it.effect.each([
         "3",
         "/workspace with spaces/file.ts",
       ]);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.scoped, Effect.provide(posixFixtureServices)),
 );
 
 const writeKiroScripts = Effect.fn(function* (files: ReadonlyArray<string>) {

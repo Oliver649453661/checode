@@ -159,7 +159,6 @@ describe("che pair", () => {
           const output = yield* captureStdout(
             runCli(["pair", "--base-dir", baseDir, "--tailscale"]).pipe(
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-              Effect.provideService(HostProcess.Platform, "linux"),
               Effect.provideService(FetchHttpClient.Fetch, async (input, init) => {
                 if (String(input).startsWith(origin)) return fetch(input, init);
                 assert.equal(
@@ -246,7 +245,6 @@ describe("che pair", () => {
 
             const exit = yield* runCli(["pair", "--base-dir", baseDir, "--tailscale"]).pipe(
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-              Effect.provideService(HostProcess.Platform, "linux"),
               Effect.provideService(FetchHttpClient.Fetch, async (input, init) => {
                 if (String(input).startsWith(origin)) return fetch(input, init);
                 throw new TypeError("getaddrinfo ENOTFOUND host-a.tail.ts.net");
@@ -463,7 +461,7 @@ describe("che pair", () => {
           if (Exit.isFailure(exit)) {
             assert.include(
               String(Cause.squash(exit.cause)),
-              `che@0.0.45 pair --base-dir ${baseDir}`,
+              `che@0.0.45 pair --base-dir ${NodePath.sep === "\\" ? `"${baseDir}"` : baseDir}`,
             );
           }
         }),

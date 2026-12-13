@@ -101,6 +101,9 @@ describe("GhosttyTerminalSurface visibility", () => {
       getContext() {
         return context;
       }
+      get ownerDocument() {
+        return fakeDocument;
+      }
       focus() {
         fakeDocument.activeElement = this;
         this.dispatchEvent(new Event("focus"));
@@ -144,21 +147,29 @@ describe("GhosttyTerminalSurface visibility", () => {
       activeElement: null as TerminalTestElement | null,
       createElement: (tag: string) => (tag === "canvas" ? canvas : new TerminalTestElement()),
       fonts: Object.assign(new EventTarget(), { load: async () => [], add() {} }),
+      get defaultView() {
+        return window;
+      },
     };
     vi.stubGlobal("document", fakeDocument);
     vi.stubGlobal(
       "window",
-      Object.assign(new EventTarget(), {
-        devicePixelRatio: 1,
-        innerHeight: 104,
-        requestAnimationFrame: requestFrame,
-        cancelAnimationFrame: (id: number) => frames.delete(id),
-        setTimeout,
-        clearTimeout,
-        setInterval,
-        clearInterval,
-        matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
-      }),
+      // Tests stub `navigator` after the harness is made, so the window reads it when asked.
+      Object.defineProperty(
+        Object.assign(new EventTarget(), {
+          devicePixelRatio: 1,
+          innerHeight: 104,
+          requestAnimationFrame: requestFrame,
+          cancelAnimationFrame: (id: number) => frames.delete(id),
+          setTimeout,
+          clearTimeout,
+          setInterval,
+          clearInterval,
+          matchMedia: () => Object.assign(new EventTarget(), { matches: false }),
+        }),
+        "navigator",
+        { get: () => navigator },
+      ),
     );
     vi.stubGlobal(
       "ResizeObserver",
@@ -286,6 +297,80 @@ describe("GhosttyTerminalSurface visibility", () => {
       "\x1b[F",
     ]);
     expect(surface.hasSelection()).toBe(false);
+  });
+
+  it("paints one small keyboard reply promptly and coalesces later output", async () => {
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    const h = createHarness();
+    const surface = await h.create({ beforeKey: () => true });
+    surface.focus();
+    h.flushFrame();
+    h.snapshot.mockClear();
+    key(surface, "x", "KeyX");
+    expect(h.onData).toHaveBeenCalledWith("x");
+    expect(h.snapshot).not.toHaveBeenCalled();
+    surface.write("x");
+    expect(h.snapshot).toHaveBeenCalledTimes(1);
+    expect(h.frames.size).toBe(0);
+    surface.write("log 1");
+    surface.write("log 2");
+    expect(h.snapshot).toHaveBeenCalledTimes(1);
+    expect(h.frames.size).toBe(1);
+    h.flushFrame();
+    expect(h.snapshot).toHaveBeenCalledTimes(2);
+  });
+
+  it("defers long or late replies and respects hidden and synchronized output", async () => {
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    const h = createHarness();
+    const surface = await h.create({ beforeKey: () => true });
+    surface.focus();
+    h.flushFrame();
+    h.snapshot.mockClear();
+    key(surface, "x", "KeyX");
+    vi.advanceTimersByTime(101);
+    surface.write("late");
+    expect(h.snapshot).not.toHaveBeenCalled();
+    h.flushFrame();
+    key(surface, "z", "KeyZ");
+    surface.write("large".repeat(200));
+    expect(h.snapshot).toHaveBeenCalledTimes(1);
+    h.flushFrame();
+    key(surface, "y", "KeyY");
+    surface.write("\x1b[?2026hstill updating");
+    expect(h.snapshot).toHaveBeenCalledTimes(2);
+    surface.write("\x1b[?2026l");
+    h.flushFrame();
+    expect(h.snapshot).toHaveBeenCalledTimes(3);
+    key(surface, "k", "KeyK");
+    surface.setVisible(false);
+    surface.write("k");
+    expect(h.frames.size).toBe(0);
+    expect(h.snapshot).toHaveBeenCalledTimes(3);
+  });
+
+  it("shows IME preedit at the cursor and sends only the committed text", async () => {
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    const harness = createHarness();
+    const surface = await harness.create();
+    surface.focus();
+    surface.write("ab");
+    harness.flushFrame();
+    const input = surface.input as unknown as { value: string; style: Record<string, string> };
+
+    surface.input.dispatchEvent(new Event("compositionstart"));
+    input.value = "にほ";
+    surface.input.dispatchEvent(new Event("input"));
+    harness.flushFrame();
+    expect(input.style.opacity).toBe("1");
+    expect(input.style.left).toBe(`${4 + 2 * 8}px`);
+    expect(input.style.width).toBe("17px");
+    expect(harness.onData).not.toHaveBeenCalled();
+
+    input.value = "日本";
+    surface.input.dispatchEvent(Object.assign(new Event("compositionend"), { data: "日本" }));
+    expect(input.style.opacity).toBe("0");
+    expect(harness.onData.mock.calls.map(([data]) => data)).toEqual(["日本"]);
   });
 
   it("copies on Ctrl+Shift+C when a non-Latin layout reports another letter on KeyC", async () => {

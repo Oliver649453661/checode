@@ -573,6 +573,8 @@ export type ThreadGroup = typeof ThreadGroup.Type;
 
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
+  /** An empty worktree launch has no preparing run to carry its isolation requirement. */
+  worktreeLaunchId: Schema.optional(CommandId),
   id: ThreadId,
   projectId: ProjectId,
   title: TrimmedNonEmptyString,
@@ -917,6 +919,18 @@ export const OrchestrationV2Run = Schema.Struct({
   status: OrchestrationV2RunStatus,
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
+  /** Set by the server for a held queue. Older snapshots can omit the reason. */
+  queueHoldReason: Schema.optional(
+    Schema.Literals([
+      "stopped",
+      "restart",
+      "worktree",
+      "provider_disabled",
+      "provider_failed",
+      "usage_limit",
+      "background_work",
+    ]),
+  ),
   /** The sender asked for a separate turn; it is not an ordering barrier for a later auto send. */
   explicitQueue: Schema.optional(Schema.Literal(true)),
   steerWhenReadyRunId: Schema.optional(RunId),
@@ -1751,6 +1765,27 @@ export function isIntermediateCheckpointBaseline(
   );
 }
 
+/** A failed turn can own a file snapshot even though its conversation belongs to the old provider. */
+export function matchesHandoffRewindCheckpoint(
+  predecessor: OrchestrationV2Run,
+  checkpoint: OrchestrationV2Checkpoint | undefined,
+): boolean {
+  if (
+    predecessor.status !== "failed" ||
+    checkpoint === undefined ||
+    checkpoint.status === "stale" ||
+    checkpoint.ordinalWithinScope !== predecessor.ordinal
+  )
+    return false;
+  if (predecessor.checkpointId === null) return isIntermediateCheckpointBaseline(checkpoint);
+  return (
+    checkpoint.id === predecessor.checkpointId &&
+    checkpoint.runId === predecessor.id &&
+    checkpoint.nodeId === predecessor.rootNodeId &&
+    checkpoint.appRunOrdinal === predecessor.ordinal
+  );
+}
+
 export function findProviderHandoffAtRewindBoundary(
   providerThread: OrchestrationV2ProviderThread,
   predecessor: OrchestrationV2Run | undefined,
@@ -1758,7 +1793,6 @@ export function findProviderHandoffAtRewindBoundary(
 ): OrchestrationV2ContextHandoff | undefined {
   if (
     predecessor?.status !== "failed" ||
-    predecessor.checkpointId !== null ||
     predecessor.providerThreadId === null ||
     predecessor.providerThreadId === providerThread.id ||
     providerThread.firstRunOrdinal !== predecessor.ordinal + 1
@@ -3654,6 +3688,7 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.create"),
     ...OrchestrationV2CreationFields,
+    requireWorktree: Schema.optional(Schema.Literal(true)),
     commandId: CommandId,
     threadId: ThreadId,
     projectId: ProjectId,
@@ -3844,6 +3879,7 @@ export const OrchestrationV2Command = Schema.Union([
     continuation: Schema.optional(Schema.Struct({ messageId: MessageId, text: Schema.String })),
     /** Reject unless no message or run has landed on this thread. */
     expectedEmpty: Schema.optional(Schema.Boolean),
+    requireWorktree: Schema.optional(Schema.Literal(true)),
     limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecoveryUpdate)),
     /** Link (object) or unlink (null) a pull request; absent leaves it unchanged. */
     linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),

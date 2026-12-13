@@ -16,6 +16,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { ToastProvider } from "~/components/ui/toast";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { readPendingWorkspaceDefault } from "~/lib/draftWorkspaceDefaults";
+import { installAppStyles } from "../../../test/appStyles";
 import { act, render } from "../../../test/render";
 
 const { command, executeQuery, newThread, permissions, prepareThread, reads, shown } = vi.hoisted(
@@ -330,12 +331,13 @@ it("stops a detail-panel checkout handoff when its loading toast is dismissed", 
 });
 
 it("does not request a host refresh for a missing reveal anchor while the thread is hidden", async () => {
+  using _styles = installAppStyles();
   setup();
   command.mockResolvedValue({ _tag: "Success", value: undefined });
   const revealUrl = `${detail.url}#issuecomment-999`;
   const view = (background: boolean) => (
     <BackgroundThreadContext value={background}>
-      {panel(false, detail, false, false, revealUrl)}
+      <div style={{ height: 600 }}>{panel(false, detail, false, false, revealUrl)}</div>
     </BackgroundThreadContext>
   );
 

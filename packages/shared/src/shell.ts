@@ -905,7 +905,8 @@ const isExecutableFile = Effect.fnUntraced(function* (
     return windowsPathExtensions.includes(extension.toUpperCase());
   }
 
-  return canExecuteFile(filePath);
+  // A regular POSIX file with no execute bits cannot run. Avoid the extra access probe.
+  return (stat.mode & 0o111) !== 0 && canExecuteFile(filePath);
 });
 
 // Keep case variants: Windows can make PATH directories case-sensitive.

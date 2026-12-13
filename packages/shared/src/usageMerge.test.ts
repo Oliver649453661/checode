@@ -82,6 +82,38 @@ function environment(id: string, usageSummary: UsageSummary): EnvironmentUsage {
 }
 
 describe("mergeUsage", () => {
+  it("counts reported, estimated and unpriced records once per provider and day", () => {
+    const source = { provider: "claude" as const, hostId: "one", homePath: "/data/claude" };
+    const nextDay = "2026-08-08" as UsageDay;
+    const usage = summary(
+      [
+        bucket({ model: "reported", costSource: "providerReported", records: 2, costUsd: 7 }),
+        bucket({ model: "estimated", records: 3, costUsd: 4 }),
+        bucket({ model: "unknown", unpricedRecords: 1, records: 1, costUsd: 0 }),
+        bucket({ day: nextDay, records: 1, unpricedRecords: 1, costUsd: 0 }),
+      ],
+      [source],
+    );
+    const merged = mergeUsage(
+      [environment("one", usage), environment("alias", usage)],
+      USAGE_CONTRACT_VERSION,
+    );
+    expect(merged.daily).toHaveLength(2);
+    expect(merged.daily[0]?.byProvider.get("claude")).toMatchObject({
+      records: 6,
+      reportedRecords: 2,
+      unpricedRecords: 1,
+      costUsd: 11,
+    });
+    expect(merged.daily[1]?.byProvider.get("claude")).toMatchObject({
+      records: 1,
+      reportedRecords: 0,
+      unpricedRecords: 1,
+      costUsd: 0,
+    });
+    expect(merged.duplicateSources).toHaveLength(1);
+  });
+
   it("counts a shared transcript directory once", () => {
     const shared = { provider: "claude" as const, hostId: "mac", homePath: "/home/theo/.claude" };
     const merged = mergeUsage(

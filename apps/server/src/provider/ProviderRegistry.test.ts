@@ -14,6 +14,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
@@ -2372,6 +2373,20 @@ it.layer(
                     prefix: "che-provider-registry-path-",
                   }),
                 ),
+                // Windows cannot launch the POSIX shebang fixture. Replay that shell's capture.
+                Layer.provide(
+                  host.platform === "linux" && HostProcess.Platform.defaultValue() === "win32"
+                    ? layerMockSpawner((args) => {
+                        assert.equal(args[0], "-ilc");
+                        return {
+                          code: 0,
+                          stdout:
+                            "__CHECODE_ENV_PATH_START__\n/opt/late:/usr/bin\n__CHECODE_ENV_PATH_END__\n",
+                          stderr: "",
+                        };
+                      })
+                    : Layer.empty,
+                ),
                 Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
               ),
             ),
@@ -3111,23 +3126,25 @@ it.layer(
             ),
             Stream.filter((provider): provider is ServerProvider => provider !== undefined),
           );
-          const firstError = yield* Stream.toPull(
-            codexSnapshots.pipe(Stream.filter((provider) => provider.status === "error")),
-          );
+          // Subscribe before making the change. A pull does not subscribe until it starts.
+          const nextSnapshot = (status: ServerProvider["status"]) =>
+            codexSnapshots.pipe(
+              Stream.filter((provider) => provider.status === status && !provider.installed),
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+              Effect.forkScoped({ startImmediately: true }),
+            );
+          const firstError = yield* nextSnapshot("error");
           const currentCodex = (yield* registry.getProviders).find(
             (provider) => provider.instanceId === "codex",
           );
           const initialCodex =
-            currentCodex?.status === "error" ? currentCodex : (yield* firstError)[0];
+            currentCodex?.status === "error" ? currentCodex : yield* Fiber.join(firstError);
           assert.strictEqual(initialCodex?.status, "error");
           assert.strictEqual(initialCodex?.installed, false);
           assert.deepStrictEqual(spawnedCommands, [firstMissing]);
 
-          const pendingRebuild = yield* Stream.toPull(
-            codexSnapshots.pipe(
-              Stream.filter((provider) => provider.status === "warning" && !provider.installed),
-            ),
-          );
+          const pendingRebuild = yield* nextSnapshot("warning");
           yield* serverSettings.updateSettings({
             providerInstances: {
               ...disabledDefaultSlots("claudeAgent", "cursor", "grok", "opencode"),
@@ -3141,12 +3158,10 @@ it.layer(
           yield* Deferred.succeed(allowLazySettingsStream, undefined);
 
           yield* Deferred.await(secondProbeStarted);
-          yield* pendingRebuild;
-          const rebuiltError = yield* Stream.toPull(
-            codexSnapshots.pipe(Stream.filter((provider) => provider.status === "error")),
-          );
+          yield* Fiber.join(pendingRebuild);
+          const rebuiltError = yield* nextSnapshot("error");
           yield* Deferred.succeed(releaseSecondProbe, undefined);
-          const [reprobedCodex] = yield* rebuiltError;
+          const reprobedCodex = yield* Fiber.join(rebuiltError);
           assert.deepStrictEqual(spawnedCommands, [firstMissing, secondMissing]);
           assert.strictEqual(reprobedCodex?.status, "error");
           assert.strictEqual(reprobedCodex?.installed, false);

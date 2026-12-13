@@ -29,7 +29,11 @@ function SubmenuPalette() {
             }}
           >
             <CommandList>
-              {(item: string) => <CommandItem value={item}>{item}</CommandItem>}
+              {(item: string) => (
+                <CommandItem key={item} value={item}>
+                  {item}
+                </CommandItem>
+              )}
             </CommandList>
           </CommandPaletteContent>
         </CommandDialogPopup>

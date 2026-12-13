@@ -12,6 +12,11 @@ import { LogBox } from "react-native";
 import { featureFlags } from "react-native-screens";
 
 import App from "./src/App";
+import { loadConnectionTracesSetting } from "./src/features/observability/diagnosticsSetting";
+import { resolveTracingConfig } from "./src/features/observability/tracing";
+
+// Start only after the runtime graph is initialized and only for builds with a trace relay.
+if (resolveTracingConfig() !== null) void loadConnectionTracesSetting();
 
 // Enables iOS FormSheet sizing for nested native stacks in non-fitToContents sheets.
 featureFlags.experiment.synchronousScreenUpdatesEnabled = true;

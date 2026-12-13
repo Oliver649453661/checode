@@ -964,16 +964,33 @@ export function PullRequestTimelineTab({
     const url = revealUrl;
     if (url === undefined || revealAnchor === null || targetIndex < 0 || !list) return;
     stopHolding.current?.();
+    stopHolding.current = null;
+    let cancelled = false;
+    let cancelFrame: (() => void) | undefined;
     void list.scrollToIndex({ index: targetIndex, viewPosition: 0, animated: false }).then(() => {
+      if (cancelled) return;
       const scroller = list.getScrollableNode();
-      const node = scroller?.querySelector<HTMLElement>("[data-pr-link-target=true]");
-      if (scroller && node) stopHolding.current = holdLinkedNodeInView(node, scroller, () => 16);
-      onRevealSettled?.(url);
+      const owner = scroller?.ownerDocument.defaultView ?? window;
+      // The virtual list can finish scrolling inside a resize callback. Wait for
+      // its row commit before measuring, focusing or attaching another observer.
+      const frame = owner.requestAnimationFrame(() => {
+        if (cancelled) return;
+        const node = scroller?.querySelector<HTMLElement>("[data-pr-link-target=true]");
+        if (scroller && node?.isConnected) {
+          stopHolding.current = holdLinkedNodeInView(node, scroller, () => 16);
+        }
+        onRevealSettled?.(url);
+      });
+      cancelFrame = () => owner.cancelAnimationFrame(frame);
     });
+    return () => {
+      cancelled = true;
+      cancelFrame?.();
+    };
   });
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- reveals a link destination after activity loading and virtual list mounting
   useEffect(() => {
-    reveal();
+    return reveal();
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- runs for each clicked link and again when activity resolves its row
   }, [revealUrl, targetIndex]);
   const restoringScroll = useRef(false);
@@ -1087,6 +1104,7 @@ export function PullRequestTimelineTab({
   // the page. The connector line is drawn by the content container, behind the rows.
   return (
     <LegendList<PullRequestTimelineRow>
+      recycleItems={false}
       ref={(list: LegendListRef | null) => {
         listRef.current = list;
         scrollerRef(list?.getScrollableNode() ?? null);

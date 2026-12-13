@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - The test observes a real cleanup-shell spawn failure.
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -89,7 +90,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("che uninstall co
   );
 });
 
-it.layer(NodeServices.layer)("che uninstall launcher", (it) => {
+it.layer(posixFixtureServices)("che uninstall launcher", (it) => {
   it.effect("claims only a launcher that points into this home's runtime tree", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

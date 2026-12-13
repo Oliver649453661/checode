@@ -18,6 +18,10 @@ Example for Git Bash on Windows (PowerShell, then fully quit and reopen CheCode)
 
 For a completed run on an existing Codex CLI instance, open **Continue in terminal** in the thread header. The host shows the account and working directory and checks that Codex can fork the recorded turn. **Open terminal copy** starts an independent native session in the integrated terminal. A retry for the same completed run reopens its confirmed copy. Pending approvals or an unconfirmed fork are shown before launch. The project session importer can bring an eligible terminal conversation back into a chat.
 
+## Search terminal output
+
+Focus a terminal and press `Ctrl+Shift+F` on Windows or Linux, or `Cmd+F` on macOS. Use the arrows in the search bar to move between matches. Press `Esc` to close the search. With focus outside the terminal, the project search shortcut keeps its normal behavior.
+
 ## Scrollback and navigation
 
 Each terminal retains up to **5,000 lines** and **8 MiB** of scrollback on the server.

@@ -3,7 +3,7 @@ import {
   type ThreadSnoozeShell,
 } from "@cheche/client-runtime/state/thread-settled";
 
-export type ThreadNotificationKind = "input" | "completion";
+export type ThreadNotificationKind = "input" | "completion" | "stalled";
 
 export interface ThreadNotificationObservation {
   /** Status and request key, or status and run without a request, while the thread needs attention. */
@@ -16,10 +16,13 @@ export interface ThreadNotificationObservation {
   readonly completedAt: number | null;
   /** The latest run answers a background-work progress wake, like a Monitor line. */
   readonly backgroundWake: boolean;
+  /** Only continuously observed foreground work, never a known wait. */
+  readonly activity?: { readonly runId: string; readonly stamp: string };
 }
 
 /** Matches the push relay's completion confirmation: a final wake can start right after a progress wake. */
 export const RELEASED_COMPLETION_GRACE_MS = 5_000;
+export const THREAD_SILENCE_MS = 2 * 60 * 60 * 1000;
 
 /**
  * Whether completion notifications are suppressed by snooze. A completion that landed
@@ -41,6 +44,52 @@ export function createThreadNotificationGate<Key>(
 ) {
   // The newest completion already notified, or deliberately skipped.
   const handled = new Map<Key, number>();
+  const silenceSent = new Map<Key, string>();
+  const silence = new Map<
+    Key,
+    {
+      runId: string;
+      stamp: string;
+      due: number;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  const stopWatching = (key: Key) => {
+    const watch = silence.get(key);
+    if (!watch) return;
+    clearTimeout(watch.timer);
+    silence.delete(key);
+  };
+  const trackActivity = (key: Key, activity: ThreadNotificationObservation["activity"]) => {
+    if (!activity || silenceSent.get(key) === activity.runId) return stopWatching(key);
+    const existing = silence.get(key);
+    if (existing?.runId === activity.runId) {
+      // Progress advances the deadline without creating a timer per streaming update.
+      if (existing.stamp !== activity.stamp) {
+        existing.stamp = activity.stamp;
+        existing.due = Date.now() + THREAD_SILENCE_MS;
+      }
+      return;
+    }
+    stopWatching(key);
+    const check = () => {
+      const watch = silence.get(key);
+      if (!watch) return;
+      const remaining = watch.due - Date.now();
+      if (remaining > 0) {
+        watch.timer = setTimeout(check, remaining);
+        return;
+      }
+      silence.delete(key);
+      silenceSent.set(key, watch.runId);
+      notify(key, "stalled");
+    };
+    silence.set(key, {
+      ...activity,
+      due: Date.now() + THREAD_SILENCE_MS,
+      timer: setTimeout(check, THREAD_SILENCE_MS),
+    });
+  };
   // Wake completions waiting out the grace, by completion time; no timer while paused.
   const releases = new Map<
     Key,
@@ -89,6 +138,10 @@ export function createThreadNotificationGate<Key>(
       // The grace survives updates that keep the wake's completion; anything else cancels it.
       const pending = releases.get(key);
       const silenced = options.archived || options.quiet || options.snoozed;
+      trackActivity(
+        key,
+        silenced || next.attention !== null || next.settled ? undefined : next.activity,
+      );
       if (pending?.at === next.completedAt && !silenced) {
         if (pending.timer === undefined) release(key, pending.at);
         return;
@@ -113,6 +166,7 @@ export function createThreadNotificationGate<Key>(
     },
     /** Stops grace timers while the snapshot is stale; the next observation restarts or drops them. */
     pause(): void {
+      for (const key of silence.keys()) stopWatching(key);
       for (const [key, { at, timer }] of releases) {
         clearTimeout(timer);
         releases.set(key, { at, timer: undefined });
@@ -120,11 +174,15 @@ export function createThreadNotificationGate<Key>(
     },
     /** Forgets threads that left the snapshot. */
     retain(keys: ReadonlySet<Key>): void {
+      for (const key of silence.keys()) if (!keys.has(key)) stopWatching(key);
+      for (const key of silenceSent.keys()) if (!keys.has(key)) silenceSent.delete(key);
       for (const key of handled.keys()) if (!keys.has(key)) handled.delete(key);
       for (const key of releases.keys()) if (!keys.has(key)) cancel(key);
       for (const key of attended.keys()) if (!keys.has(key)) attended.delete(key);
     },
     clear(): void {
+      for (const key of silence.keys()) stopWatching(key);
+      silenceSent.clear();
       for (const key of releases.keys()) cancel(key);
       handled.clear();
       attended.clear();

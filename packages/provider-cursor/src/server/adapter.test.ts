@@ -4,6 +4,7 @@ import * as NodeHttp from "node:http";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { Agent, type InteractionUpdate } from "@cursor/sdk";
+import { SqliteLocalAgentStore } from "@cursor/sdk/sqlite";
 import { toolOutputImages } from "@cheche/shared/toolOutput";
 import {
   CheckpointId,
@@ -2645,25 +2646,26 @@ describe("CursorAdapterV2", () => {
         USERPROFILE: home,
         CURSOR_CONFIG_DIR: path.join(home, ".cursor"),
       });
+      const store = yield* Effect.acquireRelease(
+        Effect.promise(() => SqliteLocalAgentStore.open({ workspaceRef: workspace })),
+        (store) => Effect.promise(() => store.dispose()),
+      );
+      const options = makeCursorAgentOptions({
+        apiKey: "synthetic-cursor-api-key",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("cursor"),
+          model: "composer-2",
+        },
+        runtimePolicy: {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        },
+        threadId: ThreadId.make("cursor-ancestor-rules-thread"),
+        platform: "linux",
+      });
       const agent = yield* Effect.acquireRelease(
-        Effect.promise(() =>
-          Agent.create(
-            makeCursorAgentOptions({
-              apiKey: "synthetic-cursor-api-key",
-              modelSelection: {
-                instanceId: ProviderInstanceId.make("cursor"),
-                model: "composer-2",
-              },
-              runtimePolicy: {
-                runtimeMode: "full-access",
-                interactionMode: "default",
-                cwd: workspace,
-              },
-              threadId: ThreadId.make("cursor-ancestor-rules-thread"),
-              platform: "linux",
-            }),
-          ),
-        ),
+        Effect.promise(() => Agent.create({ ...options, local: { ...options.local, store } })),
         (agent) => Effect.sync(() => agent.close()),
       );
       yield* Effect.promise(() => agent.send("What is 17 + 25?"));

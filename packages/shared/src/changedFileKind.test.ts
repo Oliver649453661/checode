@@ -8,6 +8,8 @@ describe("classifyChangedFile", () => {
     ["test/fixtures/pr.json", "mocks"],
     ["src/MockTransport.ts", "mocks"],
     ["pnpm-lock.yaml", "generated"],
+    ["lib/model.freezed.dart", "generated"],
+    ["lib/model.g.dart", "generated"],
     ["convex/_generated/api.d.ts", "generated"],
     ["src/agent.eval.ts", "tests"],
     ["__mocks__/Button.stories.tsx", "mocks"],

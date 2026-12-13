@@ -41,6 +41,7 @@ import java.util.UUID
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 internal object AttachmentImporter {
   private const val ATTACHMENTS_REL_DIR = "composer-attachments"
@@ -205,12 +206,12 @@ internal object AttachmentImporter {
       val fileName = "${UUID.randomUUID()}.$ext"
       val dest = File(outDir, fileName)
       moveFile(source, dest)
-      val decoded = decodeSampledBitmap(dest, THUMB_EDGE_PX)
-      val thumbRel = decoded?.let { bmp ->
-        val rel = writeThumbnail(bmp, outDir)
-        bmp.recycle()
-        rel
-      }.orEmpty()
+      val thumbRel = try {
+        thumbnailAndRecycle(decodeSampledBitmap(dest, THUMB_EDGE_PX), outDir)
+      } catch (error: Throwable) {
+        dest.delete()
+        throw error
+      }
       return PickedAttachment(
         path = "$ATTACHMENTS_REL_DIR/$fileName",
         name = displayName,
@@ -224,57 +225,85 @@ internal object AttachmentImporter {
     }
 
     var bitmap = decodeSampledBitmap(source, maxEdge) ?: return null
-    if (needsRotation) {
-      val rotated = applyExifRotation(bitmap, orientation)
-      if (rotated !== bitmap) bitmap.recycle()
-      bitmap = rotated
-    }
-    if (max(bitmap.width, bitmap.height) > maxEdge) {
-      val scale = maxEdge.toFloat() / max(bitmap.width, bitmap.height).toFloat()
-      val scaled = Bitmap.createScaledBitmap(
-        bitmap,
-        max(1, (bitmap.width * scale).roundToInt()),
-        max(1, (bitmap.height * scale).roundToInt()),
-        true,
-      )
-      if (scaled !== bitmap) bitmap.recycle()
-      bitmap = scaled
-    }
+    try {
+      if (needsRotation) {
+        val rotated = applyExifRotation(bitmap, orientation)
+        if (rotated !== bitmap) bitmap.recycle()
+        bitmap = rotated
+      }
+      if (max(bitmap.width, bitmap.height) > maxEdge) {
+        val scale = maxEdge.toFloat() / max(bitmap.width, bitmap.height).toFloat()
+        val scaled = Bitmap.createScaledBitmap(
+          bitmap,
+          max(1, (bitmap.width * scale).roundToInt()),
+          max(1, (bitmap.height * scale).roundToInt()),
+          true,
+        )
+        if (scaled !== bitmap) bitmap.recycle()
+        bitmap = scaled
+      }
 
-    val outStream = ByteArrayOutputStream()
+      val outStream = ByteArrayOutputStream()
+      var encodedSize = encodeJpegWithinBytes(bitmap, maxBytes, outStream)
+      var shrinks = 0
+      while (encodedSize > maxBytes && shrinks < 3) {
+        val scale = sqrt(maxBytes.toDouble() / encodedSize.toDouble()) * 0.9
+        val nextW = max(1, (bitmap.width * scale).toInt())
+        val nextH = max(1, (bitmap.height * scale).toInt())
+        if (nextW >= bitmap.width && nextH >= bitmap.height) break
+        val scaled = Bitmap.createScaledBitmap(bitmap, nextW, nextH, true)
+        if (scaled !== bitmap) bitmap.recycle()
+        bitmap = scaled
+        encodedSize = encodeJpegWithinBytes(bitmap, maxBytes, outStream)
+        shrinks += 1
+      }
+      if (encodedSize == 0 || encodedSize > maxBytes) return null
+
+      val fileName = "${UUID.randomUUID()}.jpg"
+      val dest = File(outDir, fileName)
+      val thumbRel = try {
+        FileOutputStream(dest).use { outStream.writeTo(it) }
+        writeThumbnail(bitmap, outDir)
+      } catch (error: Throwable) {
+        dest.delete()
+        throw error
+      }
+
+      val jpegName = if (displayName.endsWith(".jpg", true) || displayName.endsWith(".jpeg", true)) {
+        displayName
+      } else {
+        "${displayName.substringBeforeLast('.')}.jpg"
+      }
+      return PickedAttachment(
+        path = "$ATTACHMENTS_REL_DIR/$fileName",
+        name = jpegName,
+        mimeType = "image/jpeg",
+        sizeBytes = encodedSize.toDouble(),
+        kind = "image",
+        width = bitmap.width.toDouble(),
+        height = bitmap.height.toDouble(),
+        thumbnailPath = thumbRel,
+      )
+    } finally {
+      bitmap.recycle()
+    }
+  }
+
+  // Keep the final bytes in the same stream. Copying every trial to a byte array
+  // would temporarily retain several full JPEGs alongside a large decoded bitmap.
+  private fun encodeJpegWithinBytes(
+    bitmap: Bitmap,
+    maxBytes: Long,
+    outStream: ByteArrayOutputStream,
+  ): Int {
     var quality = 88
-    var encoded: ByteArray
     while (true) {
       outStream.reset()
-      bitmap.compress(Bitmap.CompressFormat.JPEG, quality, outStream)
-      encoded = outStream.toByteArray()
-      if (encoded.size <= maxBytes || quality <= 35) break
+      if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, outStream)) return 0
+      val size = outStream.size()
+      if (size <= maxBytes || quality <= 35) return size
       quality -= 12
     }
-
-    val fileName = "${UUID.randomUUID()}.jpg"
-    val dest = File(outDir, fileName)
-    dest.writeBytes(encoded)
-    val thumbRel = writeThumbnail(bitmap, outDir)
-    val finalW = bitmap.width
-    val finalH = bitmap.height
-    bitmap.recycle()
-
-    val jpegName = if (displayName.endsWith(".jpg", true) || displayName.endsWith(".jpeg", true)) {
-      displayName
-    } else {
-      "${displayName.substringBeforeLast('.')}.jpg"
-    }
-    return PickedAttachment(
-      path = "$ATTACHMENTS_REL_DIR/$fileName",
-      name = jpegName,
-      mimeType = "image/jpeg",
-      sizeBytes = encoded.size.toDouble(),
-      kind = "image",
-      width = finalW.toDouble(),
-      height = finalH.toDouble(),
-      thumbnailPath = thumbRel,
-    )
   }
 
   private fun writeThumbnail(bitmap: Bitmap, outDir: File): String {
@@ -292,9 +321,26 @@ internal object AttachmentImporter {
     }
     val thumbName = "thumb-${UUID.randomUUID()}.jpg"
     val dest = File(outDir, thumbName)
-    FileOutputStream(dest).use { out -> thumb.compress(Bitmap.CompressFormat.JPEG, 78, out) }
-    if (thumb !== bitmap) thumb.recycle()
-    return "$ATTACHMENTS_REL_DIR/$thumbName"
+    try {
+      val saved = FileOutputStream(dest).use { out -> thumb.compress(Bitmap.CompressFormat.JPEG, 78, out) }
+      if (saved && dest.length() > 0) return "$ATTACHMENTS_REL_DIR/$thumbName"
+      dest.delete()
+      return ""
+    } catch (error: Throwable) {
+      dest.delete()
+      throw error
+    } finally {
+      if (thumb !== bitmap) thumb.recycle()
+    }
+  }
+
+  private fun thumbnailAndRecycle(bitmap: Bitmap?, outDir: File): String {
+    if (bitmap == null) return ""
+    return try {
+      writeThumbnail(bitmap, outDir)
+    } finally {
+      bitmap.recycle()
+    }
   }
 
   private fun extractVideoMetadata(file: File, outDir: File): Triple<Int, Int, String> {
@@ -303,12 +349,7 @@ internal object AttachmentImporter {
       retriever.setDataSource(file.absolutePath)
       val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
       val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-      val frame = retriever.getFrameAtTime(0)
-      val thumbRel = frame?.let { bmp ->
-        val rel = writeThumbnail(bmp, outDir)
-        bmp.recycle()
-        rel
-      }.orEmpty()
+      val thumbRel = thumbnailAndRecycle(retriever.getFrameAtTime(0), outDir)
       Triple(w, h, thumbRel)
     } catch (_: Throwable) {
       Triple(0, 0, "")
@@ -335,6 +376,14 @@ internal object AttachmentImporter {
       ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
       ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
       ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+      ExifInterface.ORIENTATION_TRANSPOSE -> {
+        matrix.postRotate(90f)
+        matrix.postScale(-1f, 1f)
+      }
+      ExifInterface.ORIENTATION_TRANSVERSE -> {
+        matrix.postRotate(90f)
+        matrix.postScale(1f, -1f)
+      }
       else -> return bitmap
     }
     return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
@@ -345,13 +394,18 @@ internal object AttachmentImporter {
   }
 
   private fun copyUriToFile(context: Context, uri: Uri, dest: File) {
-    if (uri.scheme == "file" || uri.scheme == null) {
-      val src = File(uri.path ?: throw IllegalArgumentException("Missing file path"))
-      src.copyTo(dest, overwrite = true)
-    } else {
-      context.contentResolver.openInputStream(uri)?.use { input ->
-        dest.outputStream().use { output -> input.copyTo(output) }
-      } ?: throw IllegalStateException("Could not open URI")
+    try {
+      if (uri.scheme == "file" || uri.scheme == null) {
+        val src = File(uri.path ?: throw IllegalArgumentException("Missing file path"))
+        src.copyTo(dest, overwrite = true)
+      } else {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+          dest.outputStream().use { output -> input.copyTo(output) }
+        } ?: throw IllegalStateException("Could not open URI")
+      }
+    } catch (error: Throwable) {
+      dest.delete()
+      throw error
     }
   }
 

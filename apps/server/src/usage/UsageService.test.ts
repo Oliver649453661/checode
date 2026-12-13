@@ -2918,7 +2918,7 @@ describe("UsageService", () => {
         const secretToken = "sk-ant-super-secret-usage-test-token";
         const cursorSecret = "cur_live_secret_account_key_1";
         const mcpSecret = "mcp-header-super-secret-value";
-        const piSessionDir = NodePath.join(home, "pi-custom-sessions");
+        const piSessionDir = NodePath.join(home, "pi custom sessions");
         const settingsWithSecrets = {
           ...settings,
           providerInstances: {
@@ -2938,7 +2938,7 @@ describe("UsageService", () => {
             [ProviderInstanceId.make("pi")]: {
               driver: ProviderDriverKind.make("pi"),
               enabled: true,
-              config: { launchArgs: `--session-dir ${piSessionDir} --no-mcp` },
+              config: { launchArgs: `--session-dir "${piSessionDir}" --no-mcp` },
             },
             [ProviderInstanceId.make("cursor")]: {
               driver: ProviderDriverKind.make("cursor"),
@@ -2983,7 +2983,14 @@ describe("UsageService", () => {
           assert.notInclude(persistedText, cursorSecret);
           assert.notInclude(persistedText, mcpSecret);
           assert.notInclude(persistedText, "--no-mcp");
-          assert.include(persistedText, piSessionDir);
+          // Each cache key is itself JSON. Compare a path value inside that key,
+          // after decoding the outer document and its escaped Windows separators.
+          const snapshot = decodeUnknownJsonString(persistedText) as {
+            entries: Array<{ key: string }>;
+          };
+          assert.isTrue(
+            snapshot.entries.some(({ key }) => key.includes(encodeUnknownJsonString(piSessionDir))),
+          );
           assert.include(persistedText, "sha256:");
 
           // Restart serves provisional directly from usage-summary-cache-v1.json with refreshing: true.

@@ -77,11 +77,16 @@ function testPdf(
   return new Blob([source], { type: "application/pdf" });
 }
 
+function viewerContainer() {
+  const container = document.createElement("div");
+  container.style.cssText = "display:flex;width:500px;height:600px";
+  return container;
+}
+
 it("fits the width, then finds split and rotated text and jumps to its page", async () => {
   const url = URL.createObjectURL(testPdf());
   try {
-    const container = document.createElement("div");
-    container.style.cssText = "display:flex;width:500px;height:600px";
+    const container = viewerContainer();
     await using screen = await render(<PdfViewer src={url} title="Planning PDF" />, {
       container,
     });
@@ -162,6 +167,7 @@ it("offers to load a large remote PDF and reports an unavailable PDF separately"
   try {
     await using screen = await render(
       <PdfViewer src={url} title="Remote PDF" actions={<button type="button">Save file</button>} />,
+      { container: viewerContainer() },
     );
     const saveFile = screen.getByRole("button", { name: "Save file", exact: true });
     await expect

@@ -15,6 +15,12 @@ Usage aggregates history across Codex, Claude Code, Grok Build, OpenCode, Antigr
 - **Custom data directories**: Honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`, `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR`, `OPENCODE_DATA_DIR`, `ANTIGRAVITY_DATA_DIR`, and `XDG_DATA_HOME` (Muse). Use absolute or `~/` paths. Set `CHECODE_HOST_ID` to pin a container's host identity.
 - **Exclusions**: Codex and Claude Code 2.0.63+ text-generation runs (titles, commits, PR text, review guides) are not included.
 
+## Check an account or a daily estimate
+
+On **Usage → Limits**, refresh a single account to retry a failed reading. Check the timestamp before acting on an older value. With usage access, the daily breakdown groups available records by provider for the date shown. It distinguishes reported charges, API estimates and missing prices. A partial total covers only sources that supplied data. Subscription fees are excluded.
+
+Open the usage details in a thread for input, output and cached input token counts when the provider reports them.
+
 ## Custom model prices and filtering
 
 - **Custom prices & model mapping**: Open the environment dropdown on **Usage → Model prices** (or click **Set price** on an unpriced model) to set USD per million input/output/cache tokens, or set **Map to** to merge a preview/alias model ID into a target model's totals.

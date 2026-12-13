@@ -585,6 +585,7 @@ function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
         {/* Threads that run a stack or a sweep link hundreds of pull requests; only the rows in
           view are mounted. */}
         <LegendList<PullRequestListLine>
+          recycleItems={false}
           data={lines}
           keyExtractor={lineKey}
           extraData={rowInputs}

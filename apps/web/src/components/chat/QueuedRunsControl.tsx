@@ -3,7 +3,11 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@cheche/client-runtime/state/runtime";
-import { deriveThreadQueueWorkflowState } from "@cheche/client-runtime/state/thread-workflows";
+import {
+  deriveThreadQueueWorkflowState,
+  queuePauseLabel,
+  queuedRunMoves,
+} from "@cheche/client-runtime/state/thread-workflows";
 import {
   assistantCitationsToPlainText,
   collectAssistantCitations,
@@ -29,6 +33,7 @@ import {
   ArrowUpIcon,
   CalendarClockIcon,
   ChevronDownIcon,
+  ChevronUpIcon,
   Clock3Icon,
   MessagesSquareIcon,
   PencilIcon,
@@ -36,7 +41,7 @@ import {
 } from "lucide-react";
 import * as DateTime from "effect/DateTime";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
-import { thrownErrorMessage } from "@cheche/client-runtime/errors";
+import { errorDisplayMessage, thrownErrorMessage } from "@cheche/client-runtime/errors";
 import { useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
 
 import { useAssetUrls } from "../../assets/assetUrls";
@@ -78,9 +83,10 @@ export interface QueuedRunsControlHandle {
 
 type ThreadQueueProjection = Parameters<typeof deriveThreadQueueWorkflowState>[0];
 
-function queuedImageResources(projection: ThreadQueueProjection | undefined) {
-  if (!projection) return [];
-  return deriveThreadQueueWorkflowState(projection).queuedRuns.flatMap(({ attachments }) =>
+function queuedImageResources(
+  queued: ReturnType<typeof deriveThreadQueueWorkflowState>["queuedRuns"],
+) {
+  return queued.flatMap(({ attachments }) =>
     attachments.flatMap((attachment) =>
       isImageAttachment(attachment)
         ? [{ _tag: "attachment" as const, attachmentId: attachment.id }]
@@ -89,11 +95,28 @@ function queuedImageResources(projection: ThreadQueueProjection | undefined) {
   );
 }
 
+function unacknowledgedMessages<T extends { readonly id: MessageId }>(
+  pending: ReadonlyArray<T>,
+  messages: ThreadQueueProjection["messages"],
+) {
+  if (pending.length === 1) {
+    return messages.findLast((message) => message.id === pending[0]!.id) === undefined
+      ? pending
+      : [];
+  }
+  const ids = new Set(pending.map((message) => message.id));
+  for (let i = messages.length - 1; i >= 0 && ids.size > 0; i--) {
+    ids.delete(messages[i]!.id);
+  }
+  return pending.filter((message) => ids.has(message.id));
+}
+
 export function QueuedRunsControl({
   ref,
   ...props
 }: {
   readonly ref?: Ref<QueuedRunsControlHandle>;
+  readonly canOperateThread: boolean;
   readonly steerShortcut?: KeybindingShortcut | null;
   readonly editShortcutLabel?: string | null;
   readonly environmentId: EnvironmentId;
@@ -123,19 +146,18 @@ export function QueuedRunsControl({
   const promote = useAtomCommand(threadEnvironment.promoteQueuedRun);
   const resume = useAtomCommand(threadEnvironment.resumeThreadQueue);
   const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun);
+  const reorder = useAtomCommand(threadEnvironment.reorderQueuedRun);
   const [showAll, setShowAll] = useState(false);
   const queueListId = useId();
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
   const steerInFlightRef = useRef(false);
-  // Run-only acknowledgements can resurrect pending rows after cancellation or startup.
-  const acknowledgedMessageIds = new Set((projection?.messages ?? []).map((message) => message.id));
-  const queuedImageAttachmentResources = queuedImageResources(projection);
+  const workflow = projection ? deriveThreadQueueWorkflowState(projection, messages) : null;
+  const queued = workflow?.queuedRuns ?? [];
+  const queuedImageAttachmentResources = queuedImageResources(queued);
   const queuedImageAttachmentUrls = useAssetUrls(
     props.environmentId,
     queuedImageAttachmentResources,
   );
-  const workflow = projection ? deriveThreadQueueWorkflowState(projection, messages) : null;
-  const queued = workflow?.queuedRuns ?? [];
   const activeRun = workflow?.activeRun ?? null;
   // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
   const canSendRun = (freshContext: boolean, stopBlocksPromotion = false) =>
@@ -150,9 +172,15 @@ export function QueuedRunsControl({
       return url && resource ? [[resource.attachmentId, url] as const] : [];
     }),
   );
-  const optimisticQueued = props.optimisticMessages.filter(
-    (message) => message.inputIntent === "queued_turn" && !acknowledgedMessageIds.has(message.id),
+  // Run-only acknowledgements can resurrect pending rows after cancellation or startup.
+  // Only track optimistic ids. In the usual case there are none and history stays untouched.
+  const pending = props.optimisticMessages.filter(
+    (message) => message.inputIntent === "queued_turn",
   );
+  const optimisticQueued =
+    pending.length === 0 || projection === undefined || projection === null
+      ? pending
+      : unacknowledgedMessages(pending, projection.messages);
   const items = [
     ...queued.map(({ run, text, attachments, context, message }, serverIndex) => ({
       key: run.id,
@@ -279,6 +307,23 @@ export function QueuedRunsControl({
   const collapsible = items.length > QUEUE_VISIBLE_ROWS;
   const visibleItems = collapsible && !showAll ? items.slice(0, QUEUE_VISIBLE_ROWS - 1) : items;
 
+  const move = async (runId: RunId, beforeRunId: RunId | null, expand: boolean) => {
+    if (expand) setShowAll(true);
+    setBusyRunId(runId);
+    const result = await reorder({
+      environmentId: props.environmentId,
+      input: { threadId: props.threadId, runId, beforeRunId },
+    });
+    setBusyRunId(null);
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      toastManager.add({
+        type: "error",
+        title:
+          errorDisplayMessage(squashAtomCommandFailure(result), m) ?? m(msg("An error occurred.")),
+      });
+    }
+  };
+
   return (
     <section
       aria-label={gt`${plural(
@@ -301,6 +346,11 @@ export function QueuedRunsControl({
           },
         )}`}
       </span>
+      {workflow?.isHeld && queued.length > 0 ? (
+        <p role="status" className="text-end text-xs text-muted-foreground">
+          {queuePauseLabel(workflow.holdReason, messages)}
+        </p>
+      ) : null}
       <ol className="flex flex-col items-end gap-3" id={queueListId}>
         {visibleItems.map((item, position) => {
           const previewText = isAttachmentOnlyBootstrapPrompt(item.text)
@@ -310,6 +360,7 @@ export function QueuedRunsControl({
                   replaceComposerContextReferences(item.text, (reference) => reference.label),
                 ),
               );
+          const lastCollapsedRow = collapsible && !showAll && position === visibleItems.length - 1;
           const isEditing = item.runId !== null && item.runId === props.editingRunId;
           // The server decides on the agent's text, and a goal command can stop the turn.
           const sentText = { text: item.message?.text ?? item.text, attachments: item.attachments };
@@ -333,6 +384,39 @@ export function QueuedRunsControl({
                 onOpenThread={props.onOpenThread}
                 onImageExpand={props.onImageExpand}
               >
+                {props.canOperateThread &&
+                item.serverIndex !== null &&
+                queued.length > 1 &&
+                !isEditing ? (
+                  <span className="flex opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/queued:opacity-100">
+                    {queuedRunMoves(queued, item.serverIndex, messages).map(
+                      ({ id, title, beforeRunId }) => (
+                        <SharedTooltipTrigger
+                          key={id}
+                          render={
+                            <Button
+                              size="icon-xs"
+                              variant="ghost-muted"
+                              aria-label={title}
+                              disabled={busyRunId !== null || beforeRunId === undefined}
+                              onClick={() => {
+                                if (item.runId === null || beforeRunId === undefined) return;
+                                void move(
+                                  item.runId,
+                                  beforeRunId,
+                                  id === "moveDown" && lastCollapsedRow,
+                                );
+                              }}
+                            />
+                          }
+                          label={title}
+                        >
+                          {id === "moveUp" ? <ChevronUpIcon /> : <ChevronDownIcon />}
+                        </SharedTooltipTrigger>
+                      ),
+                    )}
+                  </span>
+                ) : null}
                 {canSendRun(item.freshContext, item.stopBlocksPromotion) && !isEditing ? (
                   <>
                     <SharedTooltipTrigger

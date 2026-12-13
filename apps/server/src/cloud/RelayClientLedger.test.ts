@@ -45,6 +45,29 @@ const entryNames = (stateDir: string) =>
   });
 
 const hostPlatform = HostProcess.Platform.defaultValue();
+
+it.effect("does not claim or reap relay clients on a host without process identity checks", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-ledger-unsupported-" });
+    const ledger = yield* RelayClientLedger.make({ stateDir });
+    const release = yield* ledger.track(process.pid);
+    expect(yield* entryNames(stateDir)).toEqual([]);
+    const entries = path.join(stateDir, "relay-clients");
+    yield* fs.makeDirectory(entries, { recursive: true });
+    const existing = path.join(entries, "1.json");
+    yield* fs.writeFileString(existing, "{}");
+    yield* ledger.reapOrphans;
+    yield* release;
+    expect(yield* fs.readFileString(existing)).toEqual("{}");
+  }).pipe(
+    Effect.scoped,
+    Effect.provideService(HostProcess.Platform, "win32"),
+    Effect.provide(NodeServices.layer),
+  ),
+);
+
 // procps accepts the same `ps` flags as macOS, so Linux also covers the macOS path.
 const observedPlatforms: ReadonlyArray<NodeJS.Platform> =
   hostPlatform === "linux" ? ["linux", "darwin"] : hostPlatform === "darwin" ? ["darwin"] : [];

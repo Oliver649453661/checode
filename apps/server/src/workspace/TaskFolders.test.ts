@@ -606,6 +606,10 @@ it.live("keeps a worktree while another project's folder lies inside it", () =>
       yield* run(api, "worktree", "add", "-q", "-b", "plain", plain);
       const link = path.join(tmp, "link");
       yield* fileSystem.symlink(plain, link);
+      state.worktreeBindings = [{ threadId, worktreePath: link }];
+      assert.include((yield* remove(plain).pipe(Effect.flip)).message, "thread still uses");
+      assert.isTrue(yield* fileSystem.exists(plain));
+      state.worktreeBindings = [];
       state.otherProjectRoots = [link];
       assert.include((yield* remove(plain).pipe(Effect.flip)).message, "still used");
       assert.isTrue(yield* fileSystem.exists(plain));

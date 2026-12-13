@@ -23,7 +23,17 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { ServerSecretStore } from "../auth/ServerSecretStore.ts";
-import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  ThreadManagementService,
+  type ThreadManagementSendInput,
+} from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  FileLocation,
+  TelegramFile,
+  makeTelegramFiles,
+  readFileResponse,
+  type TelegramFiles,
+} from "./TelegramFiles.ts";
 
 const Delivery = Schema.Struct({
   run: RunId,
@@ -55,6 +65,12 @@ const Updates = Schema.Array(
         chat: Schema.Struct({ type: Schema.String, id: Schema.Number }),
         from: Schema.optionalKey(Schema.Struct({ id: Schema.Number, is_bot: Schema.Boolean })),
         text: Schema.optionalKey(Schema.String),
+        caption: Schema.optionalKey(Schema.String),
+        photo: Schema.optionalKey(Schema.Array(TelegramFile)),
+        document: Schema.optionalKey(TelegramFile),
+        video: Schema.optionalKey(TelegramFile),
+        audio: Schema.optionalKey(TelegramFile),
+        voice: Schema.optionalKey(TelegramFile),
       }),
     ),
   }),
@@ -66,6 +82,7 @@ const Identity = Schema.Struct({
   username: Schema.String,
 });
 const isTelegramError = Schema.is(TelegramBotError);
+const decodeFileLocation = Schema.decodeUnknownEffect(FileLocation);
 const readUpdates = Schema.decodeUnknownEffect(Updates);
 const readIdentity = Schema.decodeUnknownEffect(Identity);
 const readEnvelope = Schema.decodeUnknownEffect(
@@ -131,7 +148,14 @@ const makeTransport = Effect.gen(function* () {
         (expectedBotId !== undefined && token.split(":", 1)[0] !== expectedBotId)
       )
         return yield* fail("Telegram bot credential is unavailable.");
-      const body = yield* HttpBody.json(data);
+      if (method === "download") {
+        const location = yield* decodeFileLocation(data);
+        const response = yield* HttpClient.withScope(http).get(
+          "https://api.telegram.org/file/bot" + token + "/" + location.file_path,
+        );
+        return yield* readFileResponse(response, location.file_size);
+      }
+      const body = data instanceof FormData ? HttpBody.formData(data) : yield* HttpBody.json(data);
       const response = yield* HttpClient.withScope(http).post(
         "https://api.telegram.org/bot" + token + "/" + method,
         { body },
@@ -202,7 +226,10 @@ const isTransientSendError = (error: unknown): boolean => {
   );
 };
 
-export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramRequest) {
+export const make = Effect.fn("TelegramBots.make")(function* (
+  request: TelegramRequest,
+  files?: TelegramFiles,
+) {
   const random = yield* SecureRandom.SecureRandom;
   const digester = yield* Digest.Digest;
   const secrets = yield* ServerSecretStore;
@@ -268,7 +295,8 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
       yield* send(bot, m.chat.id, "Connected to your CheCode thread.");
       return;
     }
-    if (m && text && m.chat.id === bot.chat) {
+    const file = m?.document ?? m?.photo?.at(-1) ?? m?.video ?? m?.audio ?? m?.voice;
+    if (m && (text || file) && m.chat.id === bot.chat) {
       if (text === "/unlink") {
         yield* change(bot, (b) => ({
           ...b,
@@ -281,7 +309,7 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
         yield* send(bot, m.chat.id, "Disconnected. Pair again from CheCode settings.");
         return;
       }
-      if (text === "/status" || text === "/start" || text.startsWith("/start ")) {
+      if (text === "/status" || text === "/start" || text?.startsWith("/start ")) {
         const shell = yield* threads.getThreadShell(bot.thread);
         yield* send(
           bot,
@@ -300,20 +328,34 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
           );
         } else {
           const key = "telegram:" + bot.id + ":" + bot.generation + ":" + update.update_id;
-          const sendResult = yield* threads
-            .sendToThread({
-              threadId: bot.thread,
-              projectId: shell.projectId,
-              commandId: CommandId.make(key),
-              messageId: MessageId.make(key),
-              text,
-              attachments: [],
-              mode: "queue",
-              createdBy: "user",
-              creationSource: "mobile",
-              ...(bot.model ? { modelSelection: bot.model } : {}),
-            })
-            .pipe(Effect.result);
+          const input: ThreadManagementSendInput = {
+            threadId: bot.thread,
+            projectId: shell.projectId,
+            commandId: CommandId.make(key),
+            messageId: MessageId.make(key),
+            text: text ?? m.caption?.trim() ?? "",
+            attachments: [],
+            mode: "queue",
+            createdBy: "user",
+            creationSource: "mobile",
+            ...(bot.model ? { modelSelection: bot.model } : {}),
+          };
+          const stillPaired = () => get(bot.id, bot.generation)?.chat === m.chat.id;
+          const sendResult = yield* Effect.result(
+            Effect.gen(function* () {
+              if (!file) return yield* threads.sendToThread(input);
+              if (!files) return yield* fail("Attachments are unavailable on this server.");
+              const load = Effect.suspend(() =>
+                request(bot.credential, "getFile", { file_id: file.file_id }, bot.id),
+              ).pipe(
+                Effect.flatMap(decodeFileLocation),
+                Effect.mapError(() => fail("Telegram did not return a usable attachment.")),
+                Effect.flatMap((location) => request(bot.credential, "download", location, bot.id)),
+              );
+              return yield* files.sendInbound(file, input, load, stillPaired);
+            }),
+          );
+          if (!stillPaired()) return;
           if (sendResult._tag === "Failure") {
             if (isTransientSendError(sendResult.failure)) {
               return yield* sendResult.failure;
@@ -321,7 +363,9 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
             yield* send(
               bot,
               m.chat.id,
-              "Could not send your message to the bound thread. Check the thread in CheCode.",
+              isTelegramError(sendResult.failure)
+                ? sendResult.failure.message
+                : "Could not send your message to the bound thread. Check the thread in CheCode.",
             );
             yield* change(bot, (b) => ({ ...b, cursor }));
             return;
@@ -408,7 +452,9 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
     const reply =
       run?.status === "completed" && messageText.length > 0
         ? messageText
-        : "CheCode: " + (run?.status ?? "thread unavailable");
+        : run?.status === "completed"
+          ? "CheCode finished without a text reply. Check the thread for actions already taken before resending."
+          : "CheCode: " + (run?.status ?? "thread unavailable");
     // Skip whitespace-only slices so Telegram never rejects an empty chunk with HTTP 400.
     let offset = job.sent;
     while (offset < reply.length) {
@@ -478,7 +524,19 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
   const manage = Effect.fn("TelegramBots.manage")(function* (command: TelegramBotCommand) {
     if (!readable) return yield* fail("Stored Telegram bot bindings are unavailable.");
     let pairingLink: string | undefined;
-    if (command.action === "disconnect") {
+    if (command.action === "sendFile") {
+      const bot = get(command.botId, command.bindingId);
+      if (!files || !bot || bot.chat === null)
+        return yield* fail("This pairing is no longer available.");
+      const shell = yield* threads
+        .getThreadShell(bot.thread)
+        .pipe(Effect.mapError(() => fail("The bound thread is unavailable.")));
+      if (!isBindableThread(shell)) return yield* fail("The bound thread is unavailable.");
+      const body = yield* files.document(command.attachment, bot.chat);
+      if (get(bot.id, bot.generation)?.chat !== bot.chat)
+        return yield* fail("This pairing is no longer available.");
+      yield* request(bot.credential, "sendDocument", body, bot.id);
+    } else if (command.action === "disconnect") {
       yield* save((all) => all.filter((b) => b.id !== command.botId));
       yield* FiberMap.remove(registry, command.botId);
     } else if (command.action === "pair") {
@@ -533,6 +591,7 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
         model: b.model?.model ?? null,
         paired: b.chat !== null,
         configured: !!tokenFor(b.credential),
+        ...(files && b.chat !== null ? { bindingId: b.generation } : {}),
       })),
       ...(pairingLink ? { pairingLink } : {}),
     };
@@ -540,4 +599,9 @@ export const make = Effect.fn("TelegramBots.make")(function* (request: TelegramR
   return { manage: (cmd: TelegramBotCommand) => admin.withPermits(1)(manage(cmd)) };
 });
 
-export const layer = Layer.effect(TelegramBots, makeTransport.pipe(Effect.flatMap(make)));
+export const layer = Layer.effect(
+  TelegramBots,
+  Effect.gen(function* () {
+    return yield* make(yield* makeTransport, yield* makeTelegramFiles);
+  }),
+);

@@ -24,10 +24,10 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import * as EffectAcpClient from "effect-acp/client";
+import type * as EffectAcpClient from "effect-acp/client";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
-import * as EffectAcpProtocol from "effect-acp/protocol";
+import type * as EffectAcpProtocol from "effect-acp/protocol";
 import { resolveSpawnCommand } from "@cheche/shared/shell";
 import { AgentScope, AgentScopeThreadId, RAISE_OOM_SCORE_LINE } from "@cheche/shared/AgentScope";
 import * as HostProcess from "@cheche/shared/HostProcess";
@@ -1289,6 +1289,12 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   const random = yield* SecureRandom.SecureRandom;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const hostPlatform = yield* HostProcess.Platform;
+  // Loading the transport also constructs the generated ACP codecs. Do it
+  // once a session is requested and before the child can start emitting output.
+  const [clientModule, protocol] = yield* Effect.tryPromise({
+    try: () => Promise.all([import("effect-acp/client"), import("effect-acp/protocol")]),
+    catch: (cause) => new EffectAcpErrors.AcpSpawnError({ cause }),
+  });
   const runtimeScope = yield* Scope.fork(yield* Scope.Scope);
   const eventQueue = yield* Queue.unbounded<AcpSessionRuntimeEvent>();
   const modeStateRef = yield* Ref.make<AcpSessionModeState | undefined>(undefined);
@@ -1522,7 +1528,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         });
   const agentScope = yield* AgentScope;
   const scopedLaunch =
-    linuxCgroupLease !== undefined || spawnCommand.shell
+    linuxCgroupLease !== undefined
       ? undefined
       : yield* agentScope.wrap({
           command: spawnCommand.command,
@@ -1531,8 +1537,11 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           threadId: yield* AgentScopeThreadId,
           env: commandLookupEnv,
         });
+  // A shell launch (a Windows .cmd) keeps its command line; its scope can only hold it once it runs.
   const scopedSpawnCommand =
-    scopedLaunch === undefined ? spawnCommand : { ...scopedLaunch, shell: false };
+    scopedLaunch === undefined || spawnCommand.shell
+      ? spawnCommand
+      : { ...scopedLaunch, shell: false };
   // Finalizers run in reverse order: reap detached work after terminating the agent.
   const scopeUnit = scopedLaunch?.unit;
   const stopScope =
@@ -1582,6 +1591,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
 
   // Detached children can keep stdout open, delaying protocol termination.
   if (scopeUnit !== undefined) {
+    yield* agentScope.hold(scopeUnit, child.pid);
     yield* child.exitCode.pipe(
       Effect.matchEffect({ onFailure: () => stopScope, onSuccess: () => stopScope }),
       Effect.forkIn(runtimeScope),
@@ -1766,7 +1776,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   );
 
   const acpContext = yield* Layer.build(
-    EffectAcpClient.layerChildProcess(child, {
+    clientModule.layerChildProcess(child, {
       ...(options.transformStdout ? { transformStdout: options.transformStdout } : {}),
       ...(options.transformSessionUpdate
         ? { transformSessionUpdate: options.transformSessionUpdate }
@@ -1795,7 +1805,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     }),
   ).pipe(Effect.provideService(Scope.Scope, runtimeScope));
 
-  const acp = yield* Effect.service(EffectAcpClient.AcpClient).pipe(Effect.provide(acpContext));
+  const acp = yield* Effect.service(clientModule.AcpClient).pipe(Effect.provide(acpContext));
 
   // Counts applied `config_option_update`s; see setConfigOption.
   const configOptionUpdates = yield* Ref.make(0);
@@ -2912,7 +2922,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
                   acp.agent
                     .prompt(requestPayload)
                     .pipe(
-                      Effect.provideService(EffectAcpProtocol.AcpOutgoingQueued, queued),
+                      Effect.provideService(protocol.AcpOutgoingQueued, queued),
                       Effect.ensuring(Deferred.succeed(queued, undefined)),
                     ),
                 ).pipe(Effect.forkIn(runtimeScope));

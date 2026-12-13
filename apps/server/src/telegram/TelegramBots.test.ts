@@ -1,7 +1,10 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   MessageId,
+  ChatAttachmentId,
+  TELEGRAM_ATTACHMENT_LIMIT,
   ProjectId,
   ProviderInstanceId,
   RunId,
@@ -9,11 +12,17 @@ import {
   type OrchestrationV2ThreadShell,
 } from "@cheche/contracts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
 import { ServerSecretStore } from "../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../config.ts";
+import { DocumentText } from "../provider/DocumentText.ts";
+import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
+import { storeAttachmentUpload } from "../assets/AttachmentUpload.ts";
+import { makeTelegramFiles } from "./TelegramFiles.ts";
 import type {
   ProjectionRecordField,
   ProjectionRecords,
@@ -25,6 +34,145 @@ import {
 } from "../orchestration-v2/ThreadManagementService.ts";
 import { ProjectionStoreThreadNotFoundError } from "../orchestration-v2/ProjectionStore.ts";
 import { make, matchesPairing, pairingDigest, privateSender, replyChunk } from "./TelegramBots.ts";
+
+it.effect("binds file transfers to the paired sender, current binding and pending upload", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = ThreadId.make("telegram-file-thread");
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const updates = yield* Queue.unbounded<unknown>();
+      const posted = yield* Queue.unbounded<string>();
+      const received =
+        yield* Queue.unbounded<
+          import("../orchestration-v2/ThreadManagementService.ts").ThreadManagementSendInput
+        >();
+      const origin = {
+        id: "123456",
+        username: "fixture_bot",
+        thread,
+        credential: "CHECODE_TELEGRAM_BOT_TOKEN_TEST",
+        model: null,
+        generation: "binding",
+        codeHash: "",
+        expires: 0,
+        chat: 73,
+        cursor: 0,
+        jobs: [],
+      };
+      const store = Layer.mock(ServerSecretStore)({
+        get: () => Effect.succeedSome(new TextEncoder().encode(JSON.stringify([origin]))),
+        set: () => Effect.void,
+      });
+      const threads = Layer.mock(ThreadManagementService)({
+        getThreadShell: () =>
+          Effect.succeed({
+            id: thread,
+            projectId: ProjectId.make("test"),
+            archivedAt: null,
+          } as OrchestrationV2ThreadShell),
+        getThreadRecords: () => Effect.never,
+        sendToThread: (input) =>
+          Queue.offer(received, input).pipe(
+            Effect.as({
+              run: { id: RunId.make("files-run") },
+              message: { attachments: input.attachments },
+            } as ThreadManagementSendResult),
+          ),
+      });
+      let downloads = 0;
+      let documents = 0;
+      const bytes = new TextEncoder().encode("file contents");
+      const service = yield* Effect.gen(function* () {
+        const files = yield* makeTelegramFiles;
+        return yield* make((_credential, method, body, botId) => {
+          assert.equal(botId, origin.id);
+          if (method === "getUpdates") return Queue.take(updates);
+          if (method === "getFile") {
+            downloads++;
+            return Effect.succeed({ file_path: "documents/test.txt", file_size: bytes.length });
+          }
+          if (method === "download") return Effect.succeed(bytes);
+          if (method === "sendDocument") {
+            assert.instanceOf(body, FormData);
+            assert.equal((body as FormData).get("chat_id"), "73");
+            assert.equal(((body as FormData).get("document") as File).size, bytes.length);
+            documents++;
+          }
+          return Queue.offer(posted, method).pipe(Effect.as({}));
+        }, files);
+      }).pipe(Effect.provide(Layer.merge(store, threads)));
+      const inbound = (id: number, update: number, size: number) => ({
+        update_id: update,
+        message: {
+          chat: { type: "private", id },
+          from: { id, is_bot: false },
+          caption: "Review",
+          document: {
+            file_id: "fileid",
+            file_name: "../example.txt",
+            mime_type: "text/plain",
+            file_size: size,
+          },
+        },
+      });
+      yield* Queue.offer(updates, [
+        inbound(99, 1, bytes.length),
+        inbound(73, 2, TELEGRAM_ATTACHMENT_LIMIT + 1),
+        inbound(73, 3, bytes.length),
+      ]);
+      assert.equal(yield* Queue.take(posted), "sendMessage");
+      const input = yield* Queue.take(received);
+      assert.equal(downloads, 1);
+      assert.equal(input.text, "Review");
+      assert.equal(input.threadId, thread);
+      const attachment = input.attachments[0]!;
+      assert.equal(attachment.name, "example.txt");
+      const file = resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment });
+      assert.equal(yield* fs.readFileString(file!), "file contents");
+      const send = {
+        action: "sendFile" as const,
+        botId: origin.id,
+        bindingId: "binding",
+        attachment: { ...attachment, type: "file" as const, source: undefined },
+      };
+      assert.isTrue((yield* Effect.result(service.manage(send)))._tag === "Failure");
+      const fileId = ChatAttachmentId.make(createPendingAttachmentId(".txt"));
+      const upload = { ...send.attachment, id: fileId };
+      assert.isTrue(
+        (yield* storeAttachmentUpload(
+          {
+            version: 1,
+            kind: "attachment-upload",
+            type: "file",
+            attachmentId: fileId,
+            name: upload.name,
+            mimeType: upload.mimeType,
+            sizeBytes: bytes.length,
+            expiresAt: 0,
+          },
+          bytes,
+        )).ok,
+      );
+      assert.isTrue(
+        (yield* Effect.result(
+          service.manage({ ...send, bindingId: "expired", attachment: upload }),
+        ))._tag === "Failure",
+      );
+      assert.equal(documents, 0);
+      yield* service.manage({ ...send, attachment: upload });
+      assert.equal(documents, 1);
+      yield* service.manage({ action: "disconnect", botId: origin.id });
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        ServerConfig.layerTest(process.cwd(), { prefix: "che-telegram-files-" }),
+        Layer.succeed(DocumentText, { ensure: () => Effect.undefined }),
+      ).pipe(Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+    ),
+  ),
+);
 
 it.effect(
   "accepts only single-use challenges before expiry and private messages from their own chat",

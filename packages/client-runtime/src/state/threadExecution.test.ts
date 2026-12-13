@@ -13,7 +13,7 @@ import {
   type OrchestrationV2RuntimeRequest,
 } from "@cheche/contracts";
 import * as DateTime from "effect/DateTime";
-import { usageLimitBlockedRun } from "@cheche/shared/orchestrationV2ThreadError";
+import { latestUnheldRun, usageLimitBlockedRun } from "@cheche/shared/orchestrationV2ThreadError";
 import { describe, expect, it } from "vite-plus/test";
 
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
@@ -68,6 +68,24 @@ function run(id: string, ordinal: number, status: OrchestrationV2RunStatus) {
 }
 
 describe("thread execution presentation", () => {
+  it("keeps steered cancellations behind the run that outlived them across reordered pages", () => {
+    const finished = { ...run("finished", 2, "completed"), completedAt: now };
+    const queued = run("available", 3, "queued");
+    const held = { ...run("held", 8, "queued"), queueHeld: true };
+    const steered = { ...run("steered", 5, "cancelled"), startedAt: null, completedAt: now };
+    const later = {
+      ...run("later", 7, "cancelled"),
+      startedAt: null,
+      completedAt: DateTime.add(now, { seconds: 1 }),
+    };
+    expect(latestUnheldRun([steered, held, finished])).toBe(finished);
+    expect(latestUnheldRun([steered, queued, finished, held])).toBe(queued);
+    expect(latestUnheldRun([later, held, steered, finished])).toBe(later);
+    const running = run("live", 1, "running");
+    expect(latestUnheldRun([later, running, steered, held])).toBe(running);
+    expect(latestUnheldRun([steered, { ...later, ordinal: 5 }, finished])?.id).toBe(later.id);
+  });
+
   it("derives the current root failure without inheriting errors from children or previous runs", () => {
     const failed = { ...run("limited", 1, "failed"), rootNodeId: NodeId.make("root") };
     const item = {

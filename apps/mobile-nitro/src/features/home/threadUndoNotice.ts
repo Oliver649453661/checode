@@ -2,7 +2,7 @@ import * as ThreadUndo from "@cheche/client-runtime/state/thread-undo";
 import { msg, part, plural } from "gt-i18n";
 
 import { m } from "../../i18n/messages.ts";
-import { hideToast, showToast } from "../../ui/uikit.ts";
+import { showToast } from "../../ui/uikit.ts";
 
 export interface ThreadUndoClaim {
   readonly isCurrent: () => boolean;
@@ -59,20 +59,23 @@ function noticeMessage(action: UndoNotice["action"], count: number): string {
 }
 
 let notice: UndoNotice | null = null;
+let hideNotice: (() => void) | undefined;
 let latestPublishedSequence = 0;
 let expiry: ReturnType<typeof setTimeout> | undefined;
 
 function dismiss() {
   const previous = notice;
   notice = null;
+  const hide = hideNotice;
+  hideNotice = undefined;
   clearTimeout(expiry);
+  hide?.();
   previous?.claim.finish();
 }
 
 ThreadUndo.subscribe(() => {
   if (notice !== null && !notice.claim.isCurrent()) {
     dismiss();
-    hideToast();
   }
 });
 
@@ -86,7 +89,7 @@ export function showThreadUndoNotice(options: UndoNotice) {
   latestPublishedSequence = sequence;
   dismiss();
   notice = options;
-  showToast({
+  hideNotice = showToast({
     message: noticeMessage(options.action, options.count ?? 1),
     actionTitle: m(msg("Undo")),
     onAction: () => {
@@ -101,6 +104,5 @@ export function showThreadUndoNotice(options: UndoNotice) {
   expiry = setTimeout(() => {
     if (notice !== options) return;
     dismiss();
-    hideToast();
   }, 5_000);
 }

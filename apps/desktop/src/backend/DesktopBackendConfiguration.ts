@@ -916,6 +916,9 @@ export const make = Effect.gen(function* () {
     const useWsl = wslRequested && (yield* wslEnvironment.isAvailable);
     return { useWsl, wslRequested, distro: persistedSettings.wslDistro };
   });
+  // The window bootstrap reads labels in synchronous IPC. Probe only when WSL is requested,
+  // and keep the label paired with the backend selected at startup or on the latest restart.
+  const primary = yield* Ref.make(yield* describePrimary);
 
   const currentBootstrapToken = Effect.gen(function* () {
     const secret = yield* getOrCreateBootstrapSecret;
@@ -927,7 +930,9 @@ export const make = Effect.gen(function* () {
   return DesktopBackendConfiguration.of({
     currentBootstrapToken,
     resolvePrimary: Effect.gen(function* () {
-      const { useWsl, wslRequested } = yield* describePrimary;
+      const selection = yield* describePrimary;
+      yield* Ref.set(primary, selection);
+      const { useWsl, wslRequested } = selection;
       if (useWsl) {
         return yield* buildWslPrimaryConfig;
       }
@@ -939,7 +944,7 @@ export const make = Effect.gen(function* () {
       return yield* buildWindowsPrimaryConfig;
     }),
     resolvePrimaryLabel: Effect.gen(function* () {
-      const { useWsl, distro } = yield* describePrimary;
+      const { useWsl, distro } = yield* Ref.get(primary);
       if (!useWsl) {
         return environment.platform === "win32" ? "Windows" : "Local environment";
       }

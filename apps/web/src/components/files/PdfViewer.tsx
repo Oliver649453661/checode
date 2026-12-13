@@ -20,7 +20,7 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/in
 import { cn } from "~/lib/utils";
 import { resolveShortcutCommand } from "~/keybindings";
 import { primaryServerKeybindingsAtom } from "~/state/server";
-import { observeResize } from "~/lib/observeResize";
+import { observeResizeOnFrame } from "~/lib/observeResize";
 import {
   FileSurfaceAction,
   FileSurfaceFailure,
@@ -406,9 +406,16 @@ export default function PdfViewer(props: {
   useLayoutEffect(() => {
     const node = scroll.current;
     if (!node) return;
-    const update = () => setViewport({ width: node.clientWidth, height: node.clientHeight });
+    const update = () => {
+      const width = node.clientWidth;
+      const height = node.clientHeight;
+      setViewport((current) =>
+        current.width === width && current.height === height ? current : { width, height },
+      );
+    };
     update();
-    return observeResize(node, update);
+    // Switching the visible pages can resize the scroller again during a revision reload.
+    return observeResizeOnFrame(node, update);
   }, []);
   const { scale, width } = pdfPageWidth(viewport.width, pageWidth, zoom);
   const offsets = pdfPageOffsets(ratios, width);

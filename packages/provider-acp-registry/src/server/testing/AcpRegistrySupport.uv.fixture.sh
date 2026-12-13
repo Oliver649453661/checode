@@ -1,7 +1,8 @@
 #!/bin/sh
+FAKE_UV_LOG="${FAKE_HOST_DRIVE:-}$FAKE_UV_LOG"
 printf '%s\n' "$*" >> "$FAKE_UV_LOG"
 tool_bin="${UV_TOOL_BIN_DIR:-$FAKE_UV_BIN}"
-executable="$tool_bin/fast-agent"
+executable="${FAKE_HOST_DRIVE:-}$tool_bin/fast-agent"
 printf "tool-dir=%s bin-dir=%s\n" "$UV_TOOL_DIR" "$UV_TOOL_BIN_DIR" >> "$FAKE_UV_LOG"
 if [ "$1" = "tool" ] && [ "$2" = "dir" ] && [ "$3" = "--bin" ]; then
   printf '%s\n' "$tool_bin"
@@ -14,7 +15,7 @@ if [ "$1" = "tool" ] && [ "$2" = "list" ]; then
   exit 0
 fi
 if [ "$1" = "tool" ] && [ "$2" = "install" ] && [ "$3" = "--force" ]; then
-  mkdir -p "$tool_bin"
+  mkdir -p "${FAKE_HOST_DRIVE:-}$tool_bin"
   printf '#!/bin/sh\n' > "$executable"
   chmod 755 "$executable"
   exit 0

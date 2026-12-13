@@ -7,6 +7,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import { assert, expect, it } from "@effect/vitest";
 import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@cheche/contracts";
 import * as HostProcess from "@cheche/shared/HostProcess";
@@ -77,26 +78,28 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeChildProcess>();
+  const { promisify } = await import("node:util");
+  const run = promisify(actual.execFile);
+  const execFile = vi.fn(actual.execFile);
+  Object.defineProperty(execFile, promisify.custom, {
+    value: (command: string, args: string[], options: NodeChildProcess.ExecFileOptions) => {
+      const script = windowsFixtureRuntimes.get(command);
+      return script === undefined
+        ? run(command, args, options)
+        : run(process.execPath, [script, ...args], options);
+    },
+  });
   const spawn = (...args: Parameters<typeof actual.spawn>) => {
-    const script = windowsFixtureRuntimes.get(args[0]);
+    const script = windowsFixtureRuntimes.get(args[0].replaceAll("\\", "/"));
     const child =
       script === undefined
         ? actual.spawn(...args)
-        : actual.spawn(
-            process.execPath,
-            [
-              script.includes("import ") ? "--input-type=module" : "--input-type=commonjs",
-              "-e",
-              script,
-              ...args[1],
-            ],
-            args[2],
-          );
+        : actual.spawn(process.execPath, [script, ...args[1]], args[2]);
     spawnedChildren.push(child);
     spawnHook.current?.(child);
     return child;
   };
-  return { ...actual, spawn: spawn as typeof actual.spawn };
+  return { ...actual, spawn: spawn as typeof actual.spawn, execFile };
 });
 
 const writeSparseFile = (filePath: string, size: number) =>
@@ -174,12 +177,15 @@ it("rejects contradictory service state", () => {
   );
 });
 
-const unitPlan = (root: string, version: string) => ({
-  program: [`${root}/runtime/versions/${version}/che`, "__service-launcher"],
-  baseDir: root,
-  logPath: `${root}/logs/boot-service.log`,
-  unitPath: `${root}/unit/checode.service`,
-});
+const unitPlan = (directory: string, version: string) => {
+  const root = directory.replaceAll("\\", "/");
+  return {
+    program: [`${root}/runtime/versions/${version}/che`, "__service-launcher"],
+    baseDir: root,
+    logPath: `${root}/logs/boot-service.log`,
+    unitPath: `${root}/unit/checode.service`,
+  };
+};
 
 const writeFakeRuntime = (
   fs: FileSystem.FileSystem,
@@ -190,9 +196,25 @@ const writeFakeRuntime = (
   Effect.gen(function* () {
     const isWindows = (yield* HostProcess.Platform) === "win32";
     const entryPath = path.join(versionDir, isWindows ? "che.exe" : "che");
-    // Windows cannot execute a shebang fixture. Keep the launcher's real IPC and child process.
-    if (isWindows) windowsFixtureRuntimes.set(entryPath, childSource);
     yield* fs.makeDirectory(versionDir, { recursive: true });
+    if (isWindows) {
+      // A real file keeps import.meta.url inside the fixture. With node -e the fixture
+      // would write its marker into the checkout, and its version directory would stay empty.
+      const script = path.join(
+        versionDir,
+        childSource.includes("import ") ? "child.mjs" : "child.cjs",
+      );
+      // Bridge the Windows launcher stop message to the Unix fixtures' shutdown handlers.
+      // In the disk-space cases the launcher clock is frozen and cannot force a late exit.
+      const shutdown = `
+process.on("message", (message) => {
+  if (message?.type === "stop" && !process.emit("SIGTERM", "SIGTERM")) process.exit(0);
+});
+if (process.listenerCount("message") === 1) process.channel?.unref();
+`;
+      yield* fs.writeFileString(script, childSource + shutdown);
+      windowsFixtureRuntimes.set(entryPath.replaceAll("\\", "/"), script);
+    }
     yield* fs.writeFileString(entryPath, `#!${process.execPath}\n${childSource}`);
     yield* fs.chmod(entryPath, 0o755);
     yield* fs.writeFileString(
@@ -476,6 +498,8 @@ setInterval(() => {}, 1_000);
             "Path=/bad",
             "CHECODE_HOME=/bad",
             "checode_home=/bad",
+            "CHECODE_DATA_HOME=/bad",
+            "CHE_HOME=/bad",
             "Che_BOOT_SERVICE_UNIT=bad",
             "che_boot_service_unit=bad",
             "Che_SERVICE_LAUNCHER_CONTEXT=bad",
@@ -594,6 +618,21 @@ setInterval(() => {}, 1_000);
         );
         yield* fs.chmod(path.join(bin, "busctl"), 0o755);
         yield* fs.chmod(path.join(bin, "systemctl"), 0o755);
+        if ((yield* HostProcess.Platform) === "win32") {
+          // Run the fake manager commands with Node where child_process cannot run shebang files.
+          const busctl = path.join(bin, "busctl.cjs");
+          const systemctl = path.join(bin, "systemctl.cjs");
+          yield* fs.writeFileString(busctl, `console.log(${JSON.stringify(unitPathJson)});`);
+          yield* fs.writeFileString(
+            systemctl,
+            `
+            require("node:assert/strict").deepEqual(process.argv.slice(2), ["--user", "daemon-reload"]);
+            require("node:fs").appendFileSync(${JSON.stringify(path.join(root, "reloads"))}, "reload\\n");
+          `,
+          );
+          windowsFixtureRuntimes.set("busctl", busctl);
+          windowsFixtureRuntimes.set("systemctl", systemctl);
+        }
         yield* writeFakeRuntime(
           fs,
           path,
@@ -624,7 +663,7 @@ setInterval(() => {}, 1_000);
 
         assert.equal(yield* fs.readFileString(unitPath), render("1.1.0"));
         assert.equal(yield* fs.readFileString(path.join(root, "reloads")), "reload\n");
-      }),
+      }).pipe(Effect.provide(posixFixtureServices)),
   );
 
   it.effect("keeps the service manager's append log bounded when it starts", () =>
@@ -1360,7 +1399,9 @@ setInterval(() => {}, 1_000);
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-service 100% & <test>-" });
+      const root = yield* fs.makeTempDirectoryScoped({
+        prefix: path.sep === "\\" ? "che-service 100% & (test)-" : "che-service 100% & <test>-",
+      });
       const statePath = path.join(root, "runtime", "service-state.json");
       const databasePath = path.join(root, "userdata", "state.sqlite");
       const activatedPath = path.join(root, "activated");
@@ -1611,7 +1652,8 @@ if (context.update?.status === "pending") {
         const databasePath = path.join(root, "userdata", "state.sqlite");
         const databaseFile =
           kind === "file" ? databasePath : path.join(root, "data", "original.sqlite");
-        const linkTarget = kind === "dangling symlink" ? "../original.sqlite" : databaseFile;
+        const linkTarget =
+          kind === "dangling symlink" ? path.join("..", "original.sqlite") : databaseFile;
         const original = "database before migration";
         yield* fs.makeDirectory(path.dirname(databaseFile), { recursive: true });
         if (kind === "dangling symlink") {
@@ -1692,7 +1734,7 @@ if (context.update?.status === "pending") {
         const databasePath = path.join(root, "userdata", "state.sqlite");
         const observationsPath = path.join(root, "observations.json");
         yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
-        // SQLite keeps -wal beside the symlink's target, so the backup must restore it there.
+        // Windows SQLite can place the WAL beside a symlink rather than beside its target.
         yield* fs.symlink("actual.sqlite", databasePath);
         const seed = new NodeSqlite.DatabaseSync(databasePath);
         seed.exec(`
@@ -1796,7 +1838,11 @@ if (context.update?.status === "pending") {
         if (!crash) {
           assert.deepEqual(
             JSON.parse(yield* fs.readFileString(`${observationsPath}.trial`)),
-            journalMode === "wal" ? ["database", "database-wal"] : ["database"],
+            journalMode !== "wal"
+              ? ["database"]
+              : path.sep === "\\"
+                ? [".wal-beside-link", "database", "database-wal"]
+                : ["database", "database-wal"],
           );
         }
         const restored = new NodeSqlite.DatabaseSync(writerPath);

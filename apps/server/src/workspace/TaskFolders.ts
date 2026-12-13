@@ -23,8 +23,8 @@ import {
   Che_PROJECT_FILE_NAME,
 } from "@cheche/contracts";
 import {
+  isNetworkPath,
   isSameOrInsideProjectPath,
-  isWslSharePath,
   normalizeProjectPathForComparison,
 } from "@cheche/shared/path";
 import { resolveProjectSettings } from "@cheche/shared/projectSettings";
@@ -223,6 +223,13 @@ export class TaskFolders extends Context.Service<
       readonly force: boolean;
       readonly projectCommands: ProjectCommandsNow;
     }) => Effect.Effect<void, TaskFolderError | GitCommandError>;
+    /**
+     * Threads using the worktree at `worktreePath`, archived ones included: at it or in a folder
+     * inside it, as written or once symbolic links are resolved.
+     */
+    readonly worktreeThreadIds: (
+      worktreePath: string,
+    ) => Effect.Effect<ReadonlyArray<ThreadId>, TaskFolderError>;
     /** Renames the branch in every checkout to one name free in all of them. */
     readonly renameBranch: (input: {
       readonly root: string;
@@ -322,6 +329,43 @@ interface ClearedLayoutCommand {
 
 const layoutRefusedDetail = (refusal: string) =>
   `This project lays out its worktrees with its own command (worktreeLayout in ${Che_PROJECT_FILE_NAME}), ${refusal}`;
+
+/**
+ * The bindings whose path is `worktreePath` or inside it, as written or once both sides are
+ * resolved: a thread can store the worktree through a symbolic link.
+ */
+export const findWorktreeThreadIds = Effect.fn("TaskFolders.findWorktreeThreadIds")(function* (
+  bindings: ReadonlyArray<{ readonly threadId: ThreadId; readonly worktreePath: string }>,
+  worktreePath: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  // Touching a network path from Windows signs in to its host, so those stay as written.
+  const realPath = (target: string) =>
+    isNetworkPath(target)
+      ? Effect.succeed(target)
+      : fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => target));
+  const worktreeRealPath = yield* realPath(worktreePath);
+  const storedPaths = [...new Set(bindings.map((binding) => binding.worktreePath))].filter(
+    (storedPath) => !isSameOrInsideProjectPath(worktreePath, storedPath),
+  );
+  const realPaths = new Map(
+    yield* Effect.forEach(
+      storedPaths,
+      (storedPath) => realPath(storedPath).pipe(Effect.map((real) => [storedPath, real] as const)),
+      { concurrency: 4 },
+    ),
+  );
+  return bindings
+    .filter(
+      (binding) =>
+        isSameOrInsideProjectPath(worktreePath, binding.worktreePath) ||
+        isSameOrInsideProjectPath(
+          worktreeRealPath,
+          realPaths.get(binding.worktreePath) ?? binding.worktreePath,
+        ),
+    )
+    .map((binding) => binding.threadId);
+});
 
 const failureDetail = (cause: unknown) =>
   typeof cause === "object" &&
@@ -1659,14 +1703,25 @@ const make = Effect.gen(function* () {
     return yield* removeLocked(taskFolder, input);
   });
 
-  // Touching a WSL share from Windows goes through WSL, so those paths stay as written.
+  // Compare network paths as written, without starting a network session.
   const withRealPath = (value: string) =>
-    isWslSharePath(value)
+    isNetworkPath(value)
       ? Effect.succeed([value])
       : fileSystem.realPath(value).pipe(
           Effect.map((real) => [value, real]),
           Effect.orElseSucceed(() => [value]),
         );
+
+  const worktreeThreadIds: TaskFolders["Service"]["worktreeThreadIds"] = Effect.fn(
+    "TaskFolders.worktreeThreadIds",
+  )(function* (worktreePath) {
+    const bindings = yield* projections
+      .getThreadWorktreePaths({ includeArchived: true })
+      .pipe(Effect.mapError(fail("read", "Could not list the threads' worktrees")));
+    return yield* findWorktreeThreadIds(bindings, worktreePath).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+    );
+  });
 
   const removeWorktree: TaskFolders["Service"]["removeWorktree"] = Effect.fn(
     "TaskFolders.removeWorktree",
@@ -1707,6 +1762,13 @@ const make = Effect.gen(function* () {
           detail: `The worktree is still used by the project "${project.title}".`,
         });
       }
+    }
+    // Another thread may have claimed this checkout while a deletion prompt was open.
+    if ((yield* worktreeThreadIds(taskFolder?.root ?? target)).length > 0) {
+      return yield* new TaskFolderError({
+        operation: "remove",
+        detail: "A thread still uses this worktree. Move or delete that thread first.",
+      });
     }
     if (taskFolder === null) {
       return yield* git.removeWorktree({ cwd: input.cwd, path: input.path, force: input.force });
@@ -1903,6 +1965,7 @@ const make = Effect.gen(function* () {
     find: store.findContaining,
     remove,
     removeWorktree,
+    worktreeThreadIds,
     renameBranch,
     restore,
     layoutCommands,

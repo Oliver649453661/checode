@@ -467,13 +467,18 @@ describe("local project navigation", () => {
       const { created, projected, submit } = setup();
       const navigation = mountProjectFlow(withDraft, withChooser, true);
       const before = navigation.getState();
-      const submission = submit();
-      created.resolve(AsyncResult.success(undefined));
-      await created.promise;
+      let submission: ReturnType<typeof submit> | undefined;
+      await act(async () => {
+        submission = submit();
+        created.resolve(AsyncResult.success(undefined));
+        await created.promise;
+      });
       expect(state.projects).toEqual(["/tmp/che-mobile-audit-fixture"]);
       expect(navigation.getState()).toBe(before);
-      projected.resolve({ environmentId: "environment", id: "project" });
-      await submission;
+      await act(async () => {
+        projected.resolve({ environmentId: "environment", id: "project" });
+        await submission;
+      });
       expect(state.dispatch).toHaveBeenCalledTimes(1);
       expect(navigation.getState().routes.map((route) => route.name)).toEqual(["Home", "Thread"]);
       expect(navigation.getState().routes[1]?.params).toEqual({

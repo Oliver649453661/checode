@@ -66,6 +66,8 @@ export interface ExecuteGitInput {
   readonly appendTruncationMarker?: boolean;
   /** With appendTruncationMarker, line callbacks continue beyond the buffer cap for progress-only consumers. */
   readonly keepLineCallbacksAfterTruncation?: boolean;
+  /** With appendTruncationMarker, ends Git at the cap instead of reading the rest; exits 0. */
+  readonly stopAtOutputLimit?: boolean;
   readonly progress?: ExecuteGitProgress;
   /** Writes .git/config, which every worktree shares and Git locks without waiting. */
   readonly writesSharedConfig?: boolean;
@@ -2560,17 +2562,23 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         onSpawn,
       });
       let cleaned = yield* clean;
-      // Removing a new .gitignore exposes the files it hid; clean again until nothing is left.
-      for (
-        let pass = 1;
-        pass < 4 && cleaned.exitCode === 0 && /^Removing /m.test(cleaned.stdout);
-        pass++
-      ) {
+      // Removing a new .gitignore can expose more files. On Windows Git
+      // can also remove the entire nested cwd and then report the empty
+      // replacement as removable forever. Confirm emptiness on disk.
+      for (let pass = 1; cleaned.exitCode === 0 && /^Removing /m.test(cleaned.stdout); pass++) {
         yield* recreateWorkspace;
-        cleaned = yield* clean;
-      }
-      if (cleaned.exitCode === 0 && /^Removing /m.test(cleaned.stdout)) {
-        yield* recreateWorkspace;
+        if (
+          cleaned.stdout.trim() === "Removing ./" &&
+          (yield* fileSystem.readDirectory(input.cwd).pipe(
+            Effect.map((entries) => entries.length === 0),
+            Effect.orElseSucceed(() => false),
+          ))
+        )
+          break;
+        if (pass < 4) {
+          cleaned = yield* clean;
+          continue;
+        }
         const remaining = yield* execute({
           operation,
           cwd: input.cwd,
@@ -2587,6 +2595,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             detail: "Could not clean the checkpoint workspace: untracked files remain.",
           });
         }
+        break;
       }
       if (cleaned.exitCode !== 0) {
         // Git can remove every child, then fail trying to remove './' itself.

@@ -101,6 +101,23 @@ describe("scoreThreadSearch", () => {
     expect(scoreThreadSearch(foldSearchQuery("ताब"), thread("किताब सूची"), NOW)).toBeNull();
   });
 
+  it("keeps UTF-16 word boundaries across compact and multiword search fields", () => {
+    for (const offset of [30, 31, 32, 33, 62, 63, 64, 95, 96, 129]) {
+      const prefix = "x".repeat(offset - 1) + " ";
+      expect(scoreSearchTerms("z", [prefix + "Z"])?.ranges).toEqual([
+        { start: offset, end: offset + 1 },
+      ]);
+      const name = "🏠" + prefix.slice(2) + "JSONSchema";
+      expect(scoreSearchTerms("schema", [name])?.ranges).toEqual([
+        { start: offset + 4, end: offset + 10 },
+      ]);
+      expect(findSearchTokenRanges(prefix + "中文项目", "项目")).toEqual([
+        { start: offset + 2, end: offset + 4 },
+      ]);
+      expect(scoreSearchTerms("ci", ["x".repeat(offset) + "ci"])).toBeNull();
+    }
+  });
+
   it("lets recent activity and frequent opens decide between equal matches", () => {
     expect(
       rankTitles("goldbug", [

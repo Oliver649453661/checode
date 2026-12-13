@@ -18,6 +18,7 @@ import {
   threadWithHistory,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
+import { installAppStyles } from "../../test/appStyles";
 import { render } from "../../test/render";
 
 // A 1x1 PNG: screenshots go through image intake, which decodes them.
@@ -147,6 +148,7 @@ async function openThreadWithBrowser(threadIds: ReadonlyArray<string>) {
   // Wide enough for the docked right panel, as on a desktop window.
   await page.viewport(1600, 1000);
   await using stack = new AsyncDisposableStack();
+  stack.use(installAppStyles());
   const threads = threadIds.map((id) => threadWithHistory(id, 1));
   stack.use(installFakeEnvironment(threads, { acceptCommands: true }));
   __setClientSettingsForTests({

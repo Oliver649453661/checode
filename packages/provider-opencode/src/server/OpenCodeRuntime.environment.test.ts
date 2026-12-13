@@ -25,16 +25,19 @@ describe("startOpenCodeServerProcess", () => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-opencode-password-" });
-      const binaryPath = path.join(tempDir, "opencode");
+      const windows = path.sep === "\\";
+      const binaryPath = path.join(tempDir, windows ? "opencode.cmd" : "opencode");
       const receivedPath = path.join(tempDir, "received");
       yield* fs.writeFileString(
         binaryPath,
         [
-          "#!/bin/sh",
-          `printf %s "$OPENCODE_SERVER_PASSWORD" > "${receivedPath}"`,
+          windows ? "@echo off" : "#!/bin/sh",
+          windows
+            ? '> "%~dp0received" <nul set /p "=%OPENCODE_SERVER_PASSWORD%"'
+            : `printf %s "$OPENCODE_SERVER_PASSWORD" > "${receivedPath}"`,
           'echo "opencode server listening on http://127.0.0.1:4096"',
           "",
-        ].join("\n"),
+        ].join(windows ? "\r\n" : "\n"),
       );
       yield* fs.chmod(binaryPath, 0o755);
 

@@ -152,6 +152,49 @@ describe("reuseUnchangedThreadShells", () => {
     expect(next.threads[1]).not.toBe(other);
     expect(next.threads[1]?.title).toBe("Renamed");
   });
+
+  it("retains only identical lists and preserves the new cursor across a reconnect", () => {
+    const previous = { ...v2ShellSnapshot, threads: [linked, other] };
+    const same = reuseUnchangedThreadShells(previous, {
+      ...previous,
+      snapshotSequence: 22,
+      threads: [{ ...linked }, { ...other }],
+    });
+    expect(same.threads).toBe(previous.threads);
+    expect(same.snapshotSequence).toBe(22);
+    const reordered = reuseUnchangedThreadShells(previous, {
+      ...previous,
+      threads: [{ ...other }, { ...linked }],
+    });
+    expect(reordered.threads[0]).toBe(other);
+    expect(reordered.threads[1]).toBe(linked);
+    const shorter = reuseUnchangedThreadShells(previous, { ...previous, threads: [{ ...linked }] });
+    expect(shorter.threads).toHaveLength(1);
+    expect(shorter.threads[0]).toBe(linked);
+    const appended = reuseUnchangedThreadShells(shorter, {
+      ...previous,
+      threads: [{ ...linked }, other],
+    });
+    expect(appended.threads[0]).toBe(linked);
+    expect(appended.threads[1]).toBe(other);
+    expect(reuseUnchangedThreadShells(previous, { ...previous, threads: [] }).threads).toEqual([]);
+  });
+
+  it("clears a link omitted from an authoritative snapshot even when every id is in order", () => {
+    const previous = { ...v2ShellSnapshot, threads: [linked, other] };
+    const { pullRequests: _links, ...unlinked } = linked;
+    const current = reuseUnchangedThreadShells(
+      previous,
+      {
+        ...previous,
+        threads: [unlinked, { ...other }],
+      },
+      false,
+    );
+    expect(current.threads[0]).toBe(unlinked);
+    expect(current.threads[0]?.pullRequests).toBeUndefined();
+    expect(current.threads[1]).toBe(other);
+  });
 });
 
 describe("applyShellStreamEvents", () => {

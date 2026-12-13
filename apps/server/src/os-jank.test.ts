@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import { it as effectIt } from "@effect/vitest";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { CommandAvailability, WindowsShellEnvironment } from "@cheche/shared/shell";
@@ -89,7 +90,7 @@ effectIt.effect("falls back to existing CLI dirs when probes return no PATH", ()
 
       assert.equal(env.PATH, testCase.expected(home));
     }
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  }).pipe(Effect.scoped, Effect.provide(posixFixtureServices)),
 );
 
 const timedOut = (file: string) =>

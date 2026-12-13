@@ -13,7 +13,13 @@ describe("scrubFeedback", () => {
       "known values only as whole words",
       "che_feedback failed for che and Bob, not bobcat",
       ["che", "Bob", "x"],
-      "che_feedback failed for che and [redacted], not bobcat",
+      "che_feedback failed for [redacted] and [redacted], not bobcat",
+    ],
+    [
+      "short private identities without matching fragments or short branch names",
+      "as XY on Z in go with XYZ",
+      [{ identity: "XY" }, { identity: "Z" }, "go"],
+      "as [redacted] on [redacted] in go with XYZ",
     ],
     [
       "URLs with credentials before emails inside them",

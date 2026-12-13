@@ -58,6 +58,20 @@ export interface DataHomeLocatorMetadata {
 
 export const CHE_DATA_HOME_ENV_KEYS = ["CHECODE_DATA_HOME", "CHECODE_HOME", "CHE_HOME"] as const;
 
+/** Carry a launcher-selected data root into a child without inheriting a conflicting alias. */
+export function withCheDataHomeEnv(
+  inherited: Readonly<NodeJS.ProcessEnv>,
+  root: string | undefined,
+): NodeJS.ProcessEnv {
+  const env = { ...inherited };
+  for (const key of Object.keys(env)) {
+    const name = NodePath.sep === "\\" ? key.toUpperCase() : key;
+    if (CHE_DATA_HOME_ENV_KEYS.some((alias) => alias === name)) delete env[key];
+  }
+  if (root !== undefined) env.CHECODE_HOME = root;
+  return env;
+}
+
 /** Unified environment resolver (`CHECODE_DATA_HOME` > `CHECODE_HOME` > `CHE_HOME`). */
 export function resolveConfiguredCheDataHomeEnv(
   env: Readonly<Record<string, string | undefined>> = process.env,

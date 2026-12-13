@@ -1,4 +1,4 @@
-import * as NodeServices from "@effect/platform-node/NodeServices";
+import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
@@ -47,7 +47,7 @@ const setup = Effect.gen(function* () {
   return { root, npmPackage, runtimeDir, executable, link: path.join(binDir, "che"), provide };
 });
 
-it.layer(NodeServices.layer)("che install", (it) => {
+it.layer(posixFixtureServices)("che install", (it) => {
   it.effect("installs the running runtime, records it, and never replaces another che", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

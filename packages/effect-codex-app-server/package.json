@@ -9,6 +9,10 @@
       "types": "./src/client.ts",
       "import": "./src/client.ts"
     },
+    "./limits": {
+      "types": "./src/limits.ts",
+      "import": "./src/limits.ts"
+    },
     "./schema": {
       "types": "./src/schema.ts",
       "import": "./src/schema.ts"

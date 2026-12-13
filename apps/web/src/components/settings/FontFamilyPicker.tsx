@@ -215,6 +215,7 @@ export function FontFamilyPicker({
           <div className="relative flex min-h-0 max-h-72 w-full flex-1 flex-col overflow-hidden">
             <ComboboxListVirtualized className="flex min-h-0 flex-col">
               <LegendList<string>
+                recycleItems={false}
                 ref={scrollRef}
                 data={items}
                 dataKey={query}

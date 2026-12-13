@@ -12,6 +12,7 @@ import { HttpClient, HttpClientResponse, HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FileSystem from "effect/FileSystem";
 
 import * as EnvironmentKeys from "./environmentKeys.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -97,9 +98,13 @@ const withService = <A, E>(
       },
       { preconnect: () => {} },
     );
+    const directory = yield* Effect.flatMap(FileSystem.FileSystem, (fs) =>
+      fs.makeTempDirectoryScoped({ prefix: "che-cloud-link-" }),
+    ).pipe(Effect.provide(NodeServices.layer));
     const layerDependencies = Layer.mergeAll(
       ServerSettings.ServerSettingsService.layerTest(),
       Layer.mock(ServerSecretStore.ServerSecretStore)({
+        directory,
         get: (name) =>
           (options.failActivityRead && name === PUBLISH_AGENT_ACTIVITY_SECRET) ||
           (options.failHoldRead && name === HOLD_WEBHOOKS_WHILE_OFFLINE_SECRET)
@@ -195,7 +200,7 @@ const withService = <A, E>(
       ),
       Effect.provideService(FetchHttpClient.Fetch, fetch),
     );
-  });
+  }).pipe(Effect.scoped);
 
 it.effect("tells the relay before saving the hold setting locally", () =>
   withService({}, ({ preferences, stored, relayCalls }) =>
@@ -266,9 +271,13 @@ it.effect("unlinks on startup and refuses to link when the policy turns Connect 
       [RELAY_URL_SECRET, encode("https://relay.test")],
     ]);
     const appliedConfigs: Array<unknown> = [];
+    const directory = yield* Effect.flatMap(FileSystem.FileSystem, (fs) =>
+      fs.makeTempDirectoryScoped({ prefix: "che-cloud-policy-" }),
+    ).pipe(Effect.provide(NodeServices.layer));
     const layerDependencies = Layer.mergeAll(
       ServerSettings.ServerSettingsService.layerTest(),
       Layer.mock(ServerSecretStore.ServerSecretStore)({
+        directory,
         get: (name) => Effect.succeed(Option.fromNullishOr(stored.get(name))),
         set: (name, value) => Effect.sync(() => void stored.set(name, value)),
         remove: (name) => Effect.sync(() => void stored.delete(name)),

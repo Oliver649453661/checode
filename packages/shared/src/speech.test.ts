@@ -39,6 +39,44 @@ describe("speech PCM request framing", () => {
     });
   });
 
+  it("round-trips every PCM16 value exactly and checks the widened size before conversion", () => {
+    const samples = new Uint8Array(65536 * 2);
+    const view = new DataView(samples.buffer);
+    const prior = new Float32Array(65536);
+    for (let i = 0; i < prior.length; i++) {
+      view.setInt16(i * 2, i - 32768, true);
+      prior[i] = (i - 32768) / 32768;
+    }
+    const body = encodeSpeechPcmRequest({ s16le: samples }, DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS);
+    const oldBody = encodeSpeechPcmRequest(
+      new Uint8Array(prior.buffer),
+      DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+    );
+    expect(oldBody.byteLength - body.byteLength).toBe(samples.byteLength);
+    expect(decodeSpeechPcmRequest(body, prior.byteLength).pcm).toEqual(
+      new Uint8Array(prior.buffer),
+    );
+    expect(() => decodeSpeechPcmRequest(body, prior.byteLength - 1)).toThrow("recording limit");
+    expect(() => decodeSpeechPcmRequest(oldBody, prior.byteLength - 1)).toThrow("recording limit");
+  });
+
+  it("widens 16-bit PCM, which a server that reads only Float32 rejects as oversized options", () => {
+    const s16le = new Uint8Array(new Int16Array([0, 16384, -32768]).buffer);
+    const body = encodeSpeechPcmRequest({ s16le }, DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS);
+    expect(new DataView(body.buffer).getUint32(0, true)).toBeGreaterThan(SPEECH_MAX_OPTIONS_BYTES);
+    // The samples start on an even byte in one of these frames and an odd byte in the other.
+    const pool = new Uint8Array(body.length + 1);
+    pool.set(body, 1);
+    for (const frame of [body, pool.subarray(1)]) {
+      expect(decodeSpeechPcmRequest(frame).pcm).toEqual(
+        new Uint8Array(new Float32Array([0, 0.5, -1]).buffer),
+      );
+    }
+    expect(() => decodeSpeechPcmRequest(body.subarray(0, -1))).toThrow(
+      "Invalid 16-bit PCM audio length.",
+    );
+  });
+
   it("rejects truncated frames, oversized option lengths and missing audio", () => {
     expect(() => decodeSpeechPcmRequest(new Uint8Array(3))).toThrow();
     const oversized = new Uint8Array(5);

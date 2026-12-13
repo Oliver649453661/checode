@@ -33,6 +33,7 @@ import { Button } from "~/components/ui/button";
 import { isElectron } from "~/env";
 import { m } from "~/i18n/messages";
 import { cn, randomUUID } from "~/lib/utils";
+import { useOwnerWindow } from "~/lib/ownerWindow";
 import { useEnvironmentQuery } from "~/state/query";
 import { useTurnItemDetail } from "~/state/queries";
 import { mcpAppEnvironment } from "~/state/mcpApps";
@@ -98,6 +99,7 @@ export function McpAppFrame(props: {
   const nativeTitlebarHeight = useNativeTitlebarHeight();
   const frameRef = useRef<HTMLIFrameElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
+  const hostRef = useRef<McpAppHost | null>(null);
   const [width, setWidth] = useState(0);
   const [height, setHeight] = useState(MCP_APP_DEFAULT_HEIGHT);
   const [navigatedAway, setNavigatedAway] = useState(false);
@@ -106,7 +108,7 @@ export function McpAppFrame(props: {
   const [closed, setClosed] = useState(false);
   const [documentId, setDocumentId] = useState(randomUUID);
   // Closing and reopening replaces the box, which re-attaches this.
-  const attachBox = (box: HTMLDivElement) => {
+  const attachBox = useStableCallback((box: HTMLDivElement) => {
     boxRef.current = box;
     setWidth(box.clientWidth);
     const stopResize = observeResize(box, ([entry]) => {
@@ -120,7 +122,7 @@ export function McpAppFrame(props: {
       stopResize();
       boxRef.current = null;
     };
-  };
+  });
 
   const resource = {
     _tag: "attachment" as const,
@@ -172,8 +174,10 @@ export function McpAppFrame(props: {
     reportFailure: false,
   });
 
+  const view = useOwnerWindow();
   // Read live values without rebuilding the host and losing the app session.
   const readLive = useStableCallback(() => ({
+    view,
     theme,
     width,
     props,
@@ -184,7 +188,6 @@ export function McpAppFrame(props: {
     displayMode,
     toolDefinition,
   }));
-  const hostRef = useRef<McpAppHost | null>(null);
 
   const [stepAsideFor, setStepAsideFor] = useState(props.awaitingUser);
   if (stepAsideFor !== props.awaitingUser) {
@@ -232,8 +235,8 @@ export function McpAppFrame(props: {
         containerDimensions:
           current.displayMode === "fullscreen"
             ? {
-                width: frameRef.current?.clientWidth || window.innerWidth,
-                height: frameRef.current?.clientHeight || window.innerHeight,
+                width: frameRef.current?.clientWidth || current.view.innerWidth,
+                height: frameRef.current?.clientHeight || current.view.innerHeight,
               }
             : { width: current.width, maxHeight: MCP_APP_MAX_HEIGHT },
         platform: isElectron ? "desktop" : "web",
@@ -241,8 +244,8 @@ export function McpAppFrame(props: {
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         userAgent: `che-code/${APP_VERSION}`,
         deviceCapabilities: {
-          touch: window.matchMedia("(pointer: coarse)").matches,
-          hover: window.matchMedia("(hover: hover)").matches,
+          touch: current.view.matchMedia("(pointer: coarse)").matches,
+          hover: current.view.matchMedia("(hover: hover)").matches,
         },
         safeAreaInsets: { top: 0, right: 0, bottom: 0, left: 0 },
         ...(current.toolDefinition === undefined
@@ -316,10 +319,13 @@ export function McpAppFrame(props: {
         return result.value;
       },
       openLink: async (url) => {
-        if (document.activeElement !== frameRef.current || !navigator.userActivation?.isActive) {
+        if (
+          readLive().view.document.activeElement !== frameRef.current ||
+          !readLive().view.navigator.userActivation?.isActive
+        ) {
           throw new McpAppHostRefusal({ message: "Links open only from a click in the app." });
         }
-        window.open(url, "_blank", "noopener,noreferrer");
+        readLive().view.open(url, "_blank", "noopener,noreferrer");
       },
       sendMessage: async (text) => {
         const send = readLive().props.onSendMessage;
@@ -345,12 +351,12 @@ export function McpAppFrame(props: {
         if (result._tag !== "Success") throw commandFailure(result);
       },
       requestDisplayMode: async (mode) => {
-        const otherFullscreen = document.querySelector("[data-mcp-app-fullscreen]");
+        const otherFullscreen = readLive().view.document.querySelector("[data-mcp-app-fullscreen]");
         if (
           mode === "fullscreen" &&
           (!fullscreenSupported ||
-            document.activeElement !== frameRef.current ||
-            !navigator.userActivation?.isActive ||
+            readLive().view.document.activeElement !== frameRef.current ||
+            !readLive().view.navigator.userActivation?.isActive ||
             performance.now() - lastPageInputAt < PAGE_ACTIVATION_MS ||
             readLive().props.awaitingUser === true ||
             isConfirmDialogActive() ||

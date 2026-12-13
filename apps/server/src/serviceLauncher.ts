@@ -8,7 +8,12 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-import { resolveConfiguredCheDataHomeEnv, resolveWindowsServiceDir } from "@cheche/shared/DataHome";
+import {
+  CHE_DATA_HOME_ENV_KEYS,
+  resolveConfiguredCheDataHomeEnv,
+  resolveWindowsServiceDir,
+  withCheDataHomeEnv,
+} from "@cheche/shared/DataHome";
 import {
   acquireServiceSelectionLock,
   windowsTaskRegistrationLockPath,
@@ -400,8 +405,8 @@ async function pathExists(target: string): Promise<boolean> {
 }
 
 const MANAGED_SERVICE_ENV_NAMES = new Set(
-  ["PATH", "CHECODE_HOME", "CHECODE_DATA_HOME", SERVICE_UNIT_ENV, SERVICE_LAUNCHER_CONTEXT_ENV].map(
-    (key) => key.toUpperCase(),
+  ["PATH", ...CHE_DATA_HOME_ENV_KEYS, SERVICE_UNIT_ENV, SERVICE_LAUNCHER_CONTEXT_ENV].map((key) =>
+    key.toUpperCase(),
   ),
 );
 
@@ -1131,7 +1136,7 @@ export class Launcher {
     this.#stateDirOwnerPollMs = options.stateDirOwnerPollMs ?? STATE_DIR_OWNER_POLL_MS;
     this.#backupSpaceProbe = options.backupSpaceProbe;
     this.#serviceUnit = options.serviceUnit;
-    this.#environment = { ...(options.environment ?? process.env) };
+    this.#environment = withCheDataHomeEnv(options.environment ?? process.env, baseDir);
     this.#output = options.output;
     this.#lockPath = options.lockPath;
     // oxlint-disable-next-line checode/no-global-process-runtime -- Standalone launcher has no Effect runtime.
@@ -1776,7 +1781,13 @@ export interface LauncherOptions {
 }
 
 export async function main(options: LauncherOptions = {}): Promise<void> {
-  const baseDir = options.baseDir ?? resolveConfiguredCheDataHomeEnv(process.env);
+  // An absolute path written by a service manager is literal, including a final space.
+  const configured = CHE_DATA_HOME_ENV_KEYS.map((key) => process.env[key]).find((dir) =>
+    dir?.trim(),
+  );
+  const baseDir =
+    options.baseDir ??
+    (configured && NodePath.isAbsolute(configured) ? configured : configured?.trim());
   if (baseDir === undefined || baseDir.trim() === "") {
     throw new Error("CHECODE_HOME is required by the CheCode service launcher.");
   }
@@ -1786,13 +1797,13 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
   const windows = process.platform === "win32";
   let logTimer: NodeJS.Timeout | undefined;
   // A failed stderr write (ENOSPC on a redirected log) is emitted asynchronously; without a listener it is fatal.
-  process.stderr.on("error", () => undefined);
+  const onStreamError = () => undefined;
+  process.stderr.on("error", onStreamError);
   try {
     // What the service manager started the launcher with. It locates the unit; service.env
     // changes only what the server gets.
     const managerEnvironment = {
-      ...process.env,
-      CHECODE_HOME: baseDir,
+      ...withCheDataHomeEnv(process.env, baseDir),
       ...(options.serviceUnit === undefined ? {} : { [SERVICE_UNIT_ENV]: options.serviceUnit }),
     };
     const environment = await readServiceEnvironment(baseDir, managerEnvironment);
@@ -1827,7 +1838,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     const watchConsole = windows && process.stdin.isTTY === true;
     const onConsoleLost = () => void launcher.stop("SIGTERM");
     if (watchConsole) {
-      process.stdin.on("error", () => undefined);
+      process.stdin.on("error", onStreamError);
       process.stdin.once("close", onConsoleLost);
       process.stdin.resume();
     }
@@ -1836,6 +1847,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     } finally {
       if (watchConsole) {
         process.stdin.off("close", onConsoleLost);
+        process.stdin.off("error", onStreamError);
         process.stdin.destroy();
       }
     }
@@ -1860,6 +1872,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     }
     throw cause;
   } finally {
+    process.stderr.off("error", onStreamError);
     clearInterval(logTimer);
     if (output !== undefined) NodeFS.closeSync(output);
   }

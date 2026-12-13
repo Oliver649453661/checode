@@ -267,6 +267,7 @@ it.effect.each([false])(
       const releaseSnapShot = yield* Deferred.make<void>();
       const registrationStopped = yield* Deferred.make<void>();
       const windowStarted = yield* Deferred.make<void>();
+      const menuStarted = yield* Deferred.make<void>();
       const firstStopStarted = yield* Deferred.make<void>();
       const secondStopStarted = yield* Deferred.make<void>();
       const releaseStops = yield* Deferred.make<void>();
@@ -281,7 +282,12 @@ it.effect.each([false])(
         record: (event) =>
           Effect.sync(() => {
             events.push(event);
-          }),
+          }).pipe(
+            Effect.andThen(
+              event === "menu" ? Deferred.succeed(menuStarted, undefined) : Effect.void,
+            ),
+            Effect.asVoid,
+          ),
         windowStarted,
         tokenRequested,
         initializeSnapShot: Deferred.await(releaseSnapShot),
@@ -309,17 +315,24 @@ it.effect.each([false])(
           Effect.asVoid,
         ),
       });
+      // Unblock shutdown if an assertion fails before the normal releases.
+      yield* Effect.addFinalizer(() =>
+        Effect.all([
+          Deferred.succeed(releaseRegistration, undefined),
+          Deferred.succeed(releaseSnapShot, undefined),
+          Deferred.succeed(releaseStops, undefined),
+          Deferred.succeed(releaseHistory, undefined),
+        ]).pipe(Effect.asVoid),
+      );
       yield* Deferred.await(registrationStarted);
       // Window creation must not wait on capture shortcut registration.
       yield* Deferred.await(windowStarted);
       yield* Deferred.succeed(releaseSnapShot, undefined);
       yield* Deferred.await(tokenRequested);
-      // The backend spawns before menus, and its token is minted without waiting for the renderer.
-      assert.deepEqual(
-        events.filter((event) => event !== "token"),
-        ["identity", "ready", "identity", "backend", "menu", "window"],
-      );
-      assert.isAbove(events.indexOf("token"), events.indexOf("backend"));
+      yield* Deferred.await(menuStarted);
+      // Menu creation, window creation and token minting proceed independently after the backend.
+      assert.deepEqual(events.slice(0, 4), ["identity", "ready", "identity", "backend"]);
+      assert.deepEqual(events.slice(4).toSorted(), ["menu", "token", "window"]);
       assert.isFalse(yield* Deferred.isDone(registrationStopped));
       const shutdown = yield* DesktopShutdown.DesktopShutdown;
       yield* shutdown.request;

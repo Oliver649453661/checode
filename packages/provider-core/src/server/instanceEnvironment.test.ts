@@ -11,6 +11,28 @@ import {
 } from "./instanceEnvironment.ts";
 
 describe("mergeProviderInstanceEnvironment", () => {
+  it.effect.each(["win32", "linux"] as const)(
+    "keeps a provider's session directory in the selected account when home is listed last on %s",
+    (platform) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const home = path.resolve("instance-home");
+        const variable = platform === "win32" ? "UserProfile" : "HOME";
+        const env = yield* mergeProviderInstanceEnvironment(
+          [
+            { name: "PI_CODING_AGENT_DIR", value: "~/sessions", sensitive: false },
+            { name: variable, value: path.resolve("earlier"), sensitive: false },
+            { name: variable, value: home, sensitive: false },
+          ],
+          { HOME: "/inherited", USERPROFILE: "/inherited" },
+        ).pipe(
+          Effect.provideService(HostProcess.Platform, platform),
+          Effect.provideService(HostProcess.HomeDirectory, path.resolve("other")),
+        );
+        expect(env.PI_CODING_AGENT_DIR).toBe(path.join(home, "sessions"));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect.each([{ value: "~/.account", tail: ".account" }])(
     "expands configured provider homes set to $value",
     ({ value, tail }) =>
@@ -121,8 +143,38 @@ describe("mergeProviderInstanceEnvironment", () => {
       }),
   );
 
+  it.effect("clears adjacent aliases and applies duplicate Windows overrides in order", () =>
+    Effect.gen(function* () {
+      const host = Object.freeze({ Path: "old", PATH: "also old", path: "other", Keep: "ok" });
+      const first = { name: "path", value: "one", sensitive: false };
+      expect(yield* mergeProviderInstanceEnvironment([first], host)).toEqual({
+        Keep: "ok",
+        PATH: "one",
+      });
+      expect(
+        yield* mergeProviderInstanceEnvironment([{ ...first, name: "TEST_SS" }], {
+          test_ß: "old",
+          TEST_SSH: "keep",
+        }),
+      ).toEqual({ TEST_SSH: "keep", TEST_SS: "one" });
+      const result = yield* mergeProviderInstanceEnvironment(
+        [
+          first,
+          { ...first, name: "kEeP", value: "two" },
+          { ...first, name: "PaTh", value: "last" },
+        ],
+        host,
+      );
+      expect(Object.entries(result)).toEqual([
+        ["KEEP", "two"],
+        ["PATH", "last"],
+      ]);
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  );
+
   it.effect("replaces every inherited spelling of a name on Windows, and only there", () =>
     Effect.gen(function* () {
+      const path = yield* Path.Path;
       const merge = (platform: NodeJS.Platform) =>
         mergeProviderInstanceEnvironment(
           [{ name: "Https_Proxy", value: "http://gateway", sensitive: false }],
@@ -137,7 +189,7 @@ describe("mergeProviderInstanceEnvironment", () => {
           Effect.provideService(HostProcess.Platform, "win32"),
           Effect.provideService(HostProcess.HomeDirectory, "/home/ada"),
         ),
-      ).toEqual({ CODEX_HOME: "/home/ada/corp" });
+      ).toEqual({ CODEX_HOME: path.join("/home/ada", "corp") });
       // Upper case sorts first, so it also wins where a spawn merges the parent environment back.
       expect(yield* merge("win32")).toEqual({ HTTPS_PROXY: "http://gateway", PATH: "/bin" });
       expect(yield* merge("linux")).toEqual({
@@ -145,7 +197,7 @@ describe("mergeProviderInstanceEnvironment", () => {
         Https_Proxy: "http://gateway",
         PATH: "/bin",
       });
-    }),
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
 

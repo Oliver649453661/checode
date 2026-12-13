@@ -51,10 +51,7 @@ import {
 } from "@cheche/contracts";
 import * as DateTime from "effect/DateTime";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
-import {
-  fromRunner,
-  decodeJsonReply,
-} from "@cheche/provider-core/server/textGenerationOperations";
+import { fromRunner, decodeJsonReply } from "@cheche/provider-core/server/textGenerationOperations";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -4428,7 +4425,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
               state: "open",
               isCrossRepository: true,
               headRepositoryNameWithOwner: "Oliver649453661/checode.private",
-              headRepositoryOwnerLogin: "cheche",
+              headRepositoryOwnerLogin: "Oliver649453661",
             },
           ],
         });

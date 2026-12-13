@@ -1,12 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off -- fake systemd binaries live in a temp dir.
 import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import { AgentScope } from "@cheche/shared/AgentScope";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -63,9 +63,10 @@ const withFakeSystemd = <A, E>(
   } = {},
 ) =>
   Effect.gen(function* () {
-    const bin = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-agent-scope-"));
+    const fileSystem = yield* FileSystem.FileSystem;
+    const bin = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-agent-scope-" });
     for (const name of ["systemd-run", "systemctl", "agent", "sh"]) {
-      NodeFS.writeFileSync(NodePath.join(bin, name), "", { mode: 0o755 });
+      yield* fileSystem.writeFileString(NodePath.join(bin, name), "", { mode: 0o755 });
     }
     const cgroupRoot = NodePath.join(bin, "cgroup");
     const searchPath = relativePath ? NodePath.relative(process.cwd(), bin) : bin;
@@ -109,11 +110,12 @@ const withFakeSystemd = <A, E>(
           );
         }),
     });
-    const fileSystem = yield* FileSystem.FileSystem;
     const { stateDir } = yield* ServerConfig.ServerConfig;
     if (leftovers) {
       units.set(ownedAgentSlice(stateDir), { activeState: "active", result: "success" });
     }
+    const cgroupPath = (name: string) =>
+      name.replaceAll("\\", "/").replace("/sys/fs/cgroup", cgroupRoot);
     const scope = yield* make.pipe(
       Effect.provideService(ProviderProcesses.ProviderProcesses, { hasOtherLiveOwner: liveOwner }),
       Effect.provideService(ProcessRunner.ProcessRunner, runner),
@@ -124,26 +126,22 @@ const withFakeSystemd = <A, E>(
       ),
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
-        exists: (path) =>
-          noBinSh && path === "/bin/sh" ? Effect.succeed(false) : fileSystem.exists(path),
+        exists: (path) => (path === "/bin/sh" ? Effect.succeed(!noBinSh) : fileSystem.exists(path)),
         readFileString: (path, encoding) =>
           path === "/proc/meminfo"
             ? Effect.sync(() => `MemTotal:       16384 kB\nSwapTotal:      ${memory.swapKb} kB\n`)
-            : fileSystem.readFileString(path.replace("/sys/fs/cgroup", cgroupRoot), encoding),
-        readDirectory: (path, options) =>
-          fileSystem.readDirectory(path.replace("/sys/fs/cgroup", cgroupRoot), options),
+            : fileSystem.readFileString(cgroupPath(path), encoding),
+        readDirectory: (path, options) => fileSystem.readDirectory(cgroupPath(path), options),
         writeFileString: (path, data, options) =>
-          fileSystem.writeFileString(path.replace("/sys/fs/cgroup", cgroupRoot), data, options),
+          fileSystem.writeFileString(cgroupPath(path), data, options),
       }),
     );
-    return yield* body({ scope, units, calls, failingVerbs, stateDir, cgroupRoot }).pipe(
-      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(bin, { recursive: true, force: true }))),
-    );
+    return yield* body({ scope, units, calls, failingVerbs, stateDir, cgroupRoot });
   }).pipe(
     Effect.scoped,
     Effect.provide(
       ServerConfig.layerTest(process.cwd(), { prefix: "che-agent-scope-" }).pipe(
-        Layer.provideMerge(NodeServices.layer),
+        Layer.provideMerge(posixFixtureServices),
       ),
     ),
   );
@@ -205,6 +203,52 @@ const launchCodex = (
   );
 
 describe("AgentScope service", () => {
+  it.live.skipIf(HostProcess.Platform.defaultValue() !== "win32")(
+    "keeps shared agents and surviving terminals independent of a stopped Windows job",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* make.pipe(
+          Effect.provideService(ProviderProcesses.ProviderProcesses, { hasOtherLiveOwner: false }),
+        );
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const command = {
+          name: "test",
+          command: process.execPath,
+          args: ["-e", "setTimeout(() => process.exit(0), 30000)"],
+        };
+        const owned = yield* service.wrap({ ...command, threadId: "first" });
+        const shared = yield* service.wrap({ ...command, shared: true, threadId: "second" });
+        const terminal = yield* service.wrap({ ...command, survivesRestart: true });
+        assert.isUndefined(terminal.unit);
+        assert.isDefined(owned.unit);
+        assert.isDefined(shared.unit);
+        assert.notEqual(owned.unit, shared.unit);
+        const spawn = (launch: typeof owned) =>
+          spawner.spawn(ChildProcess.make(launch.command, launch.args, { windowsHide: true }));
+        const first = yield* spawn(owned);
+        const second = yield* spawn(shared);
+        yield* service.hold(owned.unit!, first.pid);
+        yield* service.hold(owned.unit!, second.pid);
+        yield* service.hold(shared.unit!, second.pid);
+        expect(yield* service.kill("second")).toBe(false);
+        yield* service.clear("second");
+        yield* service.stop(owned.unit!);
+        yield* service.stop(owned.unit!);
+        yield* first.exitCode.pipe(Effect.timeout("3 seconds"));
+        expect(yield* second.isRunning).toBe(true);
+        yield* service.stop(shared.unit!);
+        yield* second.exitCode.pipe(Effect.timeout("3 seconds"));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.merge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "che-win-job-" }),
+            ProcessRunner.layer,
+          ).pipe(Layer.provideMerge(NodeServices.layer)),
+        ),
+      ),
+  );
+
   it.effect("labels a thread from its newest scope until its next session clears it", () =>
     withFakeSystemd(({ scope, units }) =>
       Effect.gen(function* () {
@@ -242,7 +286,7 @@ describe("AgentScope service", () => {
           // Anchored to the cwd for systemd-run, with its ".." kept; it names the same file.
           const anchored = String(codex.args.at(-2));
           expect(NodePath.isAbsolute(anchored)).toBe(true);
-          expect(NodePath.resolve(anchored)).toBe(executable);
+          expect(NodePath.resolve(anchored)).toBe(NodePath.resolve(executable));
           expect(codex.args).toContain("--property=OOMPolicy=continue");
           expect(codex.args).not.toContain("--property=OOMPolicy=stop");
           expect(codex.args).toContain("--property=TimeoutStopSec=10s");

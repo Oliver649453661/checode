@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import { assert, expect, it } from "@effect/vitest";
@@ -49,12 +50,13 @@ class FakeLauncherProcess {
   }
 }
 
-const makeClient = (host: FakeLauncherProcess, currentVersion: string) =>
+const clientWithHost = (host: FakeLauncherProcess, currentVersion: string) =>
   ServiceLauncherClient.make({ currentVersion }).pipe(
     Effect.provideService(ServiceLauncherClient.ServiceLauncherHostProcess, host),
     Effect.provideService(HostProcess.Environment, host.env),
-    Effect.provide(NodeServices.layer),
   );
+const makeClient = (host: FakeLauncherProcess, currentVersion: string) =>
+  clientWithHost(host, currentVersion).pipe(Effect.provide(NodeServices.layer));
 
 // regression: #34502 a remote update never replaces the launcher, so an installed one stays protocol 3
 it.effect.each([3])(
@@ -93,12 +95,36 @@ it.effect.each([3])(
       // The launcher reloads the user manager after commit, so oomd's watch must already be mirrored.
       const bin = path.join(root, "bin");
       const calls = path.join(root, "systemctl-calls");
+      const windows = HostProcess.Platform.defaultValue() === "win32";
+      const drive = windows ? (yield* HostProcess.WorkingDirectory).slice(0, 2) : "";
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      // MSYS has its own slash root. Translate just the fixture's disk paths and run
+      // the actual watch script with the same isolated systemctl as on Linux.
+      const shell = windows
+        ? ChildProcessSpawner.make((command) => {
+            if (!ChildProcess.isStandardCommand(command) || command.command !== "/bin/sh") {
+              return spawner.spawn(command);
+            }
+            const script =
+              'PATH="$(/usr/bin/cygpath -u "$FIXTURE_BIN"):/usr/bin:/bin"\n' + command.args[1];
+            return spawner.spawn(
+              ChildProcess.make("sh.exe", ["-c", script], {
+                ...command.options,
+                env: {
+                  ...command.options.env,
+                  PATH: HostProcess.Environment.defaultValue().PATH,
+                  FIXTURE_BIN: drive + bin,
+                },
+              }),
+            );
+          })
+        : spawner;
       yield* fs.makeDirectory(bin);
       yield* fs.writeFileString(
         path.join(bin, "systemctl"),
         [
           "#!/bin/sh",
-          `echo "$*" >>'${calls}'`,
+          `echo "$*" >>'${drive}${calls}'`,
           'case "$*" in',
           "  *ControlGroup*) echo /user.slice/user-1000.slice/user@1000.service ;;",
           "  *ManagedOOMMemoryPressureLimit*) echo 0 ;;",
@@ -115,8 +141,9 @@ it.effect.each([3])(
         Deferred.doneUnsafe(sentPrepared, Effect.void);
         return send(message, callback);
       };
-      const client = yield* makeClient(host, "1.1.0").pipe(
+      const client = yield* clientWithHost(host, "1.1.0").pipe(
         Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, shell),
       );
       const prepared = yield* Effect.forkChild(client.prepareTrial({ baseDir }), {
         startImmediately: true,
@@ -138,8 +165,18 @@ it.effect.each([3])(
       host.emit({ type: "committed", updateId: committed.id });
       expect(yield* Fiber.join(prepared)).toEqual(committed);
       assert.equal(yield* fs.readFileString(installed), posixLauncherScript(exe("1.1.0")));
-      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const version = yield* spawner.string(ChildProcess.make(recordedLauncher, ["--version"]));
+      const launcher = yield* fs.readFileString(recordedLauncher);
+      assert.equal(launcher, posixLauncherScript(exe("1.1.0")));
+      const version = yield* spawner.string(
+        windows
+          ? ChildProcess.make("sh.exe", [
+              "-c",
+              launcher.replace(root, () => drive + root),
+              "che",
+              "--version",
+            ])
+          : ChildProcess.make(recordedLauncher, ["--version"]),
+      );
       expect(version.trim()).toBe("1.1.0");
 
       // A later start replays the stored outcome; user pins made since then stay put.
@@ -154,7 +191,7 @@ it.effect.each([3])(
       const restartedClient = yield* makeClient(restarted, "1.1.0");
       expect(yield* restartedClient.prepareTrial({ baseDir })).toEqual(committed);
       assert.equal(yield* fs.readLink(installed), exe("1.0.0"));
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.scoped, Effect.provide(posixFixtureServices)),
 );
 
 it.effect("returns the launcher-generated ID only after update acceptance", () =>
@@ -263,7 +300,10 @@ it.layer(NodeServices.layer)("self-update launchers", (it) => {
         // The script is rewritten and the legacy symlink becomes one.
         assert.equal(yield* fs.readFileString(installed), posixLauncherScript(exe("2.0.0")));
         assert.equal(yield* fs.readFileString(onPath), posixLauncherScript(exe("2.0.0")));
-      }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provide(posixFixtureServices),
+      ),
   );
 
   // regression: #45698 an update from the app left the Windows che.cmd shim on the old runtime

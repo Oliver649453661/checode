@@ -234,7 +234,25 @@ export function showToast(input: {
   };
 }
 
-export function hideToast(): void {
+/** Expire only the toast that owns this timer. A newer result or undo
+ * action may have taken its place before native dismissal reaches JS. */
+export function showTimedToast(
+  input: Omit<Parameters<typeof showToast>[0], "onDismiss">,
+  durationMs: number,
+): void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const dismiss = showToast({
+    ...input,
+    onAction: () => {
+      clearTimeout(timer);
+      input.onAction();
+    },
+    onDismiss: () => clearTimeout(timer),
+  });
+  timer = setTimeout(dismiss, durationMs);
+}
+
+function hideToast(): void {
   toastToken += 1;
   native ??= new CheUIKit();
   native.hideToast();

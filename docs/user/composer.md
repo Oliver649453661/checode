@@ -16,11 +16,13 @@ The composer renders Markdown live as you type and reveals raw markers when your
 - In lists/quotes, `Shift+Enter` continues (or exits on an empty line), and `Tab` / `Shift+Tab` indents or outdents.
 - In code blocks, `Enter` keeps indentation, `Tab` / `Shift+Tab` indents selected lines, and closing ` ``` ` + Enter (or two blank lines) exits the block.
 
+Use **Quote** on selected lines in the file panel to include the file path, line range and text in the draft. Choose **Comment** to add a note to that location. On web and desktop, undo history follows the draft when you switch threads.
+
 ## Attach files
 
 Attach up to **100 files** per message:
 
-- **Images**: Up to 10 MiB each, 80 MiB total per message. HEIC/HEIF photos are converted to JPEG, and oversized photos are resized automatically.
+- **Images**: Up to 10 MiB each, 80 MiB total per message. CheCode converts HEIC/HEIF photos to JPEG. **Resize image attachments** scales large images to 2,000 pixels on the longest edge. Turn it off on this device to keep screenshot text at its original resolution. The upload and model limits still apply.
 - **Other files (including videos)**: Up to 50 MiB each (subject to environment limits). Video attachments pass a file path; only [Antigravity](./providers-antigravity.md#skills-and-attachments) sends supported videos natively to Gemini models.
 
 Files upload to the environment's machine as soon as you attach them, and all uploads must finish before sending. Provider and model limits still apply.
@@ -159,9 +161,12 @@ Queued messages appear at the end of the thread (web/desktop) or above the compo
 
 - **Send now**: Injects it immediately into a running turn (or moves a slash command to the front of the queue).
 - **Edit**: Opens the message and its attachments in the composer without losing your existing draft.
-- **Remove**: Cancels the queued message.
+- Use **Move up** or **Move down** to change the order of pending messages. A message already running stays in place.
+- **Remove** cancels the queued message.
 
 If you stop the agent or the server restarts, queued messages pause in order. Click **Resume** in an empty composer (or send a new message) to continue. When the provider supports native continuation, **Resume** continues without sending a new prompt.
+
+If the queue pauses, check the reason beside it. Resolve a missing worktree or unavailable provider before resuming. While using a Chinese input method, press `Esc` to cancel composition first. Close the current menu or search before using `Esc` to stop a turn.
 
 ## Commands and skills
 

@@ -1,4 +1,5 @@
 #!/bin/sh
+FAKE_NPM_LOG="${FAKE_HOST_DRIVE:-}$FAKE_NPM_LOG"
 printf '%s\n' "$*" >> "$FAKE_NPM_LOG"
 prefix="${npm_config_prefix:-$FAKE_NPM_PREFIX}"
 # Some npm shims (Bun-backed ones) honor only a literal --prefix argument.
@@ -28,9 +29,9 @@ if [ "$1" = "install" ] && [ "$2" = "--global" ]; then
     printf '%s\n' 'npm error see the complete log for details' >&2
     exit 1
   fi
-  package_root="$prefix/lib/node_modules/@example/acp"
-  executable="$prefix/bin/example-agent"
-  mkdir -p "$package_root" "$prefix/bin"
+  package_root="${FAKE_HOST_DRIVE:-}$prefix/lib/node_modules/@example/acp"
+  executable="${FAKE_HOST_DRIVE:-}$prefix/bin/example-agent"
+  mkdir -p "$package_root" "${FAKE_HOST_DRIVE:-}$prefix/bin"
   printf '%s' "$FAKE_NPM_MANIFEST" > "$package_root/package.json"
   if [ "$npm_config_bin_links" != "false" ]; then
     printf '#!/bin/sh\n' > "$executable"

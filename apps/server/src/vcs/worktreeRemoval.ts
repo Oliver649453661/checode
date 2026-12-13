@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
+import { removeEmptyDirectory } from "./removeEmptyDirectory.ts";
 
 const INDEX_LIST_MAX_BYTES = 64 * 1024 * 1024;
 // Git's own removal and the checks that mirror it share one bound.
@@ -50,11 +51,11 @@ export const isLinkedWorktree = Effect.fn("WorktreeRemoval.isLinkedWorktree")(fu
 /**
  * Git drops a worktree's metadata even when it fails to delete the folder partway, leaving a
  * folder no repository lists; Git for Windows before 2.54 also follows NTFS junctions. So mirror
- * Git's removal checks, delete with Node's `rm`, which unlinks junctions without following them,
- * and only then let Git remove the metadata.
+ * Git's checks, detach the entire validated folder with one same-volume rename and keep it
+ * intact until Git confirms removal. Links in the detached folder are never traversed.
  */
 export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorktree")(function* <
-  A,
+  A extends { readonly exitCode: number },
   E,
   R,
 >(input: {
@@ -62,6 +63,8 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
   readonly cwd: string;
   readonly worktreePath: string;
   readonly force: boolean;
+  /** Only automatic cleanup configured to protect tracked changes can omit untracked files. */
+  readonly ignoreUntracked?: boolean;
   readonly execute: GitVcsDriver.GitVcsDriver["Service"]["execute"];
   readonly run: (args: ReadonlyArray<string>, cwd: string) => Effect.Effect<A, E, R>;
 }) {
@@ -213,6 +216,30 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
         : `cannot remove a locked working tree, lock reason: ${reason}\nuse 'remove -f -f' to override or unlock first`,
     );
   }
+  const verifyClean = (cwd: string, gitDir: string) =>
+    gitOutput(
+      cwd,
+      [
+        ...statusConfig,
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain",
+        "--ignore-submodules=none",
+        ...(input.ignoreUntracked ? ["--untracked-files=no"] : []),
+      ],
+      { GIT_DIR: gitDir, GIT_WORK_TREE: cwd, GIT_OPTIONAL_LOCKS: "0" },
+    ).pipe(
+      Effect.flatMap((status) =>
+        status === ""
+          ? Effect.void
+          : Effect.fail(
+              refuse(
+                `'${worktreePath}' contains modified or untracked files, use --force to delete it`,
+              ),
+            ),
+      ),
+    );
   if (!input.force) {
     // Bound like Git's own check, so `core.worktree` can't point it elsewhere.
     const boundEnv = { GIT_DIR: gitFile, GIT_WORK_TREE: worktreePath };
@@ -227,49 +254,112 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
       const submodule = entry.slice(entry.indexOf("\t") + 1);
       if (yield* present(path.join(worktreePath, submodule, ".git"))) return yield* submodules;
     }
-    const status = yield* gitOutput(
-      worktreePath,
-      [...statusConfig, "status", "--porcelain", "--ignore-submodules=none"],
-      boundEnv,
-    );
-    if (status !== "")
-      return yield* refuse(
-        `'${worktreePath}' contains modified or untracked files, use --force to delete it`,
-      );
+    yield* verifyClean(worktreePath, gitFile);
   }
 
-  // A file held open can stop the delete partway, so `.git` goes last and a retry still
-  // finds the worktree. Node's recursive `rm` reports the first error while sibling
-  // deletes still run, so `.git` must not be among them.
-  const gitFileContents = yield* fileSystem
-    .readFileString(gitFile)
-    .pipe(Effect.mapError(() => notAWorktree));
-  const failedToDelete = (cause: unknown) => refuse(`failed to delete '${worktreePath}'`, cause);
-  for (const name of yield* fileSystem
-    .readDirectory(worktreePath)
-    .pipe(Effect.mapError(failedToDelete))) {
-    if (name === ".git") continue;
+  const failedToDelete = (cause: unknown) => refuse(`failed to remove '${worktreePath}'`, cause);
+  const original = yield* fileSystem.lstat(worktreePath).pipe(Effect.mapError(failedToDelete));
+  if (original.type !== "Directory" || path.dirname(worktreePath) === worktreePath)
+    return yield* notAWorktree;
+  const stage = yield* fileSystem
+    .makeTempDirectory({
+      directory: path.dirname(worktreePath),
+      prefix: ".che-removing-",
+    })
+    .pipe(Effect.mapError(failedToDelete));
+  const detached = path.join(stage, "checkout");
+  const registration = path.join(stage, "registration");
+  let preserveBackup = false;
+  // A failed rename leaves the live tree untouched. Never replace a checkout another process created.
+  const restore = Effect.gen(function* () {
+    const occupied = yield* fileSystem.lstat(worktreePath).pipe(
+      Effect.as(true),
+      Effect.catch((cause) => Effect.succeed(cause.reason._tag !== "NotFound")),
+    );
+    if (occupied)
+      return yield* refuse(
+        `'${worktreePath}' was recreated. The original is safe at '${detached}'.`,
+      );
+    // Git can remove HEAD and the index before failing on a locked metadata file.
+    // Recreate missing entries without replacing anything another process wrote.
     yield* fileSystem
-      .remove(path.join(worktreePath, name), { recursive: true })
+      .copy(registration, adminDir, { overwrite: false, preserveTimestamps: true })
+      .pipe(
+        Effect.mapError((cause) =>
+          refuse(`Could not restore Git registration. Recovery files are at '${stage}'.`, cause),
+        ),
+      );
+    yield* fileSystem
+      .rename(detached, worktreePath)
+      .pipe(
+        Effect.mapError((cause) =>
+          refuse(`Could not restore '${worktreePath}'. The original is at '${detached}'.`, cause),
+        ),
+      );
+    preserveBackup = false;
+  });
+  const remove = Effect.gen(function* () {
+    yield* fileSystem
+      .copy(adminDir, registration, { preserveTimestamps: true })
       .pipe(Effect.mapError(failedToDelete));
-  }
-  yield* fileSystem.remove(gitFile).pipe(Effect.mapError(failedToDelete));
-  yield* fileSystem.remove(worktreePath, { recursive: true }).pipe(
-    Effect.tapError(() => fileSystem.writeFileString(gitFile, gitFileContents).pipe(Effect.ignore)),
-    Effect.mapError(failedToDelete),
-  );
-  // The folder is gone, so Git only drops the worktree's metadata. The caller's `cwd` may
-  // have been inside it; the common Git directory survives, and is named explicitly
-  // because `safe.bareRepository=explicit` refuses to discover it.
-  return yield* input.run(
-    [
-      `--git-dir=${commonDir}`,
-      "worktree",
-      "remove",
-      ...(input.force ? ["--force"] : []),
-      "--",
-      worktreePath,
-    ],
-    commonDir,
+    yield* fileSystem.rename(worktreePath, detached).pipe(Effect.mapError(failedToDelete));
+    preserveBackup = true;
+    const result = yield* Effect.gen(function* () {
+      const moved = yield* fileSystem.lstat(detached).pipe(Effect.mapError(failedToDelete));
+      if (
+        moved.type !== "Directory" ||
+        moved.dev !== original.dev ||
+        (Option.isSome(original.ino) && original.ino.value !== Option.getOrUndefined(moved.ino))
+      ) {
+        return yield* notAWorktree;
+      }
+      // An editor can write between status and rename. Check the isolated folder
+      // again before unregistering it. Relative .git files no longer resolve here.
+      if (!input.force) yield* verifyClean(detached, adminDir);
+      if (yield* fileSystem.exists(worktreePath).pipe(Effect.mapError(failedToDelete)))
+        return yield* notAWorktree;
+      return yield* input.run(
+        [
+          `--git-dir=${commonDir}`,
+          "worktree",
+          "remove",
+          ...(input.force ? ["--force"] : []),
+          "--",
+          worktreePath,
+        ],
+        commonDir,
+      );
+    }).pipe(Effect.exit);
+    if (result._tag === "Failure") {
+      yield* restore;
+      return yield* Effect.failCause(result.cause);
+    }
+    if (result.value.exitCode !== 0) yield* restore;
+    else {
+      preserveBackup = false;
+      // A cleanup failure after Git committed must not turn a successful removal into a retry
+      // against a possibly different checkout at the original path.
+      yield* fileSystem.remove(detached, { recursive: true }).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not finish clearing the detached worktree", {
+            detached,
+            cause,
+          }),
+        ),
+      );
+    }
+    return result.value;
+  });
+  return yield* remove.pipe(
+    Effect.ensuring(
+      Effect.suspend(() =>
+        preserveBackup
+          ? Effect.void
+          : fileSystem
+              .remove(registration, { recursive: true, force: true })
+              .pipe(Effect.andThen(removeEmptyDirectory(stage)), Effect.ignore),
+      ),
+    ),
+    Effect.uninterruptible,
   );
 }, Effect.scoped);

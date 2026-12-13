@@ -2,6 +2,12 @@ import { assert, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
 import * as CodexSchema from "./schema.ts";
+import { MAX_THREAD_GOAL_OBJECTIVE_CHARS } from "./limits.ts";
+
+it("keeps the original schema import compatible with the lightweight goal limit", () => {
+  assert.equal(CodexSchema.MAX_THREAD_GOAL_OBJECTIVE_CHARS, MAX_THREAD_GOAL_OBJECTIVE_CHARS);
+  assert.equal(MAX_THREAD_GOAL_OBJECTIVE_CHARS, 4000);
+});
 
 const isGetAccountResponse = Schema.is(CodexSchema.V2GetAccountResponse);
 const isThreadReadResponse = Schema.is(CodexSchema.V2ThreadReadResponse);

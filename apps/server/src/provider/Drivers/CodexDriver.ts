@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
+import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -204,6 +205,7 @@ export const CodexDriver: ProviderDriver<
     const pathService = yield* Path.Path;
     const serverConfig = yield* ServerConfig.ServerConfig;
     const host = yield* ProviderHost.ProviderHost;
+    const providerScope = yield* Scope.Scope;
     const httpClient = yield* HttpClient.HttpClient;
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
     const installation = yield* CodexInstallation.CodexInstallation;
@@ -393,7 +395,9 @@ export const CodexDriver: ProviderDriver<
         Effect.zipWith(
           resolveCurrentConfig.pipe(
             Effect.flatMap((currentConfig) =>
-              checkCodexProviderStatus(currentConfig, undefined, processEnv),
+              checkCodexProviderStatus(currentConfig, undefined, processEnv).pipe(
+                Effect.provideService(Scope.Scope, providerScope),
+              ),
             ),
           ),
           currentCatalog,

@@ -39,11 +39,16 @@ it.each([
       ].join("\n"),
       { mode: 0o755 },
     );
-    const result = NodeChildProcess.spawnSync("/bin/sh", ["-c", RESTORE_OOMD_WATCH_SCRIPT], {
+    const windows = NodePath.sep === "\\";
+    const script = windows
+      ? `PATH="$(cygpath -u "$FIXTURE_BIN"):/usr/bin:/bin"\n${RESTORE_OOMD_WATCH_SCRIPT}`
+      : RESTORE_OOMD_WATCH_SCRIPT;
+    const result = NodeChildProcess.spawnSync(windows ? "sh" : "/bin/sh", ["-c", script], {
       encoding: "utf8",
       env: {
-        PATH: `${root}:/usr/bin:/bin`,
-        CALLS: calls,
+        PATH: windows ? process.env.PATH : `${root}:/usr/bin:/bin`,
+        FIXTURE_BIN: root,
+        CALLS: calls.replaceAll(NodePath.sep, "/"),
         CGROUP: system.cgroup,
         MODE: system.mode,
         LIMIT: system.limit,

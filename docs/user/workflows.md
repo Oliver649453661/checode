@@ -4,6 +4,14 @@ Workflows (Labs) are durable TypeScript scripts that chain agents, code steps, s
 
 Use a **scheduled task** for a single prompt on a timer or webhook; use a **workflow** for multi-stage pipelines (e.g., triage → fix → approval → release).
 
+## Check a condition before a scheduled run
+
+In the scheduled task editor, use **Gate script** to run a command before a timed prompt. Leave it empty to run every scheduled occurrence. For example, a command can check whether a project has new changes worth reviewing.
+
+The command runs on the target machine with the server account’s permissions. Use a command you trust. Windows uses `cmd.exe` and Unix uses `/bin/sh`. A task bound to an existing thread checks its current folder. A task creating a new worktree checks the source project before creating the checkout. A missing bound worktree blocks the run.
+
+Exit code 0 starts the agent. A nonzero exit skips this occurrence. A launch failure or a timeout after 60 seconds records an error. **Run now** and webhooks bypass this check. Pausing the task while the check runs prevents the prompt from being sent.
+
 ## Enable workflows
 
 Turn on **Settings → Labs → Workflows** on the server that will run them (or set `"workflowsEnabled": true` in `~/.che/userdata/settings.json` on headless servers). Existing runs pause while disabled and resume when re-enabled.

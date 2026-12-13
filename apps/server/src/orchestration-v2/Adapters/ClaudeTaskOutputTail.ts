@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import { isNetworkPath } from "@cheche/shared/path";
 
 /** The SDK withholds stdout until tool results; tail task_started files for live output.
  * The private Claude layout can change; failures omit live output and retain the final result. */
@@ -13,13 +14,19 @@ const MAX_LOCATE_ATTEMPTS = 40;
 /** Skip ahead of fast writers; only the tail is displayed. */
 const MAX_READ_BYTES = 256 * 1024;
 
-/** Claude Code's per-user temp root, or none where it has no uid (Windows). */
+/** Windows uses a per-user TEMP directory. Unix uses a uid suffix under the temp directory. */
 export function claudeTaskOutputRoot(
   environment: Readonly<Record<string, string | undefined>> | undefined,
   path: Path.Path,
   cwd: string | null,
   platform: NodeJS.Platform,
 ): string | undefined {
+  if (platform === "win32") {
+    const base = environment?.CLAUDE_CODE_TMPDIR?.trim() || environment?.TEMP || environment?.TMP;
+    if (!base || isNetworkPath(base)) return undefined;
+    const root = path.resolve(cwd ?? ".", base, "claude");
+    return isNetworkPath(root) ? undefined : root;
+  }
   const uid = process.getuid?.();
   if (uid === undefined) return undefined;
   // Claude Code's macOS build falls back to /tmp and ignores the TMPDIR that
@@ -41,17 +48,34 @@ const locate = Effect.fn("ClaudeTaskOutputTail.locate")(function* (input: {
 }) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const projects = yield* fileSystem.readDirectory(input.root).pipe(Effect.orElseSucceed(() => []));
+  const projects = yield* fileSystem
+    .readDirectoryEntries(input.root)
+    .pipe(Effect.orElseSucceed(() => []));
   for (const project of projects) {
+    if (project.type !== "Directory") continue;
     const candidate = path.join(
       input.root,
-      project,
+      project.name,
       input.sessionId,
       "tasks",
       `${input.taskId}.output`,
     );
     if (yield* fileSystem.exists(candidate).pipe(Effect.orElseSucceed(() => false))) {
-      return Option.some(candidate);
+      // Only the task file under this session can supply output, never a redirected path.
+      const canonical = yield* Effect.all([
+        fileSystem.realPath(input.root),
+        fileSystem.realPath(candidate),
+      ]).pipe(Effect.option);
+      if (Option.isNone(canonical)) continue;
+      const [root, file] = canonical.value;
+      const expected = path.join(
+        root,
+        project.name,
+        input.sessionId,
+        "tasks",
+        `${input.taskId}.output`,
+      );
+      if (path.relative(expected, file) === "") return Option.some(file);
     }
   }
   return Option.none<string>();
@@ -65,6 +89,8 @@ export const tailClaudeTaskOutput = Effect.fn("ClaudeTaskOutputTail.tail")(funct
   readonly stop: Deferred.Deferred<void>;
   readonly onChunk: (chunk: string) => Effect.Effect<void>;
 }) {
+  const identifier = /^[a-zA-Z0-9_-]+$/;
+  if (!identifier.test(input.sessionId) || !identifier.test(input.taskId)) return;
   const fileSystem = yield* FileSystem.FileSystem;
   const pause = Deferred.await(input.stop).pipe(
     Effect.as(true),
@@ -84,8 +110,8 @@ export const tailClaudeTaskOutput = Effect.fn("ClaudeTaskOutputTail.tail")(funct
   let offset = 0;
   let last = yield* Deferred.isDone(input.stop);
   while (true) {
-    const size = yield* fileSystem.stat(filePath).pipe(
-      Effect.map((info) => Number(info.size)),
+    const size = yield* fileSystem.lstat(filePath).pipe(
+      Effect.map((info) => (info.type === "File" ? Number(info.size) : offset)),
       Effect.orElseSucceed(() => offset),
     );
     if (size < offset) {

@@ -1,6 +1,19 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { truncate } from "./String.ts";
+import { THREAD_SEARCH_QUERY_MAX_LENGTH } from "@cheche/contracts";
+import { normalizeThreadSearchQuery, truncate } from "./String.ts";
+
+describe("thread search query limits", () => {
+  it("retains complete clusters and trims whitespace at the shared boundary", () => {
+    const prefix = "a".repeat(THREAD_SEARCH_QUERY_MAX_LENGTH - 2);
+    expect(normalizeThreadSearchQuery("  " + prefix + "👍 ")).toBe(prefix + "👍");
+    expect(normalizeThreadSearchQuery(prefix + " 👍x")).toBe(prefix);
+    expect(normalizeThreadSearchQuery(prefix + "👍🏻x")).toBe(prefix);
+    expect(normalizeThreadSearchQuery(prefix + "👩‍💻x")).toBe(prefix);
+    expect(normalizeThreadSearchQuery(prefix + "🇨🇳x")).toBe(prefix);
+    expect(normalizeThreadSearchQuery(prefix + "ab\u0301x")).toBe(prefix + "a");
+  });
+});
 
 describe("truncate", () => {
   it("cuts by Unicode code point so emoji stay whole", () => {

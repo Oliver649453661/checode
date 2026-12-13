@@ -39,8 +39,7 @@ function acpPathIsWithinRoot(path: string, root: string): boolean {
 }
 
 // Canonicalize existing ancestors for symlink-aware checks of new paths; fail closed on errors.
-function acpCanonicalPathForContainment(path: string): string | undefined {
-  // realpath must resolve symlinks before ..; lexical normalization can hide traversal.
+function canonicalExistingPrefix(path: string): string | undefined {
   let candidate = path;
   const missingSuffix: Array<string> = [];
 
@@ -67,6 +66,29 @@ function acpCanonicalPathForContainment(path: string): string | undefined {
     missingSuffix.unshift(NodePath.basename(candidate));
     candidate = parent;
   }
+}
+
+// Windows can remove ".." before following directory links. A client may do
+// the opposite. Only auto-approve when both interpretations name the same path.
+// Also recheck any symlink exposed by normalizing a missing ancestor.
+function acpCanonicalPathForContainment(path: string): string | undefined {
+  const native = canonicalExistingPrefix(path);
+  if (native === undefined || !path.includes("..")) return native;
+  const root = NodePath.parse(path).root;
+  const parts = path.slice(root.length).split(NodePath.sep === "\\" ? /[\\/]/u : "/");
+  let physical = root;
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      const parent = canonicalExistingPrefix(physical);
+      if (parent === undefined) return undefined;
+      physical = NodePath.dirname(parent);
+    } else {
+      physical = NodePath.join(physical, part);
+    }
+  }
+  const resolved = canonicalExistingPrefix(physical);
+  return resolved !== undefined && NodePath.relative(native, resolved) === "" ? native : undefined;
 }
 
 /**

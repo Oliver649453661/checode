@@ -42,7 +42,10 @@ const send = (socket: NodeNet.Socket, value: unknown) => socket.write(`${JSON.st
 
 beforeEach(async () => {
   directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "che-niri-test-"));
-  socketPath = NodePath.join(directory, "ipc");
+  socketPath =
+    NodePath.sep === "\\"
+      ? `\\\\.\\pipe\\${NodePath.basename(directory)}`
+      : NodePath.join(directory, "ipc");
   sockets = new Set();
   events = [];
   calls = [];

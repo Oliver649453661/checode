@@ -1,19 +1,19 @@
 import {
   COMPOSER_CONTEXT_MAX_RECORDS,
   type OrchestrationMessageContext,
-  type ReviewCommentContextRecord,
+  ReviewCommentContextRecord,
   type ScopedThreadRef,
 } from "@cheche/contracts";
-import { upgradeLegacyContextMessage } from "@cheche/shared/composerContextLegacy";
 import {
   formatComposerContextReference,
   reidentifyComposerContext,
 } from "@cheche/shared/composerContextReferences";
 import {
-  formatReviewCommentContext,
+  buildReviewCommentContextRecord,
   type ReviewCommentTarget,
 } from "@cheche/shared/reviewCommentFormat";
 import { Atom } from "effect/reactivity";
+import * as Schema from "effect/Schema";
 
 import { randomUUID } from "../platform/native.ts";
 import { appAtomRegistry } from "./registry.ts";
@@ -24,6 +24,7 @@ export interface PendingReviewComment {
   readonly record: ReviewCommentContextRecord;
 }
 
+const isReviewCommentContextRecord = Schema.is(ReviewCommentContextRecord);
 const pendingFamily = Atom.family((key: string) =>
   Atom.make<ReadonlyArray<PendingReviewComment>>([]).pipe(
     Atom.keepAlive,
@@ -45,14 +46,16 @@ export function addReviewComment(
   const atom = pendingReviewCommentsAtom(ref);
   const current = appAtomRegistry.get(atom);
   if (current.length >= COMPOSER_CONTEXT_MAX_RECORDS) return false;
-  const upgraded = upgradeLegacyContextMessage(formatReviewCommentContext(target, comment));
-  const { text, context } = reidentifyComposerContext(upgraded.text, upgraded.records, randomUUID);
+  const baseRecord = buildReviewCommentContextRecord(target, comment);
+  if (!isReviewCommentContextRecord(baseRecord)) return false;
+  const { text, context } = reidentifyComposerContext(
+    formatComposerContextReference(baseRecord),
+    [baseRecord],
+    randomUUID,
+  );
   const record = context.records[0];
-  if (record?.kind !== "review-comment") return false;
-  appAtomRegistry.set(atom, [
-    ...current,
-    { reference: text.trim(), record: record as ReviewCommentContextRecord },
-  ]);
+  if (!record || !isReviewCommentContextRecord(record)) return false;
+  appAtomRegistry.set(atom, [...current, { reference: text.trim(), record }]);
   return true;
 }
 

@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import {
   ProviderDriverKind,
   ProviderInstanceId,
@@ -22,6 +23,25 @@ import * as ProviderInstallation from "./providerInstallation.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 import * as VendorCliInstallation from "./VendorCliInstallation.ts";
+
+// The app installs recipe-backed drivers in its own data root. Never let a routing test
+// contact a release channel or change the machine-wide provider installation.
+vi.mock("./ManagedRecipeInstallation.ts", () => ({
+  makeManagedRecipeController: (kind: ProviderDriverKind) => {
+    const installed: ProviderInstallState = {
+      ...state,
+      driver: kind,
+      source: "managed",
+      phase: "succeeded",
+    };
+    return Effect.succeed({
+      state: Effect.succeed(installed),
+      changes: Stream.succeed(installed),
+      start: Effect.succeed(installed),
+      checkForUpdate: Effect.void,
+    });
+  },
+}));
 
 const instanceId = ProviderInstanceId.make("antigravity");
 const driver = ProviderDriverKind.make("antigravity");
@@ -155,11 +175,18 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
         calls.push("start");
         return { ...state, operationId: "install-1", phase: "downloading" as const };
       }),
-      cancel: () =>
-        Effect.sync(() => {
-          calls.push("cancel");
-          return state;
-        }),
+      cancel: (id) =>
+        id !== "install-1"
+          ? Effect.fail(
+              new AntigravityInstallation.AntigravityInstallationError({
+                operation: "cancel",
+                detail: "This installation is no longer current.",
+              }),
+            )
+          : Effect.sync(() => {
+              calls.push("cancel");
+              return state;
+            }),
       state: Effect.succeed({ ...state, canRemove: input.managedRuntime ?? false }),
       resolveCompatiblePath: () =>
         Effect.succeed(
@@ -208,6 +235,7 @@ describe("provider installation routing", () => {
   it.effect.each([
     { phase: "succeeded", enabled: true, checkFails: false, expectedChecks: 1 },
     { phase: "succeeded", enabled: true, checkFails: true, expectedChecks: 1 },
+    { phase: "succeeded", enabled: false, checkFails: false, expectedChecks: 0 },
     { phase: "cancelled", enabled: true, checkFails: false, expectedChecks: 0 },
   ] as const)(
     "checks account access once after an installation is $phase, enabled=$enabled, checkFails=$checkFails",
@@ -278,26 +306,23 @@ describe("provider installation routing", () => {
   );
 
   it.effect.each([
-    { kind: "claudeAgent", config: {}, expected: "vendor-start:claudeAgent" },
-    { kind: "claudeAgent", config: { binaryPath: "claude" }, expected: "vendor-start:claudeAgent" },
-    { kind: "codex", config: {}, expected: "vendor-start:codex" },
-    { kind: "codex", config: { setupMode: "existing" }, expected: "vendor-start:codex" },
+    { kind: "claudeAgent", config: {}, expected: "recipe" },
+    { kind: "claudeAgent", config: { binaryPath: "claude" }, expected: "recipe" },
+    { kind: "codex", config: {}, expected: "existing" },
+    { kind: "codex", config: { setupMode: "existing" }, expected: "existing" },
     { kind: "codex", config: { setupMode: "managed" }, expected: "codex-start" },
-    { kind: "antigravity", config: {}, expected: "vendor-start:antigravity" },
-    // Settings' Update and Reinstall keep maintaining a managed runtime that is already there.
+    { kind: "antigravity", config: {}, expected: "start" },
     { kind: "antigravity", config: {}, managedRuntime: true, expected: "start" },
-    // A runtime the running vendor install's fallback just made does not take the request over.
     {
       kind: "antigravity",
       config: {},
       managedRuntime: true,
       vendorPhase: "downloading",
-      expected: "vendor-start:antigravity",
+      expected: "start",
     },
-    // Settings' Install managed runtime next to a compatible `agy` on PATH, which the script would keep.
     { kind: "antigravity", config: {}, agyOnPath: true, expected: "start" },
   ] as const)(
-    "installs $kind with $config through $expected",
+    "keeps $kind with $config on the selected installation route ($expected)",
     ({ kind, config, managedRuntime, agyOnPath, vendorPhase, expected }) =>
       Effect.gen(function* () {
         const id = ProviderInstanceId.make(kind);
@@ -310,24 +335,42 @@ describe("provider installation routing", () => {
             providerInstances: { [id]: { driver: ProviderDriverKind.make(kind), config } },
           },
         });
-        yield* harness.router.start({ instanceId: id });
-        assert.deepEqual(harness.calls, [expected]);
-        // Only Antigravity has a fallback, and it is the managed runtime.
-        assert.strictEqual(
-          harness.vendorStarts[0]?.fallback !== undefined,
-          expected === "vendor-start:antigravity",
-        );
+        const start = harness.router.start({ instanceId: id });
+        if (expected === "existing") {
+          const error = yield* Effect.flip(start);
+          assert.include(error.detail, "Choose managed setup");
+          assert.deepEqual(harness.calls, []);
+        } else {
+          const started = yield* start;
+          assert.strictEqual(started.driver, ProviderDriverKind.make(kind));
+          if (expected === "recipe") {
+            assert.equal(started.source, "managed");
+            assert.deepEqual(harness.calls, []);
+          } else {
+            assert.deepEqual(harness.calls, [expected]);
+          }
+        }
+        assert.deepEqual(harness.vendorStarts, []);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect.each([
-    { operationId: "vendor-1", expected: "vendor-cancel:antigravity" },
-    { operationId: "install-1", expected: "cancel" },
-  ])("cancels Antigravity operation $operationId through $expected", ({ operationId, expected }) =>
+  it.effect("only cancels an operation owned by the managed Antigravity controller", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ vendorOperations: ["vendor-1"] });
-      yield* harness.router.cancel({ instanceId, operationId });
-      assert.deepEqual(harness.calls, [expected]);
+      const stale = yield* Effect.flip(
+        harness.router.cancel({ instanceId, operationId: "vendor-1" }),
+      );
+      assert.include(stale.detail, "no longer current");
+      yield* harness.router.cancel({ instanceId, operationId: "install-1" });
+      assert.deepEqual(harness.calls, ["cancel"]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("does not report a replacement operation as the requested update", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ installStates: [installed("another", "succeeded")] });
+      const failed = yield* Effect.flip(harness.router.updateManagedInstance!(instanceId));
+      assert.include(failed.detail, "Installation changed");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
