@@ -33,6 +33,7 @@ import { Atom } from "effect/reactivity";
 import type { RefObject } from "react";
 import { useAssetUrls } from "../../assets/assetUrls";
 import {
+  composerTargetKey,
   queuedRunEditDraftId,
   useComposerDraftStore,
   type ComposerFileAttachment,
@@ -216,6 +217,7 @@ export function useQueuedRunEdit(input: {
   readonly environmentId: EnvironmentId;
   readonly routeThreadRef: ScopedThreadRef;
   readonly currentRouteThreadKeyRef: { readonly current: string | null };
+  readonly currentComposerSurfaceKeyRef: { readonly current: string | null };
   readonly threadDraftTarget: ComposerThreadTarget;
   readonly activeThreadId: ThreadId | null;
   readonly serverProjection: ThreadStructure | null;
@@ -226,6 +228,7 @@ export function useQueuedRunEdit(input: {
     environmentId,
     routeThreadRef,
     currentRouteThreadKeyRef,
+    currentComposerSurfaceKeyRef,
     threadDraftTarget,
     activeThreadId,
     serverProjection,
@@ -291,7 +294,12 @@ export function useQueuedRunEdit(input: {
 
   const focusComposerSoon = () => {
     window.requestAnimationFrame(() => {
-      if (currentRouteThreadKeyRef.current === editKey) composerRef.current?.focusAtEnd();
+      if (
+        currentRouteThreadKeyRef.current === editKey &&
+        currentComposerSurfaceKeyRef.current !== null
+      ) {
+        composerRef.current?.focusAtEnd();
+      }
     });
   };
   const clearEditDraft = (runId: RunId) => {
@@ -607,9 +615,15 @@ export function useQueuedRunEdit(input: {
     if (changedAfterSave) return;
     releaseDraftAttachments(newAttachments);
     clearEditDraft(editing.runId);
-    if (currentRouteThreadKeyRef.current === editKey) {
-      promptRef.current = "";
-      composerRef.current?.resetCursorState();
+    if (
+      currentRouteThreadKeyRef.current === editKey &&
+      (currentComposerSurfaceKeyRef.current === composerTargetKey(draftTarget) ||
+        currentComposerSurfaceKeyRef.current === composerTargetKey(threadDraftTarget))
+    ) {
+      const restoredPrompt =
+        useComposerDraftStore.getState().getComposerDraft(threadDraftTarget)?.prompt ?? "";
+      promptRef.current = restoredPrompt;
+      composerRef.current?.resetCursorState({ prompt: restoredPrompt });
       focusComposerSoon();
     }
     // A plain submit means "Update queued message"; only the opposite-action shortcut or

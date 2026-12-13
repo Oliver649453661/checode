@@ -1,12 +1,20 @@
-import { scopeThreadRef } from "@cheche/client-runtime/environment";
-import { EnvironmentId, ProviderDriverKind, ThreadId } from "@cheche/contracts";
+import { scopeProjectRef, scopeThreadRef } from "@cheche/client-runtime/environment";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+} from "@cheche/contracts";
+import { createModelSelection } from "@cheche/shared/model";
 import { expect, it } from "vite-plus/test";
 
-import { composerTargetKey, useComposerDraftStore } from "../../composerDraftStore";
+import { composerTargetKey, DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import {
   addPreparingComposerImages,
   cancelHeldComposerSend,
   cancelPreparingComposerImages,
+  captureComposerSendGuard,
   holdComposerSend,
   getPreparingComposerImages,
   joinPreparedImagesToDraft,
@@ -90,8 +98,10 @@ it("distinguishes draft edits from attachment progress while routing a send", ()
   const image = preparingImage("submitted");
   addPreparingComposerImages(target, [image]);
   const finishUnchangedSend = watchComposerSendEdits(draftTarget);
+  const uploadPending = captureComposerSendGuard(draftTarget);
   drafts.setPrompt(draftTarget, drafts.getComposerDraft(draftTarget)!.prompt);
   drafts.setFileUpload(draftTarget, "notes", environmentId, "uploaded-notes");
+  expect(uploadPending()).toBe(false);
   joinPreparedImagesToDraft(() =>
     drafts.addImages(draftTarget, [
       {
@@ -146,4 +156,48 @@ it("returns images set aside while preparing so they finish in the answer again"
   expect(getPreparingComposerImages(threadKey).map(({ id }) => id)).toEqual(["thread-own"]);
   // Unmarked, its compression joins the answer's draft rather than the thread's.
   expect(movedPreparingImageThread(restored)).toBeUndefined();
+});
+
+it("cancels a held draft send when its target machine, branch, workspace mode, or models change", async () => {
+  const envA = EnvironmentId.make("environment-held-a");
+  const envB = EnvironmentId.make("environment-held-b");
+  const projectA = scopeProjectRef(envA, ProjectId.make("project-a"));
+  const projectB = scopeProjectRef(envB, ProjectId.make("project-b"));
+  const draftId = DraftId.make("draft-held-routing");
+  const drafts = useComposerDraftStore.getState();
+  using _store = {
+    [Symbol.dispose]: () => {
+      cancelPreparingComposerImages(draftId);
+      drafts.clearDraftThread(draftId);
+    },
+  };
+
+  for (const mutate of [
+    () => drafts.setDraftThreadContext(draftId, { branch: "feature/next" }),
+    () => drafts.setDraftThreadContext(draftId, { envMode: "worktree" }),
+    () => drafts.setDraftThreadContext(draftId, { projectRef: projectB }),
+    () =>
+      drafts.setDraftThreadContext(draftId, {
+        multipleModelSelections: [
+          createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.4"),
+        ],
+      }),
+    () => drafts.clearDraftThread(draftId),
+  ]) {
+    drafts.setProjectDraftThreadId(projectA, draftId, {
+      threadId: ThreadId.make("thread-held-routing"),
+      branch: "main",
+      envMode: "local",
+    });
+    drafts.setPrompt(draftId, "check image");
+    addPreparingComposerImages(draftId, [preparingImage("pending")]);
+    const held = holdComposerSend(draftId);
+    const setupPending = captureComposerSendGuard(draftId);
+    expect(setupPending()).toBe(false);
+    mutate();
+    expect(setupPending()).toBe(true);
+    removePreparingComposerImages(draftId, new Set(["pending"]));
+    await expect(held).resolves.toEqual({ status: "cancelled" });
+    cancelPreparingComposerImages(draftId);
+  }
 });

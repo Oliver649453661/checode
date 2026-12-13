@@ -1,6 +1,7 @@
 import {
   CommandId,
   type EnvironmentId,
+  type MessageId,
   type ModelSelection,
   type ScopedThreadRef,
   type ThreadId,
@@ -30,6 +31,7 @@ import {
   type ComposerFileAttachment,
   type ComposerImageAttachment,
   type ComposerThreadTarget,
+  resolveLiveComposerDraftTarget,
   useComposerDraftStore,
   DraftId,
 } from "../../composerDraftStore";
@@ -48,8 +50,15 @@ import {
 } from "../ChatView.logic";
 import { readPreparedConnection } from "../../state/session";
 import { recallComposerMessage } from "./composerPromptHistory";
+import { composerDraftContentChanged } from "./composerSend.logic";
 import { fileContextReference, imageContextReference } from "../../lib/composerContextRecords";
 import { formatInlineContextReference } from "../../lib/composerContextReferences";
+
+interface PendingSendRetryReceipt {
+  readonly fingerprint: string;
+  readonly commandId: CommandId;
+  readonly messageId: MessageId;
+}
 
 // A send in flight survives ChatView remounting while the user navigates.
 const draftSendStateByRouteKey = new Map<
@@ -57,15 +66,43 @@ const draftSendStateByRouteKey = new Map<
   {
     readonly sendInFlight: { current: boolean };
     readonly uncertainSubmissions: { current: Map<string, ThreadId> };
+    readonly pendingRetry: { current: PendingSendRetryReceipt | null };
   }
 >();
 export function draftSendState(routeKey: string) {
   let state = draftSendStateByRouteKey.get(routeKey);
   if (!state) {
-    state = { sendInFlight: { current: false }, uncertainSubmissions: { current: new Map() } };
+    state = {
+      sendInFlight: { current: false },
+      uncertainSubmissions: { current: new Map() },
+      pendingRetry: { current: null },
+    };
     draftSendStateByRouteKey.set(routeKey, state);
   }
   return state;
+}
+
+/** Reusing an id is safe only for the untouched draft restored after a lost reply. */
+export function rememberRestoredSend(
+  target: ComposerThreadTarget,
+  pending: { current: PendingSendRetryReceipt | null },
+  receipt: PendingSendRetryReceipt,
+) {
+  const restored = useComposerDraftStore.getState().getComposerDraft(target);
+  if (!restored) return;
+  pending.current = receipt;
+  const stop = useComposerDraftStore.subscribe((state, previous) => {
+    if (state.draftsByThreadKey === previous.draftsByThreadKey) return;
+    const live = resolveLiveComposerDraftTarget(target);
+    if (
+      pending.current === receipt &&
+      live &&
+      !composerDraftContentChanged(restored, state.getComposerDraft(live))
+    )
+      return;
+    if (pending.current === receipt) pending.current = null;
+    stop();
+  });
 }
 
 /**

@@ -168,6 +168,10 @@ If you stop the agent or the server restarts, queued messages pause in order. Cl
 
 If the queue pauses, check the reason beside it. Resolve a missing worktree or unavailable provider before resuming. While using a Chinese input method, press `Esc` to cancel composition first. Close the current menu or search before using `Esc` to stop a turn.
 
+If the connection drops while sending on web or desktop, check the thread for your message. Retry the restored draft unchanged in the same window so the server can recognize a repeat. Editing or clearing the draft starts a new message. Reloading the window clears the retry information.
+
+If you already started typing another draft, CheCode keeps the newer text. Use **Copy message** in the failure notice and paste into the composer to recover text and attachments, including an image sent on its own. If delivery is uncertain, check the thread before sending a copy. When a new thread opens and both the original draft and the thread have unsent follow-ups, look for the original follow-up as a separate draft in the sidebar.
+
 ## Commands and skills
 
 Type `/` for commands or `$` for skills from the selected environment and provider.

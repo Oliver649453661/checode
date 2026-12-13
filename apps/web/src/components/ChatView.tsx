@@ -666,12 +666,14 @@ export default function ChatView(props: ChatViewProps) {
           lastVisitedAt: fallbackLastVisitedAt,
         });
   const promptRef = useRef("");
+  const currentComposerSurfaceKeyRef = useRef<string | null>(null);
   const localComposerRef = useRef<ChatComposerHandle | null>(null);
   const composerRef = useComposerHandleContext() ?? localComposerRef;
   const queuedRunEdit = useQueuedRunEdit({
     environmentId,
     routeThreadRef,
     currentRouteThreadKeyRef,
+    currentComposerSurfaceKeyRef,
     threadDraftTarget: baseComposerDraftTarget,
     activeThreadId: serverThread !== null || draftThread !== null ? threadId : null,
     serverProjection,
@@ -1709,6 +1711,15 @@ export default function ChatView(props: ChatViewProps) {
     composerRef,
     setThreadError,
   });
+  const currentComposerSurfaceKey =
+    activePendingUserInput !== null ? null : composerTargetKey(composerDraftTarget);
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- tracks which draft target the mounted composer owns so background sends never clobber queued edits or open questions
+  useLayoutEffect(() => {
+    currentComposerSurfaceKeyRef.current = currentComposerSurfaceKey;
+    return () => {
+      currentComposerSurfaceKeyRef.current = null;
+    };
+  }, [currentComposerSurfaceKey]);
   const [heldApprovalRequestIds, setHeldApprovalRequestIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -3478,6 +3489,7 @@ export default function ChatView(props: ChatViewProps) {
     workspaceMissing: missingWorkspace !== null,
     routeThreadKey,
     currentRouteThreadKeyRef,
+    currentComposerSurfaceKeyRef,
     draftId,
     draftThread,
     activeThread,

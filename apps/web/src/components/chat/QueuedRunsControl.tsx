@@ -1,4 +1,4 @@
-import { scopeThreadRef } from "@cheche/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@cheche/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -140,17 +140,22 @@ export function QueuedRunsControl({
   const steerShortcutKeyParts = props.steerShortcut
     ? formatShortcutKeyParts(props.steerShortcut)
     : null;
-  const projection = useQuietThreadProjection(
-    scopeThreadRef(props.environmentId, props.threadId),
-  )?.projection;
+  const threadRef = scopeThreadRef(props.environmentId, props.threadId);
+  const threadKey = scopedThreadKey(threadRef);
+  const projection = useQuietThreadProjection(threadRef)?.projection;
   const promote = useAtomCommand(threadEnvironment.promoteQueuedRun);
   const resume = useAtomCommand(threadEnvironment.resumeThreadQueue);
   const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun);
   const reorder = useAtomCommand(threadEnvironment.reorderQueuedRun);
-  const [showAll, setShowAll] = useState(false);
+  const [expandedThreadKey, setExpandedThreadKey] = useState<string | null>(null);
+  const showAll = expandedThreadKey === threadKey;
   const queueListId = useId();
-  const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
-  const steerInFlightRef = useRef(false);
+  // QueuedRunsControl stays mounted across thread switches, so busy state is scoped per thread.
+  const [busyRunByThreadKey, setBusyRunByThreadKey] = useState<
+    Readonly<Record<string, RunId | undefined>>
+  >({});
+  const busyRunId = busyRunByThreadKey[threadKey] ?? null;
+  const inFlightThreadKeysRef = useRef(new Set<string>());
   const workflow = projection ? deriveThreadQueueWorkflowState(projection, messages) : null;
   const queued = workflow?.queuedRuns ?? [];
   const queuedImageAttachmentResources = queuedImageResources(queued);
@@ -220,26 +225,43 @@ export function QueuedRunsControl({
     })),
   ];
 
+  const runQueueAction = async <T,>(runId: RunId, action: () => Promise<T>) => {
+    if (inFlightThreadKeysRef.current.has(threadKey)) return;
+    inFlightThreadKeysRef.current.add(threadKey);
+    setBusyRunByThreadKey((current) => ({ ...current, [threadKey]: runId }));
+    return Promise.resolve()
+      .then(action)
+      .finally(() => {
+        inFlightThreadKeysRef.current.delete(threadKey);
+        setBusyRunByThreadKey((current) => {
+          const rest = { ...current };
+          delete rest[threadKey];
+          return rest;
+        });
+      });
+  };
+
   const sendQueuedMessage = async (queuedRunId: RunId) => {
-    const freshContext = queued.some(
-      ({ run }) => run.id === queuedRunId && run.freshContext === true,
-    );
-    if (!canSendRun(freshContext) || steerInFlightRef.current) return;
-    steerInFlightRef.current = true;
-    setBusyRunId(queuedRunId);
-    const result = workflow?.canSendNow
-      ? await resume({
-          environmentId: props.environmentId,
-          input: { threadId: props.threadId, runId: queuedRunId },
-        })
-      : activeRun !== null
-        ? await promote({
+    const queuedRun = queued.find(({ run }) => run.id === queuedRunId);
+    if (
+      !queuedRun ||
+      !canSendRun(queuedRun.run.freshContext === true, queuedRun.stopBlocksPromotion)
+    ) {
+      return;
+    }
+    const result = await runQueueAction(queuedRunId, () =>
+      workflow?.canSendNow
+        ? resume({
             environmentId: props.environmentId,
-            input: { threadId: props.threadId, queuedRunId, targetRunId: activeRun.id },
+            input: { threadId: props.threadId, runId: queuedRunId },
           })
-        : null;
-    steerInFlightRef.current = false;
-    setBusyRunId(null);
+        : activeRun !== null
+          ? promote({
+              environmentId: props.environmentId,
+              input: { threadId: props.threadId, queuedRunId, targetRunId: activeRun.id },
+            })
+          : Promise.resolve(null),
+    );
     if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
       toastManager.add({
@@ -281,7 +303,7 @@ export function QueuedRunsControl({
         return false;
       }
       if (!repeat) {
-        setShowAll(true);
+        setExpandedThreadKey(threadKey);
         props.onEditQueuedRun({
           runId: latest.run.id,
           messageId: latest.run.userMessageId,
@@ -296,26 +318,26 @@ export function QueuedRunsControl({
   if (items.length === 0) return null;
 
   const remove = async (runId: RunId) => {
-    setBusyRunId(runId);
-    await cancel({
-      environmentId: props.environmentId,
-      input: { threadId: props.threadId, runId },
-    });
-    setBusyRunId(null);
+    await runQueueAction(runId, () =>
+      cancel({
+        environmentId: props.environmentId,
+        input: { threadId: props.threadId, runId },
+      }),
+    );
   };
 
   const collapsible = items.length > QUEUE_VISIBLE_ROWS;
   const visibleItems = collapsible && !showAll ? items.slice(0, QUEUE_VISIBLE_ROWS - 1) : items;
 
   const move = async (runId: RunId, beforeRunId: RunId | null, expand: boolean) => {
-    if (expand) setShowAll(true);
-    setBusyRunId(runId);
-    const result = await reorder({
-      environmentId: props.environmentId,
-      input: { threadId: props.threadId, runId, beforeRunId },
-    });
-    setBusyRunId(null);
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+    if (expand) setExpandedThreadKey(threadKey);
+    const result = await runQueueAction(runId, () =>
+      reorder({
+        environmentId: props.environmentId,
+        input: { threadId: props.threadId, runId, beforeRunId },
+      }),
+    );
+    if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       toastManager.add({
         type: "error",
         title:
@@ -559,7 +581,7 @@ export function QueuedRunsControl({
             aria-controls={queueListId}
             // Keep the composer focused; keyboard activation still works.
             onPointerDown={(event) => event.preventDefault()}
-            onClick={() => setShowAll((value) => !value)}
+            onClick={() => setExpandedThreadKey((key) => (key === threadKey ? null : threadKey))}
           >
             {showAll
               ? gt`Show fewer`

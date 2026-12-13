@@ -7,7 +7,7 @@ import {
   type RuntimeMode,
   type ScopedThreadRef,
 } from "@cheche/contracts";
-import { scopeThreadRef } from "@cheche/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@cheche/client-runtime/environment";
 import type { StartThreadTurnInput } from "@cheche/client-runtime/operations";
 import {
   type AtomCommandResult,
@@ -53,7 +53,8 @@ export function useSideChat(input: {
   };
   readonly onError: (message: string) => void;
 }) {
-  const pendingRef = useRef(false);
+  // ChatView stays mounted across thread switches, so gate side-chat launches per source thread.
+  const pendingThreadKeysRef = useRef(new Set<string>());
   const forkSideChat = useAtomCommand(threadEnvironment.forkSideChat, { reportFailure: false });
   const deleteThread = useAtomCommand(threadEnvironment.delete, { reportFailure: false });
   const setThreadRuntimeMode = useOrchestrationCommand(threadEnvironment.setRuntimeMode, {
@@ -73,10 +74,14 @@ export function useSideChat(input: {
   const start = async (
     threadRef: ScopedThreadRef,
     content: SideChatStart,
+    settings: {
+      readonly runtimeMode: RuntimeMode;
+      readonly modelSelection: ModelSelection | undefined;
+    },
     reuseUnconfirmed = true,
   ): Promise<boolean> => {
     const { message, draft } = content;
-    const { runtimeMode, modelSelection } = input.readSettings();
+    const { runtimeMode, modelSelection } = settings;
     const reused = reuseUnconfirmed
       ? unconfirmedForks.readReusable(threadRef, (targetThreadId) =>
           readThreadShell(scopeThreadRef(threadRef.environmentId, targetThreadId)),
@@ -116,7 +121,7 @@ export function useSideChat(input: {
     if (!(await waitForThreadShell(targetRef))) {
       discard();
       // The resent fork's side chat was deleted since; start a new one instead.
-      if (reused !== null) return start(threadRef, content, false);
+      if (reused !== null) return start(threadRef, content, settings, false);
       input.onError(m(msg("The side chat was created, but it did not reach this client.")));
       return false;
     }
@@ -127,7 +132,8 @@ export function useSideChat(input: {
       return false;
     }
     // A reused side chat not yet loaded at the retry may turn out to have its own run.
-    if (reused !== null && sideChatHasStarted(sideChat)) return start(threadRef, content, false);
+    if (reused !== null && sideChatHasStarted(sideChat))
+      return start(threadRef, content, settings, false);
     if (runtimeMode !== sideChat.runtimeMode) {
       const mode = await setThreadRuntimeMode({
         environmentId: threadRef.environmentId,
@@ -172,10 +178,13 @@ export function useSideChat(input: {
   };
   const begin = async (content: SideChatStart) => {
     const { threadRef } = input;
-    if (!threadRef || pendingRef.current) return false;
-    pendingRef.current = true;
-    return start(threadRef, content).finally(() => {
-      pendingRef.current = false;
+    if (!threadRef) return false;
+    const threadKey = scopedThreadKey(threadRef);
+    if (pendingThreadKeysRef.current.has(threadKey)) return false;
+    const settings = input.readSettings();
+    pendingThreadKeysRef.current.add(threadKey);
+    return start(threadRef, content, settings).finally(() => {
+      pendingThreadKeysRef.current.delete(threadKey);
     });
   };
   return {

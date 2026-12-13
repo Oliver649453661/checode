@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
   workflow: null as unknown,
   commandResult: undefined as unknown,
   commandCalls: 0,
+  commandHandler: null as ((value: unknown) => Promise<unknown>) | null,
 }));
 
 vi.mock(import("@cheche/client-runtime/state/thread-workflows"), async (importOriginal) => ({
@@ -62,9 +63,9 @@ vi.mock(import("../../state/threads"), async (importOriginal) => {
 
 vi.mock(import("../../state/use-atom-command"), async (importOriginal) => ({
   ...(await importOriginal()),
-  useAtomCommand: (() => async () => {
+  useAtomCommand: (() => async (value: unknown) => {
     state.commandCalls += 1;
-    return state.commandResult;
+    return state.commandHandler ? state.commandHandler(value) : state.commandResult;
   }) as never,
 }));
 
@@ -85,6 +86,7 @@ function setup() {
   state.workflow = null;
   state.commandResult = undefined;
   state.commandCalls = 0;
+  state.commandHandler = null;
 }
 
 const baseProps = {
@@ -224,4 +226,59 @@ it("shows a queued code fragment with its first line's indentation", async () =>
   const bubble = page.getByText("retries: 3", { exact: false });
   await expect.element(bubble).toBeVisible();
   expect(bubble.element().textContent).toBe(fragment);
+});
+
+it("keeps queue actions independent across unkeyed thread switches while a send is in flight", async () => {
+  setup();
+  const threadARun = RunId.make("run:thread-a");
+  const threadBRun = RunId.make("run:thread-b");
+  const workflowFor = (runId: RunId, text: string) => ({
+    activeRun: { id: "run:active" },
+    canPromoteToSteer: true,
+    queuedRuns: [
+      {
+        run: { id: runId, userMessageId: `message:${runId}` },
+        text,
+        attachments: [],
+        stopBlocksPromotion: false,
+      },
+    ],
+  });
+  const threadADone = Promise.withResolvers<undefined>();
+  const threadBDone = Promise.withResolvers<undefined>();
+  const calls: unknown[] = [];
+  state.commandHandler = (value) => {
+    calls.push(value);
+    return calls.length === 1 ? threadADone.promise : threadBDone.promise;
+  };
+  state.workflow = workflowFor(threadARun, "Queued on A");
+  const ref = createRef<QueuedRunsControlHandle>();
+  await using screen = await renderQueue({ ref, threadId: "thread:a" as never });
+
+  // Start sending Thread A's queued message (stays in flight across reconnect/slow RPC).
+  await page.getByRole("button", { name: /Send now/ }).click();
+  await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+  // Switch the unkeyed control to Thread B: Thread B's controls must be usable immediately.
+  state.workflow = workflowFor(threadBRun, "Queued on B");
+  await screen.rerender(
+    <QueuedRunsControl {...baseProps} ref={ref} threadId={"thread:b" as never} />,
+  );
+  const sendNowB = page.getByRole("button", { name: /Send now/ });
+  await expect.element(sendNowB).toBeEnabled();
+  await sendNowB.click();
+  await vi.waitFor(() => expect(calls).toHaveLength(2));
+
+  // Thread A finishing must not unlock Thread B while Thread B's own send is still in flight.
+  await act(async () => {
+    threadADone.resolve(undefined);
+    await Promise.resolve();
+  });
+  await expect.element(sendNowB).toBeDisabled();
+
+  await act(async () => {
+    threadBDone.resolve(undefined);
+    await Promise.resolve();
+  });
+  await expect.element(sendNowB).toBeEnabled();
 });

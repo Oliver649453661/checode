@@ -70,8 +70,10 @@ import {
   composerTargetKey,
   beginBackgroundDraftSubmissionByRef,
   clearBackgroundDraftSubmissionByRef,
+  finalizePromotedDraftThreadByRef,
   markPromotedDraftThreadByRef,
   resolveDraftPromotionNavigationTarget,
+  resolveLiveComposerDraftTarget,
   restoreFailedDraftThread,
   subscribeDraftThreadPromotion,
   type ComposerFileAttachment,
@@ -1262,6 +1264,63 @@ describe("composerDraftStore draft promotion", () => {
     await waitForDraftHeroTransition();
     expect(useComposerDraftStore.getState().getDraftSession(draftId)?.threadId).toBe(
       "retry-thread",
+    );
+  });
+
+  it("keeps a follow-up draft already on the destination thread when finalizing a cleared promoted draft", () => {
+    const store = useComposerDraftStore.getState();
+    // Destination already holds a draft (e.g. typed in the server thread before this tab finalized).
+    store.setPrompt(threadRef, "follow-up already on server thread");
+    store.setProjectDraftThreadId(projectRef, draftId, { threadId });
+    store.setModelSelection(draftId, createModelSelection(CODEX_INSTANCE, "gpt-5.4"), {
+      explicit: true,
+    });
+    store.setPrompt(draftId, "first prompt");
+    store.clearComposerContent(draftId);
+
+    finalizePromotedDraftThreadByRef(threadRef);
+
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.prompt).toBe(
+      "follow-up already on server thread",
+    );
+  });
+
+  it("clears the promoted redirect when restoring a draft whose send failed after finalization", () => {
+    const store = useComposerDraftStore.getState();
+    store.setProjectDraftThreadId(projectRef, draftId, { threadId });
+    const sent = useComposerDraftStore.getState().getDraftSession(draftId)!;
+    markPromotedDraftThreadByRef(threadRef);
+    finalizePromotedDraftThreadByRef(threadRef);
+    expect(useComposerDraftStore.getState().getPromotedDraftRedirect(draftId)).toEqual(threadRef);
+
+    restoreFailedDraftThread(draftId, sent, ThreadId.make("retry-thread"));
+
+    expect(useComposerDraftStore.getState().getPromotedDraftRedirect(draftId)).toBeNull();
+    expect(resolveLiveComposerDraftTarget(draftId)).toBe(draftId);
+  });
+
+  it("preserves both follow-ups as separate drafts if the destination already has text", () => {
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "window two");
+    store.setProjectDraftThreadId(projectRef, draftId, { threadId });
+    store.setPrompt(draftId, "window one");
+    store.addImage(draftId, makeImage({ id: "pending-image", previewUrl: "blob:retained" }));
+    finalizePromotedDraftThreadByRef(threadRef);
+
+    const state = useComposerDraftStore.getState();
+    expect(state.getPromotedDraftRedirect(draftId)).toEqual(threadRef);
+    expect(state.getComposerDraft(threadRef)?.prompt).toBe("window two");
+    const remaining = Object.entries(state.draftThreadsByThreadKey);
+    expect(remaining).toHaveLength(1);
+    const [key, session] = remaining[0]!;
+    expect(session.threadId).not.toBe(threadId);
+    expect(session.promotedTo).toBeNull();
+    expect(state.draftsByThreadKey[key]).toMatchObject({
+      prompt: "window one",
+      images: [{ id: "pending-image", previewUrl: "blob:retained" }],
+    });
+    expect(partializeComposerDraftStoreState(state).draftsByThreadKey[key]?.prompt).toBe(
+      "window one",
     );
   });
 });

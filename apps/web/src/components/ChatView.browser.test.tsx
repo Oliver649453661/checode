@@ -2,9 +2,19 @@ import { useRightPanelStore } from "~/rightPanelStore";
 import { openThreadPopout, threadPopoutWindow } from "~/threadPopoutStore";
 import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef, scopeThreadRef } from "@cheche/client-runtime/environment";
-import { ORCHESTRATION_V2_WS_METHODS, RunId, ThreadId, WS_METHODS } from "@cheche/contracts";
+import { EnvironmentRpcUnavailableError } from "@cheche/client-runtime/rpc";
+import {
+  MessageId,
+  ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2DispatchCommandError,
+  RunId,
+  ThreadId,
+  WS_METHODS,
+  type OrchestrationV2Command,
+} from "@cheche/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@cheche/contracts/settings";
 import type * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
@@ -161,7 +171,7 @@ it("a new draft does not load its reserved thread before the server lists it", a
 });
 
 it.each(["image only", "text with an image"] as const)(
-  "a failed first send (%s) keeps the new draft and lets the user copy any failed message text",
+  "a failed first send (%s) keeps the new draft and lets the user recover the attachment",
   async (kind) => {
     using _environment = installChatEnvironment([]);
     __setClientSettingsForTests({
@@ -212,12 +222,6 @@ it.each(["image only", "text with an image"] as const)(
 
     await expect.element(page.getByText("Message not sent")).toBeVisible();
     await expect.element(editor).toHaveTextContent("next draft");
-    if (kind === "image only") {
-      // With no text there is nothing to copy.
-      expect(page.getByText("Copy message", { exact: true }).query()).toBeNull();
-      return;
-    }
-
     const copied = new DataTransfer();
     using _copyText = vi
       .spyOn(navigator.clipboard, "writeText")
@@ -234,7 +238,9 @@ it.each(["image only", "text with an image"] as const)(
       }
     });
     await page.getByRole("button", { name: "Copy message", exact: true }).click();
-    await vi.waitFor(() => expect(copied.getData("text/plain")).toContain("Describe this"));
+    await vi.waitFor(() => expect(copied.getData("text/html")).not.toBe(""));
+    if (kind === "text with an image")
+      expect(copied.getData("text/plain")).toContain("Describe this");
     await editor.click();
     await act(() =>
       editor
@@ -243,7 +249,9 @@ it.each(["image only", "text with an image"] as const)(
           new ClipboardEvent("paste", { clipboardData: copied, bubbles: true, cancelable: true }),
         ),
     );
-    expect(editor.element().textContent).toContain("Describe this");
+    expect(editor.element().textContent).toContain("next draft");
+    if (kind === "text with an image")
+      expect(editor.element().textContent).toContain("Describe this");
     await vi.waitFor(() =>
       expect(page.getByRole("img", { name: "shot.png" }).elements()).toHaveLength(1),
     );
@@ -967,4 +975,387 @@ it("a delegated thread names its source by the environment's current name in bot
   await expect
     .element(page.getByText(/^From /), { timeout: 5_000 })
     .toHaveTextContent("From Render scenarios");
+});
+
+it("handles lost-reply send failures without restoring acknowledged messages or duplicating retries", async () => {
+  const thread = threadWithHistory("lost-reply-send", 1);
+  using _environment = installChatEnvironment([thread], { acceptCommands: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const dispatches: Array<Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>> =
+    [];
+  let mode: "ack-then-fail" | "fail-unknown" | "fail-rejected" | "succeed" = "ack-then-fail";
+  let releaseAckFail = () => {};
+  const ackFailGate = new Promise<void>((resolve) => {
+    releaseAckFail = resolve;
+  });
+  using _rpc = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+    (command: OrchestrationV2Command) => {
+      if (command.type !== "message.dispatch") return Effect.succeed({ sequence: 1 });
+      dispatches.push(command);
+      if (mode === "ack-then-fail") {
+        return Effect.promise(() => ackFailGate).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new EnvironmentRpcUnavailableError({
+                environmentId: ENVIRONMENT_ID,
+                message: "Timed out waiting for confirmation.",
+              }),
+            ),
+          ),
+        );
+      }
+      if (mode === "fail-unknown") {
+        return Effect.fail(
+          new EnvironmentRpcUnavailableError({
+            environmentId: ENVIRONMENT_ID,
+            message: "Connection lost before reply.",
+          }),
+        );
+      }
+      if (mode === "fail-rejected") {
+        return Effect.fail(
+          new OrchestrationV2DispatchCommandError({
+            commandId: command.commandId,
+            commandType: command.type,
+            message: "Server rejected command.",
+          }),
+        );
+      }
+      return Effect.succeed({ sequence: dispatches.length });
+    },
+  );
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+
+  const editor = await visibleComposer();
+  await userEvent.click(editor);
+  await insertText("Already landed");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(dispatches).toHaveLength(1));
+
+  // Server persisted the message before the RPC confirmation timed out.
+  const messageAt = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+  const acknowledge = async (messageId: MessageId, text: string) => {
+    await emitThreadEvent(thread.id, {
+      type: "message.updated",
+      payload: {
+        id: messageId,
+        threadId: thread.id,
+        runId: null,
+        nodeId: null,
+        role: "user",
+        text,
+        attachments: [],
+        streaming: false,
+        createdBy: "user",
+        creationSource: "web",
+        createdAt: messageAt,
+        updatedAt: messageAt,
+      },
+    });
+    await vi.waitFor(() =>
+      expect(
+        appAtomRegistry
+          .get(environmentThreadDetails.quietThreadAtom(scopeThreadRef(ENVIRONMENT_ID, thread.id)))
+          ?.projection.messages.some((message) => message.id === messageId),
+      ).toBe(true),
+    );
+  };
+  await acknowledge(dispatches[0]!.messageId, "Already landed");
+  releaseAckFail();
+  await expect.element(editor).toHaveTextContent("");
+  expect(page.getByText("Timed out waiting for confirmation.").query()).toBeNull();
+
+  // Unknown-outcome failure before acknowledgement restores the draft and reuses commandId/messageId on retry.
+  mode = "fail-unknown";
+  await userEvent.click(editor);
+  await insertText("Retry safely");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("Connection lost before reply.")).toBeVisible();
+  await expect.element(editor).toHaveTextContent("Retry safely");
+
+  // A live run changes Enter from starting to steering/queueing. It is still the same retry.
+  const runningId = RunId.make("run:live-before-retry");
+  await emitThreadEvent(thread.id, {
+    type: "run.updated",
+    payload: {
+      ...thread.runs[0]!,
+      id: runningId,
+      ordinal: 2,
+      status: "running",
+      userMessageId: MessageId.make("message:another-turn"),
+      completedAt: null,
+    },
+  });
+  await vi.waitFor(() =>
+    expect(
+      appAtomRegistry
+        .get(environmentThreadDetails.quietThreadAtom(scopeThreadRef(ENVIRONMENT_ID, thread.id)))
+        ?.projection.runs.find((run) => run.id === runningId)?.status,
+    ).toBe("running"),
+  );
+  mode = "succeed";
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(dispatches).toHaveLength(3));
+  expect(dispatches[2]!.deliveryIntent).not.toBe(dispatches[1]!.deliveryIntent);
+  expect(dispatches[2]!.commandId).toBe(dispatches[1]!.commandId);
+  expect(dispatches[2]!.messageId).toBe(dispatches[1]!.messageId);
+
+  // A deterministic server rejection must allocate fresh ids on retry instead of replaying a rejected receipt.
+  mode = "fail-rejected";
+  await userEvent.click(editor);
+  await insertText("Retry after reject");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("Server rejected command.")).toBeVisible();
+  await expect.element(editor).toHaveTextContent("Retry after reject");
+
+  mode = "succeed";
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(dispatches).toHaveLength(5));
+  expect(dispatches[4]!.commandId).not.toBe(dispatches[3]!.commandId);
+  expect(dispatches[4]!.messageId).not.toBe(dispatches[3]!.messageId);
+
+  // Clearing a recovered draft makes identical text a new send, even after an uncertain reply.
+  mode = "fail-unknown";
+  await userEvent.click(editor);
+  await insertText("continue");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("Connection lost before reply.")).toBeVisible();
+  await expect.element(editor).toHaveTextContent("continue");
+  await userEvent.click(editor);
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}{Backspace}");
+  await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
+  mode = "succeed";
+  await insertText("continue");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(dispatches).toHaveLength(7));
+  expect(dispatches[6]!.commandId).not.toBe(dispatches[5]!.commandId);
+  expect(dispatches[6]!.messageId).not.toBe(dispatches[5]!.messageId);
+
+  mode = "fail-unknown";
+  await userEvent.click(editor);
+  await insertText("/clear");
+  await userEvent.keyboard("{Enter}");
+  const freshBanner = page.getByText("Your next message starts a fresh session");
+  await expect.element(freshBanner).toBeVisible();
+  await insertText("Late receipt");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("Connection lost before reply.")).toBeVisible();
+  await expect.element(editor).toHaveTextContent("Late receipt");
+  await acknowledge(dispatches[7]!.messageId, "Late receipt");
+  mode = "succeed";
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(editor.element().textContent).toBe(""));
+  await expect.element(page.getByText("Connection lost before reply.")).not.toBeInTheDocument();
+  expect(dispatches).toHaveLength(8);
+  expect(dispatches[7]!.freshContext).toBe(true);
+  await expect.element(freshBanner).not.toBeInTheDocument();
+  await insertText("Keep the fresh conversation");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(dispatches).toHaveLength(9));
+  expect(dispatches[8]!.freshContext).not.toBe(true);
+});
+
+it("keeps the original receipt when an attachment check fails before a retry reaches the server", async () => {
+  const thread = threadWithHistory("retry-upload", 1);
+  using _environment = installChatEnvironment([thread], { acceptCommands: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  using _uploads = acceptAttachmentUploads();
+  const dispatches: Array<Extract<OrchestrationV2Command, { type: "message.dispatch" }>> = [];
+  using _rpc = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+    (command: OrchestrationV2Command) => {
+      if (command.type !== "message.dispatch") return Effect.succeed({ sequence: 1 });
+      dispatches.push(command);
+      return dispatches.length === 1
+        ? Effect.fail(
+            new EnvironmentRpcUnavailableError({
+              environmentId: ENVIRONMENT_ID,
+              message: "Lost the image receipt.",
+            }),
+          )
+        : Effect.succeed({ sequence: 2 });
+    },
+  );
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const editor = await visibleComposer();
+  await userEvent.click(editor);
+  const clipboardData = new DataTransfer();
+  clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
+  editor
+    .element()
+    .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  const image = page.getByRole("img", { name: "shot.png" });
+  await expect.element(image).toBeVisible();
+  await insertText("Check the screenshot");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("Lost the image receipt.")).toBeVisible();
+  await expect.element(image).toBeVisible();
+  {
+    using _unavailable = answerRpc(WS_METHODS.assetsCreateUrl, () =>
+      Effect.fail(
+        new EnvironmentRpcUnavailableError({
+          environmentId: ENVIRONMENT_ID,
+          message: "Can't check this upload.",
+        }),
+      ),
+    );
+    await userEvent.click(editor);
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByText("Attachment 'shot.png' failed to upload.")).toBeVisible();
+    expect(dispatches).toHaveLength(1);
+  }
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(dispatches).toHaveLength(2));
+  expect(dispatches[1]!.commandId).toBe(dispatches[0]!.commandId);
+  expect(dispatches[1]!.messageId).toBe(dispatches[0]!.messageId);
+});
+
+it("keeps the preserved draft sendable after saving a matching queued edit and shields open queued edits from failed sends", async () => {
+  const base = threadWithHistory("queued-edit-refs", 1);
+  const activeRunId = RunId.make("queued-edit-active-run");
+  const queuedRunId = RunId.make("queued-edit-queued-run");
+  const queuedMessageId = MessageId.make("queued-edit-queued-msg");
+  const activeRun = {
+    ...base.runs[0]!,
+    id: activeRunId,
+    ordinal: 2,
+    userMessageId: MessageId.make("queued-edit-active-msg"),
+    status: "running" as const,
+    completedAt: null,
+  };
+  const queuedRun = {
+    ...base.runs[0]!,
+    id: queuedRunId,
+    ordinal: 3,
+    userMessageId: queuedMessageId,
+    status: "queued" as const,
+    startedAt: null,
+    completedAt: null,
+  };
+  const userItemTemplate = base.items.find((item) => item.type === "user_message")!;
+  const thread = {
+    ...base,
+    runs: [...base.runs, activeRun, queuedRun],
+    items: [
+      ...base.items,
+      {
+        ...userItemTemplate,
+        id: "queued-edit-queued-msg" as never,
+        runId: queuedRunId,
+        ordinal: 2,
+        type: "user_message" as const,
+        messageId: queuedMessageId,
+        text: "run tests",
+        attachments: [],
+        inputIntent: "queued_turn" as const,
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+      },
+    ],
+  };
+  using _environment = installChatEnvironment([thread], {
+    acceptCommands: true,
+    holdCommand: (command) => command.type === "message.dispatch",
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const queuedAt = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+  await emitThreadEvent(thread.id, {
+    type: "message.updated",
+    payload: {
+      id: queuedMessageId,
+      threadId: thread.id,
+      runId: queuedRunId,
+      nodeId: null,
+      role: "user",
+      text: "run tests",
+      attachments: [],
+      streaming: false,
+      createdBy: "user",
+      creationSource: "web",
+      createdAt: queuedAt,
+      updatedAt: queuedAt,
+    },
+  });
+  await expect.element(page.getByRole("button", { name: "Edit queued message" })).toBeVisible();
+
+  const editor = await visibleComposer();
+  // Preserved thread draft happens to match the queued message text.
+  await userEvent.click(editor);
+  await insertText("run tests");
+  await expect.element(editor).toHaveTextContent("run tests");
+
+  await page.getByRole("button", { name: "Edit queued message" }).click();
+  await expect.element(page.getByText("Editing in the composer")).toBeVisible();
+  await expect.element(editor).toHaveTextContent("run tests");
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("Editing in the composer")).not.toBeInTheDocument();
+  await expect.element(editor).toHaveTextContent("run tests");
+
+  // Wait for focusComposerSoon, then press Enter directly without clicking to move the caret.
+  await vi.waitFor(() => expect(document.activeElement).toBe(editor.element()));
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({ type: "message.dispatch", text: "run tests" }),
+    ),
+  );
+  await rejectPendingCommand("First send rejected");
+  await expect.element(editor).toHaveTextContent("run tests");
+
+  // Replace the draft, send it, and open the queued edit while that send is still in flight.
+  await userEvent.click(editor);
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}");
+  await insertText("second follow up");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({ type: "message.dispatch", text: "second follow up" }),
+    ),
+  );
+  await page.getByRole("button", { name: "Edit queued message" }).click();
+  await expect.element(page.getByText("Editing in the composer")).toBeVisible();
+  await expect.element(editor).toHaveTextContent("run tests");
+
+  // Rejecting the background send must not overwrite the open queued edit's promptRef.
+  await rejectPendingCommand("Background send rejected");
+  await expect.element(page.getByText("Background send rejected")).toBeVisible();
+
+  await vi.waitFor(() => expect(document.activeElement).toBe(editor.element()));
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => {
+    const edits = dispatchedCommands().filter((command) => command.type === "queued-run.edit");
+    expect(edits).toHaveLength(2);
+    expect(edits[1]).toEqual(expect.objectContaining({ text: "run tests" }));
+  });
 });

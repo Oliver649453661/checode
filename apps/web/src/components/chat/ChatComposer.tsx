@@ -1661,11 +1661,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onRestoreQueuedAttachment: onRestoreEditingQueuedAttachment,
   });
 
-  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- keeps the shared prompt ref in step with the committed draft prompt for imperative handlers
-  useEffect(() => {
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- keeps the shared prompt ref in step with the committed draft prompt before paint
+  useLayoutEffect(() => {
     if (isLiteralPendingAnswer) return;
     promptRef.current = prompt;
-  }, [isLiteralPendingAnswer, prompt, promptRef]);
+  }, [composerDraftTargetKey, isLiteralPendingAnswer, prompt, promptRef]);
   if (!activePendingProgress) {
     const boundedCursor = promptCursorClamper.clamp(prompt, composerCursor);
     if (boundedCursor !== composerCursor) setComposerCursor(boundedCursor);
@@ -1701,18 +1701,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     setProviderInputSubmissionError(null);
   }
 
-  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- keeps the shared images ref in step with committed draft images for async handlers
-  useEffect(() => {
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- keeps the shared images ref in step with committed draft images before paint
+  useLayoutEffect(() => {
     composerImagesRef.current = composerImages;
   }, [composerImages, composerImagesRef]);
 
-  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- keeps the shared files ref in step with committed draft files for async handlers
-  useEffect(() => {
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- keeps the shared files ref in step with committed draft files before paint
+  useLayoutEffect(() => {
     composerFilesRef.current = composerFiles;
   }, [composerFiles, composerFilesRef]);
 
-  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- keeps the shared terminal contexts ref in step with committed draft contexts for async handlers
-  useEffect(() => {
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- keeps the shared terminal contexts ref in step with committed draft contexts before paint
+  useLayoutEffect(() => {
     composerTerminalContextsRef.current = composerTerminalContexts;
   }, [composerTerminalContexts, composerTerminalContextsRef]);
 

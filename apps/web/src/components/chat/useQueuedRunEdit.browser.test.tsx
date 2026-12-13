@@ -19,7 +19,11 @@ import {
 import { toastManager } from "../ui/toast";
 
 import { act, render } from "../../../test/render";
-import { useComposerDraftStore, useComposerThreadDraft } from "../../composerDraftStore";
+import {
+  composerTargetKey,
+  useComposerDraftStore,
+  useComposerThreadDraft,
+} from "../../composerDraftStore";
 import { formatInlineContextReference } from "../../lib/composerContextReferences";
 import { threadContextReference } from "../../lib/composerContextRecords";
 import { deriveComposerSendState } from "../ChatView.logic";
@@ -134,6 +138,7 @@ function setRuns(ref: ScopedThreadRef, status: string) {
 }
 
 interface ComposerRefs {
+  readonly answering?: boolean;
   readonly promptRef: RefObject<string>;
   readonly composerRef: Parameters<typeof useQueuedRunEdit>[0]["composerRef"];
 }
@@ -147,6 +152,7 @@ function Harness(props: {
 }) {
   const threadKey = scopedThreadKey(props.threadRef);
   const currentRouteThreadKeyRef = useRef<string | null>(threadKey);
+  const currentComposerSurfaceKeyRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     currentRouteThreadKeyRef.current = threadKey;
     return () => {
@@ -157,6 +163,7 @@ function Harness(props: {
     environmentId: ENV,
     routeThreadRef: props.threadRef,
     currentRouteThreadKeyRef,
+    currentComposerSurfaceKeyRef,
     threadDraftTarget: props.threadRef,
     activeThreadId: props.threadRef.threadId,
     serverProjection: projection(
@@ -166,6 +173,10 @@ function Harness(props: {
     promptRef: props.composer?.promptRef ?? { current: "" },
     composerRef: props.composer?.composerRef ?? { current: null },
   });
+  const surfaceKey = props.composer?.answering ? null : composerTargetKey(result.draftTarget);
+  useLayoutEffect(() => {
+    currentComposerSurfaceKeyRef.current = surfaceKey;
+  }, [surfaceKey]);
   useImperativeHandle(props.hookRef, () => result);
   const draft = useComposerThreadDraft(result.draftTarget);
   const sendState = deriveComposerSendState({
@@ -260,60 +271,71 @@ const promptOf = (ref: ScopedThreadRef) =>
   useComposerDraftStore.getState().getComposerDraft(ref)?.prompt ?? "";
 
 describe("useQueuedRunEdit", () => {
-  it.each([{ navigation: "stays on thread", resets: true, focuses: true }])(
-    "finishes a successful queued edit when the user $navigation",
-    async (scenario) => {
-      const { hook } = setup();
-      const requested = Promise.withResolvers<void>();
-      const reply = Promise.withResolvers<{ readonly _tag: "Success" }>();
-      mocks.editQueuedRun.mockImplementation(() => {
-        requested.resolve();
-        return reply.promise;
-      });
-      const focusAtEnd = vi.fn();
-      const resetCursorState = vi.fn();
-      const composer: ComposerRefs = {
-        promptRef: { current: "changed" },
-        composerRef: { current: null },
-      };
-      await using screen = await render(view(THREAD_A, "queued", hook, [], composer));
-      const frames: FrameRequestCallback[] = [];
-      using _frame = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
-        frames.push(callback);
-        return 0;
-      });
-      await beginChangedEdit(hook);
-      await act(() => {
-        for (const frame of frames.splice(0)) frame(0);
-      });
-      composer.composerRef.current = {
-        focusAtEnd,
-        resetCursorState,
-      } as unknown as ChatComposerHandle;
+  it.each([
+    { navigation: "stays on thread", resets: true, focuses: true },
+    { navigation: "switches before the reply", resets: false, focuses: false },
+    { navigation: "switches before the frame", resets: true, focuses: false },
+    { navigation: "answers a question before the reply", resets: false, focuses: false },
+  ])("finishes a successful queued edit when the user $navigation", async (scenario) => {
+    const { hook } = setup();
+    const requested = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<{ readonly _tag: "Success" }>();
+    mocks.editQueuedRun.mockImplementation(() => {
+      requested.resolve();
+      return reply.promise;
+    });
+    const focusAtEnd = vi.fn();
+    const resetCursorState = vi.fn();
+    const composer: ComposerRefs = {
+      promptRef: { current: "changed" },
+      composerRef: { current: null },
+    };
+    await using screen = await render(view(THREAD_A, "queued", hook, [], composer));
+    const frames: FrameRequestCallback[] = [];
+    using _frame = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      frames.push(callback);
+      return 0;
+    });
+    await beginChangedEdit(hook);
+    await act(() => {
+      for (const frame of frames.splice(0)) frame(0);
+    });
+    composer.composerRef.current = {
+      focusAtEnd,
+      resetCursorState,
+    } as unknown as ChatComposerHandle;
 
-      const setThreadError = vi.fn();
-      const saved = requireHook(hook).saveEdit(savedContent("changed"), setThreadError);
-      await requested.promise;
-      const openOtherThread = async () => {
-        await screen.rerender(view(THREAD_B, "queued", hook, [], composer));
-        composer.promptRef.current = "other thread draft";
-      };
-      if (scenario.navigation === "switches before the reply") await openOtherThread();
-      reply.resolve({ _tag: "Success" });
-      await act(() => saved);
-      expect(setThreadError).toHaveBeenCalledExactlyOnceWith(THREAD_A.threadId, null);
-      expect(resetCursorState).toHaveBeenCalledTimes(Number(scenario.resets));
+    const setThreadError = vi.fn();
+    const saved = requireHook(hook).saveEdit(savedContent("changed"), setThreadError);
+    await requested.promise;
+    const openOtherThread = async () => {
+      await screen.rerender(view(THREAD_B, "queued", hook, [], composer));
+      composer.promptRef.current = "other thread draft";
+    };
+    if (scenario.navigation === "switches before the reply") await openOtherThread();
+    const answering = scenario.navigation === "answers a question before the reply";
+    if (answering) {
+      await screen.rerender(view(THREAD_A, "queued", hook, [], { ...composer, answering: true }));
+      composer.promptRef.current = "pending answer";
+    }
+    reply.resolve({ _tag: "Success" });
+    await act(() => saved);
+    expect(setThreadError).toHaveBeenCalledExactlyOnceWith(THREAD_A.threadId, null);
+    expect(resetCursorState).toHaveBeenCalledTimes(Number(scenario.resets));
 
-      if (scenario.navigation === "switches before the frame") await openOtherThread();
-      await act(() => {
-        for (const frame of frames.splice(0)) frame(0);
-      });
-      expect(focusAtEnd).toHaveBeenCalledTimes(Number(scenario.focuses));
-      expect(composer.promptRef.current).toBe(
-        scenario.navigation === "stays on thread" ? "" : "other thread draft",
-      );
-    },
-  );
+    if (scenario.navigation === "switches before the frame") await openOtherThread();
+    await act(() => {
+      for (const frame of frames.splice(0)) frame(0);
+    });
+    expect(focusAtEnd).toHaveBeenCalledTimes(Number(scenario.focuses));
+    expect(composer.promptRef.current).toBe(
+      answering
+        ? "pending answer"
+        : scenario.navigation === "stays on thread"
+          ? ""
+          : "other thread draft",
+    );
+  });
 
   it("saves an edited code fragment with its first line's indentation", async () => {
     const { hook } = setup();

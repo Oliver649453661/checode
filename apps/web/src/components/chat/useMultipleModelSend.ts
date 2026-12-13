@@ -293,7 +293,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
         }),
       );
       sendInFlightRef.current = false;
-      resetLocalDispatch();
+      if (currentRouteThreadKeyRef.current === routeThreadKey) resetLocalDispatch();
       releasedComposer = true;
       await starts;
       if (reservation && startedMembers.length)
@@ -403,7 +403,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     }
     if (!releasedComposer) {
       sendInFlightRef.current = false;
-      resetLocalDispatch();
+      if (currentRouteThreadKeyRef.current === routeThreadKey) resetLocalDispatch();
     }
   };
 }

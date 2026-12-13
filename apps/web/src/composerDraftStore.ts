@@ -102,6 +102,7 @@ import { create } from "zustand";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 import { useShallow } from "zustand/react/shallow";
 import { draftModelSelectionApplies } from "./lib/chatThreadActions";
+import { randomUUID } from "./lib/randomUUID";
 import { createDeferredStorage, createMemoryStorage } from "./lib/storage";
 import { getDefaultServerModel } from "./providerModels";
 import {
@@ -1959,13 +1960,30 @@ function removeDraftThreadReferences(
       ([, draftThreadKey]) => draftThreadKey !== threadKey,
     ),
   ) as Record<string, string>;
-  const { [threadKey]: _removedDraftThread, ...restDraftThreadsByThreadKey } =
+  const { [threadKey]: removedSession, ...restDraftThreadsByThreadKey } =
     state.draftThreadsByThreadKey;
   const { [threadKey]: removedComposerDraft, ...restDraftsByThreadKey } = state.draftsByThreadKey;
-  if (composerDestination && removedComposerDraft) {
-    restDraftsByThreadKey[composerTargetKey(composerDestination)] = removedComposerDraft;
-  } else {
+  const destinationKey = composerDestination ? composerTargetKey(composerDestination) : null;
+  const existingDestination = destinationKey ? restDraftsByThreadKey[destinationKey] : undefined;
+  if (!destinationKey) {
     revokeDraftThreadPreviewUrls(removedComposerDraft);
+  } else if (
+    removedComposerDraft &&
+    (!existingDestination || composerDraftHasUserContent(removedComposerDraft))
+  ) {
+    if (!composerDraftHasUserContent(existingDestination)) {
+      restDraftsByThreadKey[destinationKey] = removedComposerDraft;
+    } else if (removedSession && removedComposerDraft !== existingDestination) {
+      // Both windows have follow-ups. Keep the local one as a separate sidebar draft.
+      const key = randomUUID();
+      restDraftThreadsByThreadKey[key] = {
+        ...removedSession,
+        threadId: ThreadId.make(key),
+        promotedTo: null,
+        createdAt: new Date().toISOString(),
+      };
+      restDraftsByThreadKey[key] = removedComposerDraft;
+    }
   }
   return {
     draftsByThreadKey: restDraftsByThreadKey,
@@ -5064,17 +5082,21 @@ export function restoreFailedDraftThread(
   draftThread: DraftThreadState,
   threadId: ThreadId,
 ): void {
-  useComposerDraftStore.setState((state) => ({
-    draftThreadsByThreadKey: {
-      ...state.draftThreadsByThreadKey,
-      [draftId]: {
-        ...(state.draftThreadsByThreadKey[draftId] ?? draftThread),
-        threadId,
-        ...(threadId !== draftThread.threadId ? { createdAt: new Date().toISOString() } : {}),
-        promotedTo: null,
+  useComposerDraftStore.setState((state) => {
+    const { [draftId]: staleRedirect, ...otherRedirects } = state.promotedDraftRedirects;
+    return {
+      draftThreadsByThreadKey: {
+        ...state.draftThreadsByThreadKey,
+        [draftId]: {
+          ...(state.draftThreadsByThreadKey[draftId] ?? draftThread),
+          threadId,
+          ...(threadId !== draftThread.threadId ? { createdAt: new Date().toISOString() } : {}),
+          promotedTo: null,
+        },
       },
-    },
-  }));
+      ...(staleRedirect ? { promotedDraftRedirects: otherRedirects } : {}),
+    };
+  });
 }
 
 export function finalizePromotedDraftThreadByRef(threadRef: ScopedThreadRef): void {

@@ -9,6 +9,7 @@ import {
   composerTargetKey,
   type ComposerThreadDraftState,
   type ComposerThreadTarget,
+  type DraftThreadState,
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import { useStableCallback } from "../../hooks/useStableCallback";
@@ -205,6 +206,47 @@ function composerSendSettingsChanged(
   );
 }
 
+function draftThreadSendTargetChanged(
+  before: DraftThreadState | undefined,
+  after: DraftThreadState | undefined,
+): boolean {
+  if (before === after) return false;
+  if (!before || !after) return true;
+  return (
+    before.threadId !== after.threadId ||
+    before.environmentId !== after.environmentId ||
+    before.projectId !== after.projectId ||
+    before.runtimeMode !== after.runtimeMode ||
+    before.interactionMode !== after.interactionMode ||
+    before.branch !== after.branch ||
+    before.worktreePath !== after.worktreePath ||
+    before.envMode !== after.envMode ||
+    before.startFromOrigin !== after.startFromOrigin ||
+    !Equal.equals(before.checkoutPullRequest, after.checkoutPullRequest) ||
+    !Equal.equals(before.worktreeRepositories, after.worktreeRepositories) ||
+    !Equal.equals(before.multipleModelSelections, after.multipleModelSelections) ||
+    !Equal.equals(before.group, after.group) ||
+    !Equal.equals(before.promotedTo ?? null, after.promotedTo ?? null)
+  );
+}
+
+/** After routing, settings and the workspace must stay fixed through setup approval and uploads. */
+export function captureComposerSendGuard(target: ComposerThreadTarget) {
+  const state = useComposerDraftStore.getState();
+  const draft = state.getComposerDraft(target);
+  const thread = typeof target === "string" ? state.draftThreadsByThreadKey[target] : undefined;
+  return () => {
+    const current = useComposerDraftStore.getState();
+    const next = current.getComposerDraft(target);
+    return (
+      composerDraftContentChanged(draft, next) ||
+      composerSendSettingsChanged(draft, next) ||
+      (typeof target === "string" &&
+        draftThreadSendTargetChanged(thread, current.draftThreadsByThreadKey[target]))
+    );
+  };
+}
+
 /** Watches for edits and attachment invalidation while a send waits for routing. */
 export function watchComposerSendEdits(
   draftTarget: ComposerThreadTarget,
@@ -251,6 +293,10 @@ export function holdComposerSend(
   if (heldSends.has(targetKey)) return Promise.resolve({ status: "cancelled" });
   return new Promise((resolve) => {
     let draft = useComposerDraftStore.getState().getComposerDraft(draftTarget);
+    let draftThread =
+      typeof draftTarget === "string"
+        ? useComposerDraftStore.getState().draftThreadsByThreadKey[draftTarget]
+        : undefined;
     const settle = (result: HeldComposerSendResult) => {
       if (heldSends.get(targetKey) !== settle) return;
       heldSends.delete(targetKey);
@@ -271,13 +317,17 @@ export function holdComposerSend(
     });
     const stopWatchingDraft = useComposerDraftStore.subscribe((state) => {
       const next = state.getComposerDraft(draftTarget);
+      const nextDraftThread =
+        typeof draftTarget === "string" ? state.draftThreadsByThreadKey[draftTarget] : undefined;
       if (
-        !preparedImagesJoiningDraft &&
-        (composerDraftContentChanged(draft, next) || composerSendSettingsChanged(draft, next))
+        (!preparedImagesJoiningDraft &&
+          (composerDraftContentChanged(draft, next) || composerSendSettingsChanged(draft, next))) ||
+        draftThreadSendTargetChanged(draftThread, nextDraftThread)
       ) {
         settle({ status: "cancelled" });
       }
       draft = next;
+      draftThread = nextDraftThread;
     });
     useHeldSendStore.setState((state) => ({
       targetKeys: { ...state.targetKeys, [targetKey]: true },
