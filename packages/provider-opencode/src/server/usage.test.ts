@@ -398,6 +398,71 @@ describe("openCodeUsageReader", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("scans isolated instance HOME and Windows USERPROFILE directories", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const temp = yield* fileSystem.makeTempDirectoryScoped({ prefix: "usage-homes-test-" });
+      const root = yield* fileSystem.realPath(temp);
+      const hostHome = path.join(root, "host");
+      const posixHome = path.join(root, "account-posix");
+      const winHome = path.join(root, "account-win");
+      const posixData = path.join(posixHome, ".local", "share", "opencode");
+      const winData = path.join(winHome, ".local", "share", "opencode");
+      for (const dir of [posixData, winData]) {
+        yield* fileSystem.makeDirectory(dir, { recursive: true });
+      }
+      if (openCodeUsageReader.kind !== "scan") throw new Error("Expected an OpenCode scan reader");
+      const posixSources = yield* openCodeUsageReader
+        .scan({
+          instances: [
+            {
+              instanceId: ProviderInstanceId.make("opencode-posix"),
+              config: undefined,
+              environment: { HOME: posixHome },
+              configured: true,
+            },
+          ],
+          settings: DEFAULT_SERVER_SETTINGS,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: true,
+        })
+        .pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.HomeDirectory, hostHome),
+        );
+      assert.deepStrictEqual(
+        posixSources.map((source) => source.dir),
+        [posixData],
+      );
+
+      const winSources = yield* openCodeUsageReader
+        .scan({
+          instances: [
+            {
+              instanceId: ProviderInstanceId.make("opencode-win"),
+              config: undefined,
+              environment: { HOME: hostHome, USERPROFILE: winHome },
+              configured: true,
+            },
+          ],
+          settings: DEFAULT_SERVER_SETTINGS,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: true,
+        })
+        .pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(HostProcess.HomeDirectory, hostHome),
+        );
+      assert.deepStrictEqual(
+        winSources.map((source) => source.dir),
+        [winData],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("persists OpenCode snapshots to stateDir and skips reopening unchanged databases", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

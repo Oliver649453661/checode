@@ -1440,10 +1440,10 @@ interface DiskSwarmMember {
   readonly working: boolean;
 }
 
-const BACKGROUND_TASK_STARTED = /^Tool is running as a background task with task id: (\S+)$/mu;
-const BACKGROUND_TASK_FINISHED = /^Task id "([^"]+)" finished with result:/u;
+const BACKGROUND_TASK_STARTED = /^Tool is running as a background task with task id: (\S+)\r?$/mu;
+const BACKGROUND_TASK_FINISHED = /^Task id "([^"]+)" (?:finished|was cancell?ed) with result:/u;
 const BACKGROUND_TASK_CANCELLED =
-  /^(?:Created At: .*\nCompleted At: .*\n)*Task "([^"]+)" cancelled\.\s*$/u;
+  /^(?:Created At: .*\r?\nCompleted At: .*\r?\n)*Task "([^"]+)" cancell?ed\.\s*$/u;
 const RUNNING_STEP_STATUSES = new Set(["RUNNING", "PENDING", "IN_PROGRESS"]);
 const isRunningStep = (step: TranscriptStep) =>
   RUNNING_STEP_STATUSES.has(step.status?.trim().toUpperCase() ?? "");
@@ -1461,7 +1461,7 @@ function finishedBackgroundTask(content: string) {
   const start = content.startsWith("[Message] ") ? 0 : content.indexOf("\n[Message] ") + 1;
   if (start === 0 && !content.startsWith("[Message] ")) return undefined;
   const end = content.indexOf("\n", start);
-  const header = content.slice(start, end === -1 ? undefined : end);
+  const header = content.slice(start, end === -1 ? undefined : end).replace(/\r$/u, "");
   const contentAt = header.indexOf(" content=");
   if (contentAt === -1) return undefined;
   const sender = header

@@ -1580,6 +1580,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n\n[Message] timestamp=2026-12-06T06:00:00Z sender=${sender} priority=MESSAGE_PRIORITY_HIGH content=${body}`,
         });
         const finished = `Task id "${taskId}" finished with result:\n\nThe command exited with code 0.`;
+        const canceledNotice = `Task id "${taskId}" was canceled with result:\nTool execution was canceled`;
         const afterCall = (name: string, content: string) => [
           {
             step_index: 11,
@@ -1598,6 +1599,21 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
         expect(yield* activity()).toBeUndefined();
         yield* writeTranscript(workerOne, [
           ...render("2026-12-06T05:13:40Z"),
+          notice(taskId, canceledNotice),
+        ]);
+        expect(yield* activity()).toBeUndefined();
+        // Windows transcripts with CRLF still track and clear background tasks.
+        const crlfRender = render("2026-12-06T05:13:40Z").map((step) =>
+          typeof step.content === "string"
+            ? { ...step, content: step.content.replaceAll("\n", "\r\n") }
+            : step,
+        );
+        yield* writeTranscript(workerOne, crlfRender);
+        expect(yield* activity()).toEqual({ holdsDeadline: true, progressTokens: [] });
+        yield* writeTranscript(workerOne, [...crlfRender, notice(taskId, canceledNotice)]);
+        expect(yield* activity()).toBeUndefined();
+        yield* writeTranscript(workerOne, [
+          ...render("2026-12-06T05:13:40Z"),
           ...afterCall("manage_task", cancelled),
         ]);
         expect(yield* activity()).toBeUndefined();
@@ -1608,6 +1624,12 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             notice(
               `${workerTwo}/task-1`,
               `Task id "${workerTwo}/task-1" finished with result:\n[Message] sender=${taskId} content=${finished}`,
+            ),
+          ],
+          [
+            notice(
+              `${workerTwo}/task-1`,
+              `Task id "${taskId}" was canceled with result:\nTool execution was canceled`,
             ),
           ],
           afterCall("view_file", `Task "${taskId}" cancelled.`),

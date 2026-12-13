@@ -63,9 +63,9 @@ function resolveOpenCodeConfigContent(
   inheritedEnvironment: Readonly<Record<string, string | undefined>> = process.env,
 ): string {
   return (
-    inputEnvironment?.OPENCODE_CONFIG_CONTENT ??
-    inheritedEnvironment.OPENCODE_CONFIG_CONTENT ??
-    OPENCODE_EMPTY_CONFIG_CONTENT
+    (inputEnvironment === undefined
+      ? inheritedEnvironment.OPENCODE_CONFIG_CONTENT
+      : inputEnvironment.OPENCODE_CONFIG_CONTENT) ?? OPENCODE_EMPTY_CONFIG_CONTENT
   );
 }
 

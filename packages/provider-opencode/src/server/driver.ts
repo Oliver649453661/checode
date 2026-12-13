@@ -44,6 +44,7 @@ import { ProviderDriverError } from "@cheche/provider-core/server/errors";
 import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
 import { withUsageAccess } from "@cheche/provider-core/server/usageLimits";
 import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
+import { openCodeHome } from "./home.ts";
 import { loadOpenCode2Catalog, loadOpenCode2DirectoryCatalog } from "./openCode2Catalog.ts";
 import {
   checkOpenCodeProviderStatus,
@@ -890,13 +891,18 @@ export const OpenCodeDriver: ProviderDriver<
     const invalidateCaches = openCode2Server.forget.pipe(
       Effect.andThen(serverOwner.closeIdle ?? Effect.void),
     );
+    const effectiveHome = yield* openCodeHome(processEnv);
+    const authRoot =
+      processEnv.OPENCODE_DATA_DIR?.trim() ||
+      processEnv.XDG_DATA_HOME?.trim() ||
+      (effectiveHome !== homeDirectory ? effectiveHome : "default");
     const auth = canTerminalAuth
       ? yield* makeCliTerminalAuthController({
           instanceId,
           displayName: displayName ?? "OpenCode",
           credentialBinding: {
             owner: "provider",
-            key: `opencode:${processEnv.OPENCODE_DATA_DIR?.trim() || processEnv.XDG_DATA_HOME?.trim() || "default"}`,
+            key: `opencode:${authRoot}`,
           },
           methods: [
             {

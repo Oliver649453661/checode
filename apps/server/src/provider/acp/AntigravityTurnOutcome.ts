@@ -85,7 +85,7 @@ const STREAM_IDLE_TIMEOUT = /\brequest failed: stream idle timeout\b/;
 const NETWORK_ISSUE_BANNER =
   /There was a network issue connecting to the server, please try again\./;
 const TRANSPORT_ERROR_LINE =
-  /\b(?:stream reading error|request failed: (?:Post|Get) "https?:\/\/[^"\n]{1,512}"): [^\n]{0,256}(?:unexpected EOF|(?<![A-Za-z0-9_])EOF|connection reset by peer|broken pipe|network is unreachable|no such host|TLS handshake timeout|i\/o timeout|context deadline exceeded|connection refused|use of closed network connection)(?![A-Za-z_])/;
+  /\b(?:stream reading error|request failed: (?:Post|Get) "https?:\/\/[^"\n]{1,512}"): [^\n]{0,256}(?:unexpected EOF|(?<![A-Za-z0-9_])EOF|connection reset by peer|broken pipe|network is unreachable|no such host|TLS handshake timeout|i\/o timeout|context deadline exceeded|connection refused|use of closed network connection|http2: client connection lost|\b(?:wsarecv|wsasend|connectex):(?=\s)|An existing connection was forcibly closed by the remote host|An established connection was aborted by the software in your host machine|No connection could be made because the target machine actively refused it|A connection attempt failed because the connected party did not properly respond)(?![A-Za-z_])/;
 const NATIVE_SESSION_ID = /^[\w-]+$/;
 
 interface LastStep {

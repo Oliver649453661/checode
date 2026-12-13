@@ -577,6 +577,30 @@ describe("Antigravity tool results", () => {
       outlives: true,
     },
     {
+      name: "a supervised scheduled wake",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_4902666363527503249",
+        status: "in_progress",
+        kind: "other",
+        title: "Run schedule?",
+        rawInput: { DurationSeconds: 30, Prompt: "Reply only with the word DONE." },
+      },
+      outlives: true,
+    },
+    {
+      name: "a daemon schedule",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_4902666363527503250",
+        status: "in_progress",
+        kind: "other",
+        title: "Running schedule",
+        rawInput: { CronExpression: "*/5 * * * *", IsDaemon: true, Prompt: "Check status." },
+      },
+      outlives: false,
+    },
+    {
       name: "another native tool",
       update: {
         sessionUpdate: "tool_call",

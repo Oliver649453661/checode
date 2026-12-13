@@ -9,6 +9,7 @@ import { assert, it } from "@effect/vitest";
 import { ProviderInstanceId, ProviderSessionId, ThreadId } from "@cheche/contracts";
 import type { OpenCodeSettings } from "../settings.ts";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import * as PtyAdapter from "@cheche/shared/PtyAdapter";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -810,5 +811,56 @@ it.layer(layerUpdate)("OpenCodeDriver updates", (it) => {
         );
         assert.include(serverStarts, "start", "the OpenCode 2 adapter starts its server");
       }),
+  );
+
+  it.effect("isolates auth credentialBinding keys for accounts separated by home directory", () =>
+    Effect.gen(function* () {
+      const stubPty = {} as PtyAdapter.PtyAdapter["Service"];
+      const makeInstance = (
+        id: string,
+        environment: ReadonlyArray<{
+          readonly name: string;
+          readonly value: string;
+          readonly sensitive: boolean;
+        }>,
+        platform: NodeJS.Platform,
+      ) =>
+        OpenCodeDriver.create({
+          instanceId: ProviderInstanceId.make(id),
+          displayName: id,
+          environment,
+          enabled: false,
+          usageAccess: Effect.succeed(false),
+          config: OpenCodeDriver.defaultConfig(),
+        }).pipe(
+          Effect.provideService(HttpClient.HttpClient, noHttp),
+          Effect.provideService(PtyAdapter.PtyAdapter, stubPty),
+          Effect.provideService(HostProcess.Platform, platform),
+          Effect.provideService(HostProcess.HomeDirectory, "/host-home"),
+        );
+
+      const defaultPosix = yield* makeInstance(
+        "opencode-default",
+        [{ name: "HOME", value: "/host-home", sensitive: false }],
+        "linux",
+      );
+      const isolatedPosix = yield* makeInstance(
+        "opencode-work",
+        [{ name: "HOME", value: "/work-home", sensitive: false }],
+        "linux",
+      );
+      assert.strictEqual(defaultPosix.auth?.credentialBinding?.key, "opencode:default");
+      assert.strictEqual(isolatedPosix.auth?.credentialBinding?.key, "opencode:/work-home");
+
+      const isolatedWin = yield* makeInstance(
+        "opencode-win-work",
+        [
+          { name: "HOME", value: "/host-home", sensitive: false },
+          { name: "USERPROFILE", value: "D:\\opencode-work", sensitive: false },
+        ],
+        "win32",
+      );
+      assert.strictEqual(isolatedWin.auth?.credentialBinding?.key, "opencode:D:\\opencode-work");
+    }),
   );
 });

@@ -18,6 +18,29 @@ const runtimeWithBinaryVersion = (stdout: string) =>
   }) as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
 
 it.layer(NodeServices.layer)("replaceOutdatedService", (it) => {
+  it.effect("looks up the Windows instance's registration instead of an inherited HOME", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const profile = path.resolve("instance");
+      service.discover.mockReturnValue(Effect.undefined);
+      yield* replaceOutdatedService({
+        binaryPath: "opencode",
+        serverUrl: "http://127.0.0.1:49374",
+        environment: { HOME: path.resolve("host"), USERPROFILE: profile, XDG_STATE_HOME: " " },
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(
+          OpenCodeRuntime.OpenCodeRuntime,
+          runtimeWithBinaryVersion("opencode v2.2.5"),
+        ),
+      );
+      expect(service.discover).toHaveBeenCalledWith({
+        file: path.join(profile, ".local", "state", "opencode", "service.json"),
+      });
+      service.discover.mockReset();
+    }),
+  );
+
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "replaces only this install's 2.x service, keeping its configured env",
     () =>

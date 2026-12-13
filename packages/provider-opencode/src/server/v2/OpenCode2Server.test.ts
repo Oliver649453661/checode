@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -164,4 +165,76 @@ describe("OpenCode2Server spawned server", () => {
       ),
     ),
   );
+
+  it.effect("keeps reusing an active managed server after forget", () => {
+    let starts = 0;
+    const fakeRuntime = {
+      startOpenCodeServerProcess: ({
+        verify,
+      }: {
+        readonly verify?: (
+          url: string,
+        ) => Effect.Effect<string, OpenCodeRuntime.OpenCodeRuntimeError>;
+      }) =>
+        Effect.gen(function* () {
+          starts += 1;
+          const url = `http://127.0.0.1:${4096 + starts}`;
+          const version = verify ? yield* verify(url) : "2.2.5";
+          return {
+            url,
+            version,
+            isRunning: Effect.succeed(true),
+            exitCode: Effect.never,
+          };
+        }),
+    } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
+    return Effect.gen(function* () {
+      const server = yield* OpenCode2Server.make({
+        binaryPath: "opencode",
+        serverUrl: "",
+        serverPassword: "",
+        directory: "/project",
+        environment: {},
+      });
+      const borrowed = yield* Deferred.make<OpenCode2Server.OpenCode2Connection>();
+      const release = yield* Deferred.make<void>();
+      const holder = yield* server
+        .withConnection((connection) =>
+          Deferred.succeed(borrowed, connection).pipe(Effect.andThen(Deferred.await(release))),
+        )
+        .pipe(Effect.forkChild);
+
+      const first = yield* Deferred.await(borrowed);
+      // Auth/cache invalidation runs forget while sessions still borrow the managed server.
+      yield* server.forget;
+      const second = yield* server.withConnection((connection) => Effect.succeed(connection));
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(holder);
+
+      assert.strictEqual(starts, 1);
+      assert.strictEqual(second.url, first.url);
+      assert.strictEqual(second.client, first.client);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          OpenCode2Client.layer.pipe(
+            Layer.provide(
+              layerServerReplying({
+                status: 200,
+                contentType: "application/json",
+                body: JSON.stringify({
+                  version: "2.2.5",
+                  pid: 1234,
+                  urls: [],
+                  paths: { tmp: "/tmp" },
+                }),
+              }),
+            ),
+          ),
+          Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, fakeRuntime),
+        ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      ),
+    );
+  });
 });

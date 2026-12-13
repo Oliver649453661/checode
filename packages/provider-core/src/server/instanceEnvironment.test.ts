@@ -21,6 +21,7 @@ describe("mergeProviderInstanceEnvironment", () => {
         const env = yield* mergeProviderInstanceEnvironment(
           [
             { name: "PI_CODING_AGENT_DIR", value: "~/sessions", sensitive: false },
+            { name: "XDG_CACHE_HOME", value: "~/provider-cache", sensitive: false },
             { name: variable, value: path.resolve("earlier"), sensitive: false },
             { name: variable, value: home, sensitive: false },
           ],
@@ -30,6 +31,7 @@ describe("mergeProviderInstanceEnvironment", () => {
           Effect.provideService(HostProcess.HomeDirectory, path.resolve("other")),
         );
         expect(env.PI_CODING_AGENT_DIR).toBe(path.join(home, "sessions"));
+        expect(env.XDG_CACHE_HOME).toBe(path.join(home, "provider-cache"));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 

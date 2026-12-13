@@ -290,6 +290,8 @@ interface ActiveTurn {
   readonly takenSentMessages: Map<string, string | null>;
   heldEnd: TurnTerminal | undefined;
   awaitingStart: boolean;
+  /** The history snapshot preceded the end of an autonomous execution. */
+  commandDuringWake: boolean;
   /** Scope child tool IDs because model-generated IDs can repeat parent IDs. */
   readonly scope: string;
   usedSubagents: boolean;
@@ -1877,6 +1879,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       takenSentMessages: new Map(),
       heldEnd: undefined,
       awaitingStart: options.awaitingStart,
+      commandDuringWake: false,
       scope: options.scope,
       usedSubagents: false,
     });
@@ -2531,11 +2534,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
 
     const finishTurn = Effect.fnUntraced(function* (
       state: ThreadState,
-      terminal: TurnTerminal,
+      outcome: TurnTerminal,
       threadDisposition: "reusable" | "broken" = "reusable",
     ) {
       const turn = state.active;
       if (turn === undefined) return;
+      // A successful wake cannot confirm a user prompt dropped before delivery.
+      const terminal: TurnTerminal =
+        turn.unsent && outcome.status === "completed" ? { status: "interrupted" } : outcome;
       const directory = directoryOf(turn.input.runtimePolicy.cwd);
       const lastStep = turn.lastStep;
       let window = windowOf(turn.input.runtimePolicy.cwd, turn.input.modelSelection.model);
@@ -3752,7 +3758,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         const turn = state.active;
         if (turn !== undefined && turn.steers.delete(event.data.inboxID)) {
           turn.settledInbox.add(event.data.inboxID);
-          if (event.type === "session.inbox.cancelled") yield* endIfSettled(state, turn);
+          if (event.type === "session.inbox.cancelled") {
+            // A joined wake's original prompt uses the same inbox as subsequent steers.
+            if (event.data.inboxID === promptOf(turn.providerTurn)) {
+              turn.unsent = true;
+              turn.interrupted = true;
+            }
+            yield* endIfSettled(state, turn);
+          }
         } else if (
           event.type === "session.inbox.delivered" &&
           external !== undefined &&
@@ -3800,7 +3813,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         return;
       }
       if (turn.awaitingStart) {
-        if (event.type === "session.execution.started") turn.awaitingStart = false;
+        if (event.type === "session.execution.started") {
+          turn.awaitingStart = false;
+          turn.heldEnd = undefined;
+        }
         return;
       }
       return yield* onTurnEvent(state, turn, event);
@@ -3851,13 +3867,39 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           // Without this turn's start in history, all retrieved turns are older.
           const found = start === null || read.at(-1)?.id === start;
           if (!found) return undefined;
-          const recent = before !== undefined && before !== null ? read.slice(0, -1) : read;
+          let recent = before !== undefined && before !== null ? read.slice(0, -1) : read;
+          if (turn.commandDuringWake) {
+            // A wake can append its reply and idle after the command's history snapshot.
+            const firstInput = recent.findLastIndex(
+              (message) => message.type === "user" || message.type === "compaction",
+            );
+            if (firstInput < 0) return undefined;
+            recent = recent.slice(0, firstInput + 1);
+          }
+          if (recent.length > 0) turn.awaitingStart = false;
           for (const message of recent) {
-            if (message.type === "user" && turn.steers.delete(message.id)) {
+            if (
+              (message.type === "user" || message.type === "compaction") &&
+              turn.steers.delete(message.id)
+            ) {
               turn.settledInbox.add(message.id);
             }
           }
-          const idle = recent.find((message) => message.type === "idle");
+          // Only an idle newer than any user/assistant/compaction closes the latest execution.
+          let idle: Extract<(typeof recent)[number], { readonly type: "idle" }> | undefined;
+          for (const message of recent) {
+            if (message.type === "idle") {
+              idle = message;
+              break;
+            }
+            if (
+              message.type === "user" ||
+              message.type === "assistant" ||
+              message.type === "compaction"
+            ) {
+              break;
+            }
+          }
           const assistant = recent.find((message) => message.type === "assistant");
           if (assistant?.retry !== undefined) {
             // Snapshots omit when the retry was scheduled, so only its remaining delay is known.
@@ -4004,7 +4046,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         yield* lock.withPermit(
           Effect.gen(function* () {
             if (state.active !== turn) return;
+            if (
+              turn.commandDuringWake &&
+              turn.awaitingStart &&
+              commandStarts.has(sessionId) &&
+              ended?.outcome !== "missing"
+            )
+              return;
             if (sessionId in active) {
+              if (!turn.unsent) turn.awaitingStart = false;
               turn.heldEnd = undefined;
               return;
             }
@@ -4939,13 +4989,21 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       );
 
     // User prompts join running autonomous executions, taking ownership and replacing their continuation.
-    const takeRunningWake = Effect.fnUntraced(function* (state: ThreadState) {
+    const takeRunningWake = Effect.fnUntraced(function* (
+      state: ThreadState,
+      turn: ActiveTurn,
+      inboxId: string,
+    ) {
       const wake = state.wakes.at(-1);
-      if (wake?.running !== true) return;
+      if (wake?.running !== true) return false;
       state.wakes.pop();
+      turn.awaitingStart = false;
+      // Hold the turn across the wake's end until the user's own prompt is sent and delivered.
+      turn.steers.add(inboxId);
       yield* replay(wake);
       for (const session of sessionsOf(state).toReversed()) yield* syncRoster(session);
       yield* syncRosterAncestors(state);
+      return true;
     });
 
     const runWake = Effect.fnUntraced(function* (
@@ -5079,21 +5137,28 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
       state: ThreadState,
       turn: ActiveTurn,
+      joinedWake = false,
     ) {
       const sessionID = Session.ID.make(sessionId);
+      const id = turnPromptId(sessionId, turnInput.attemptId);
       const sending = () => {
         if (state.active !== turn || turn.interrupted) return false;
         turn.unsent = false;
         return true;
       };
       const finishControl = lock.withPermit(
-        Effect.suspend(() =>
-          state.active === turn ? finishTurn(state, { status: "completed" }) : Effect.void,
-        ),
+        Effect.suspend(() => {
+          if (state.active !== turn) return Effect.void;
+          if (joinedWake) {
+            turn.steers.delete(id);
+            // A control command has no execution of its own. Keep consuming the joined wake.
+            if (busy.has(sessionId)) return Effect.void;
+          }
+          return finishTurn(state, { status: turn.interrupted ? "interrupted" : "completed" });
+        }),
       );
       const text = turnInput.message.text.trim();
       const bare = turnInput.message.attachments.length === 0;
-      const id = turnPromptId(sessionId, turnInput.attemptId);
       const goalCommand = supportsNativeGoals() ? parseGoalCommand(turnInput.message) : null;
       if (goalCommand?.type === "show") {
         if (!sending()) return;
@@ -5114,6 +5179,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         );
         if (commands.some((entry) => entry.name === command.name)) {
           // session.command neither accepts nor returns our ID; record the preceding history boundary.
+          const overlapsWake = joinedWake && busy.has(sessionId);
           const newest = yield* client.message.list({ sessionID, order: "desc", limit: 1 });
           const before = newest.data[0]?.id ?? null;
           if (!sending()) return;
@@ -5134,6 +5200,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               ),
             );
             return yield* finishControl;
+          }
+          if (joinedWake) {
+            // Commands have no inbox ID. Ignore the preceding wake's end until the command starts.
+            turn.commandDuringWake = overlapsWake;
+            turn.awaitingStart = true;
+            turn.steers.delete(id);
+            turn.heldEnd = undefined;
           }
           // The reply waits for the whole execution, which may wait on a question this turn must answer.
           const commandStart = yield* Deferred.make<void>();
@@ -5159,6 +5232,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           // Once started, the execution's events own the turn.
           if (Option.isNone(replied)) return;
           yield* replied.value;
+          // A control-only command can reply while the joined wake is still running.
+          if (joinedWake && busy.has(sessionId)) turn.awaitingStart = false;
           // A command that never prompts the model starts no execution, so no event ends its turn.
           const idle = () => state.active === turn && !busy.has(sessionId);
           if (!idle()) return;
@@ -5202,7 +5277,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             Stream.takeWhile((message) => message.id !== before),
             Stream.filter(
               (message) =>
-                message.type === "user" || message.type === "assistant" || message.type === "idle",
+                message.type === "user" ||
+                message.type === "compaction" ||
+                (!overlapsWake && (message.type === "assistant" || message.type === "idle")),
             ),
             Stream.runHead,
             Effect.timeout(ACTIVE_CHECK_TIMEOUT),
@@ -5211,7 +5288,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           if (ran._tag === "None") {
             return yield* settleUnchecked("Could not check whether an OpenCode command ran.");
           }
-          if (ran.value._tag === "Some") return;
+          if (ran.value._tag === "Some" || Deferred.isDoneUnsafe(commandStart)) return;
           return yield* lock.withPermit(
             Effect.suspend(() =>
               idle()
@@ -5496,13 +5573,25 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               yield* prepareTurn(sessionId, state, turnInput);
               const turn = yield* begin;
               turn.unsent = true;
-              yield* lock.withPermit(takeRunningWake(state));
-              return { state, sessionId, turn };
+              const id = turnPromptId(sessionId, turnInput.attemptId);
+              const joinedWake = yield* lock.withPermit(takeRunningWake(state, turn, id));
+              return { state, sessionId, turn, id, joinedWake };
             }),
           );
           if (started === undefined) return;
-          const { state, sessionId, turn } = started;
-          yield* submit(sessionId, turnInput, state, turn).pipe(
+          const { state, sessionId, turn, id, joinedWake } = started;
+          yield* submit(sessionId, turnInput, state, turn, joinedWake).pipe(
+            // Stop can win during file or skill preparation, even when its RPC later fails.
+            Effect.onExit((exit) =>
+              joinedWake && (Exit.hasInterrupts(exit) || (Exit.isSuccess(exit) && turn.unsent))
+                ? lock.withPermit(
+                    Effect.gen(function* () {
+                      turn.steers.delete(id);
+                      if (state.active === turn && turn.unsent) yield* endIfSettled(state, turn);
+                    }),
+                  )
+                : Effect.void,
+            ),
             // Forget externally deleted sessions so the next turn recreates them with handoff.
             Effect.catchTags({
               SessionNotFoundError: () =>
@@ -5522,6 +5611,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             Effect.tapError((cause) =>
               state.active === turn
                 ? Effect.gen(function* () {
+                    if (joinedWake && (turn.unsent || CLEAR_PROMPT_REJECTIONS.has(cause._tag))) {
+                      turn.steers.delete(id);
+                    }
                     if (!CLEAR_PROMPT_REJECTIONS.has(cause._tag)) markUnsettled(state);
                     yield* finishTurn(state, {
                       status: "failed",

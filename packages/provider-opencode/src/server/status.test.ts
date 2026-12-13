@@ -1,6 +1,7 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeSqlite from "node:sqlite";
 
+import * as HostProcess from "@cheche/shared/HostProcess";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
@@ -228,6 +229,50 @@ it.effect(
         );
       }
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("prefers USERPROFILE over inherited HOME for Go usage limits on Windows", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const hostHome = yield* fs.makeTempDirectoryScoped({ prefix: "che-opencode-host-home-" });
+    const accountHome = yield* fs.makeTempDirectoryScoped({
+      prefix: "che-opencode-account-home-",
+    });
+    for (const [home, key] of [
+      [hostHome, "host-key"],
+      [accountHome, "account-key"],
+    ] as const) {
+      const dir = `${home}/.local/share/opencode`;
+      yield* fs.makeDirectory(dir, { recursive: true });
+      yield* fs.writeFileString(
+        `${dir}/auth.json`,
+        JSON.stringify({ "opencode-go": { type: "api", key } }),
+      );
+    }
+    const authorizations: Array<string> = [];
+    const window = { percent: 10, resetsAt: "2026-09-17T12:00:00.000Z" };
+    const limits = yield* readOpenCodeGoUsageLimits({
+      enabled: true,
+      serverUrl: "",
+      environment: { HOME: hostHome, USERPROFILE: accountHome },
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) => {
+          authorizations.push(request.headers.authorization ?? "");
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({ usage: { rolling: window, weekly: window, monthly: window } }),
+            ),
+          );
+        }),
+      ),
+    );
+    NodeAssert.deepEqual(authorizations, ["Bearer account-key"]);
+    NodeAssert.equal(limits.windows.length, 3);
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 const runtimeMock = {

@@ -18,7 +18,7 @@ import {
   makeUnavailableUsageLimits,
   makeUsageLimits,
 } from "@cheche/provider-core/server/usageLimits";
-import * as HostProcess from "@cheche/shared/HostProcess";
+import { openCodeHome } from "./home.ts";
 
 const AuthFile = Schema.Struct({ "opencode-go": Schema.optionalKey(Schema.Unknown) });
 const ApiAuth = Schema.Struct({ type: Schema.Literal("api"), key: Schema.String });
@@ -98,12 +98,7 @@ export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(
     const path = yield* Path.Path;
     const env = input.environment;
     const dataHome =
-      env.XDG_DATA_HOME ||
-      path.join(
-        env.HOME || env.USERPROFILE || (yield* HostProcess.HomeDirectory),
-        ".local",
-        "share",
-      );
+      env.XDG_DATA_HOME?.trim() || path.join(yield* openCodeHome(env), ".local", "share");
     const authPath = path.join(dataHome, "opencode", "auth.json");
     const contents =
       env.OPENCODE_AUTH_CONTENT ||

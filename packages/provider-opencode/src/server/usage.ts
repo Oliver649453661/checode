@@ -7,7 +7,6 @@ import {
   type UsageRecord,
 } from "@cheche/provider-core/server/usage";
 import { writeFileStringAtomically } from "@cheche/shared/atomicWrite";
-import * as HostProcess from "@cheche/shared/HostProcess";
 import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -22,6 +21,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import type { OpenCodeSettings } from "../settings.ts";
+import { openCodeHome } from "./home.ts";
 
 function object(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -853,7 +853,7 @@ const resolveOpenCodeDataDirs = Effect.fn("resolveOpenCodeDataDirs")(function* (
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const homeDirectory = yield* HostProcess.HomeDirectory;
+  const homeDirectory = yield* openCodeHome(environment);
   const roots = environment["OPENCODE_DATA_DIR"]
     ?.split(",")
     .map((value) => value.trim())
