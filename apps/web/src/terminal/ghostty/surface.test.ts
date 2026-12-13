@@ -299,6 +299,32 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(surface.hasSelection()).toBe(false);
   });
 
+  it("navigates unchanged scrollback without reformatting it and refreshes matches after output", async () => {
+    const h = createHarness();
+    const surface = await h.create();
+    const all = vi.spyOn(GhosttyTerminalCore.prototype, "selectAll");
+    surface.write("   状态 aa aa\r\n\r\nAA");
+    const first = surface.findMatch("aa")!;
+    expect(first).toMatchObject({ total: 3, ordinal: 2, index: 0 });
+    surface.revealMatch(first, "aa");
+    expect(surface.getSelection()).toBe("AA");
+    const second = surface.findMatch("aa", first, true)!;
+    expect(second).toMatchObject({ ordinal: 0, index: 0 });
+    surface.revealMatch(second, "aa");
+    expect(surface.getSelection()).toBe("aa");
+    expect(surface.findMatch("aa", second, false)).toEqual(first);
+    expect(all).toHaveBeenCalledTimes(1);
+    surface.write("\r\naa");
+    expect(surface.findMatch("aa", first, true)).toMatchObject({ total: 4, ordinal: 3 });
+    expect(surface.findMatch("状态")?.total).toBe(1);
+    expect(surface.getSelection()).toBe("aa");
+    surface.setSharedGrid({ cols: 12, rows: 4 });
+    expect(surface.findMatch("状态")?.total).toBe(1);
+    expect(all).toHaveBeenCalledTimes(4);
+    surface.resetAndWrite("new");
+    expect(surface.findMatch("状态")).toBeNull();
+  });
+
   it("paints one small keyboard reply promptly and coalesces later output", async () => {
     vi.stubGlobal("navigator", { platform: "Linux x86_64" });
     const h = createHarness();

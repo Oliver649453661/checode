@@ -60,8 +60,8 @@ import { type TerminalContextSelection } from "~/lib/terminalContext";
 import {
   GhosttyTerminalSurface,
   type GhosttyTerminalSurfaceOptions,
-  type TerminalFindMatch,
 } from "~/terminal/ghostty/surface";
+import type { TerminalFindMatch } from "~/terminal/ghostty/find";
 import { formatThreadFindCount } from "./chat/threadFind";
 import { FindBar } from "./FindBar";
 import { type GhosttyColor, type GhosttyTheme } from "~/terminal/ghostty/core";
@@ -571,9 +571,8 @@ function TerminalSessionViewport({
     readonly open: boolean;
     readonly focusId: number;
     readonly query: string;
-    readonly matches: readonly TerminalFindMatch[];
-    readonly active: number;
-  }>({ open: false, focusId: 0, query: "", matches: [], active: -1 });
+    readonly match: TerminalFindMatch | null;
+  }>({ open: false, focusId: 0, query: "", match: null });
   const openFind = useEffectEvent(() =>
     setFind((current) => ({ ...current, open: true, focusId: current.focusId + 1 })),
   );
@@ -1357,43 +1356,23 @@ function TerminalSessionViewport({
       containerRef.current = null;
     };
   };
-  const changeFindQuery = (query: string) => {
+  const searchTerminal = (query: string, forward?: boolean) => {
     const terminal = terminalRef.current;
-    const matches = terminal?.findMatches(query) ?? [];
-    // The newest match first, nearest the prompt.
-    const active = matches.length - 1;
-    if (active >= 0) terminal?.revealMatch(matches[active]!, query);
-    else if (find.active >= 0) terminal?.clearSelection();
-    setFind((current) => ({ ...current, query, matches, active }));
-  };
-  const stepFind = (forward: boolean) => {
-    const terminal = terminalRef.current;
-    if (!terminal || find.query.length === 0) return;
-    // Output since the last step can add or move matches, so search again from the current one.
-    const current = find.matches[find.active];
-    const matches = terminal.findMatches(find.query);
-    const at = current
-      ? matches.findIndex(
-          (match) =>
-            match.row > current.row || (match.row === current.row && match.index >= current.index),
-        )
-      : -1;
-    const after = at === -1 ? matches.length : at;
-    const exact =
-      at !== -1 && matches[at]!.row === current?.row && matches[at]!.index === current.index;
-    const next = forward ? (exact ? after + 1 : after) : after - 1;
-    const active = matches.length === 0 ? -1 : (next + matches.length) % matches.length;
-    if (active >= 0) terminal.revealMatch(matches[active]!, find.query);
-    setFind((state) => ({ ...state, matches, active }));
+    const match =
+      terminal?.findMatch(query, forward === undefined ? null : find.match, forward) ?? null;
+    if (match) terminal?.revealMatch(match, query);
+    else if (find.match) terminal?.clearSelection();
+    setFind((state) => ({ ...state, query, match }));
   };
   const closeFind = () => {
     const terminal = terminalRef.current;
     // A selected match would turn the next Ctrl+C into a copy.
-    if (find.active >= 0) terminal?.clearSelection();
-    setFind((current) => ({ ...current, open: false, query: "", matches: [], active: -1 }));
+    terminal?.clearFind();
+    if (find.match) terminal?.clearSelection();
+    setFind((current) => ({ ...current, open: false, query: "", match: null }));
     terminal?.focus();
   };
-  const findTotal = find.matches.length;
+  const findTotal = find.match?.total ?? 0;
 
   return (
     <div className="relative h-full w-full">
@@ -1406,12 +1385,12 @@ function TerminalSessionViewport({
         <FindBar
           label={gt`Find in terminal`}
           query={find.query}
-          countLabel={find.query ? formatThreadFindCount(find.active, findTotal) : ""}
+          countLabel={find.query ? formatThreadFindCount(find.match?.ordinal ?? -1, findTotal) : ""}
           noResults={find.query.length > 0 && findTotal === 0}
-          navigationDisabled={findTotal === 0}
+          navigationDisabled={find.query.length === 0}
           focusRequestId={find.focusId}
-          onQueryChange={changeFindQuery}
-          onStep={stepFind}
+          onQueryChange={searchTerminal}
+          onStep={(forward) => searchTerminal(find.query, forward)}
           onClose={closeFind}
           // Over the drawer's split, new and close buttons, which share this corner.
           className="top-2 right-2"

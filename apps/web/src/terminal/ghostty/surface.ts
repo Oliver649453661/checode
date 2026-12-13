@@ -1,8 +1,6 @@
 import { resolveEventKeys } from "@cheche/shared/keybindingMatching";
-import {
-  countThreadSearchOccurrences,
-  findThreadSearchOccurrences,
-} from "@cheche/shared/threadSearch";
+import { findThreadSearchOccurrences } from "@cheche/shared/threadSearch";
+import { TerminalFindIndex, type TerminalFindMatch } from "./find";
 import { isMacPlatform } from "../../lib/utils";
 import { SELECTION_MULTI_CLICK_INTERVAL_MS } from "../../lib/selectionActions";
 import { collectWrappedTerminalLinkLine, extractTerminalLinks } from "../../terminal-links";
@@ -546,12 +544,6 @@ export function advanceTerminalSelectionClickSequence(
   };
 }
 
-/** A find match: the `index`th one on screen row `row`, scrollback included. */
-export interface TerminalFindMatch {
-  readonly row: number;
-  readonly index: number;
-}
-
 export interface GhosttySelectionPosition {
   readonly start: { readonly x: number; readonly y: number };
   readonly end: { readonly x: number; readonly y: number };
@@ -610,6 +602,7 @@ export class GhosttyTerminalSurface {
   private readonly stopObservingResize: () => void;
   private readonly scrollbarThumb: HTMLDivElement;
   private snapshot: GhosttySnapshot | null = null;
+  private findIndex: TerminalFindIndex | null = null;
   private frame = 0;
   private synchronizedRenderTimer: number | null = null;
   private cursorTimer: number | null = null;
@@ -849,6 +842,7 @@ export class GhosttyTerminalSurface {
 
   write(data: string): void {
     if (this.disposed) return;
+    if (data.length > 0) this.findIndex = null;
     this.core.write(
       data,
       this.synchronizedRenderTimer === null
@@ -884,6 +878,7 @@ export class GhosttyTerminalSurface {
 
   resetAndWrite(data: string): void {
     if (this.disposed) return;
+    this.findIndex = null;
     this.keyboardEchoUntil = 0;
     this.cancelSynchronizedRenderTimer();
     this.lastMouseMotionData = null;
@@ -1047,6 +1042,7 @@ export class GhosttyTerminalSurface {
     if (cols === this.cols && rows === this.rows) return false;
     this.cols = cols;
     this.rows = rows;
+    this.findIndex = null;
     this.core.resize(cols, rows, this.metrics.width, this.metrics.height);
     this.forceFullRender = true;
     this.scrollbarDirty = true;
@@ -1161,28 +1157,42 @@ export class GhosttyTerminalSurface {
     this.requestRender();
   }
 
-  /** Matches in the scrollback and screen, top to bottom. A match does not span a soft wrap. */
-  findMatches(query: string): TerminalFindMatch[] {
-    if (query.length === 0) return [];
-    const previous = this.core.selectionRange();
-    const all = this.core.selectAll();
-    const text = all ? this.core.selectionText({ unwrap: false }) : "";
-    if (previous) {
-      this.core.setSelection({ ...previous.start, tag: 2 }, { ...previous.end, tag: 2 });
-    } else {
-      this.core.clearSelection();
+  clearFind(): void {
+    this.findIndex = null;
+  }
+
+  /** Start at the newest match, then navigate within the current scrollback. */
+  findMatch(
+    query: string,
+    current: TerminalFindMatch | null = null,
+    forward = false,
+  ): TerminalFindMatch | null {
+    if (!query) {
+      this.clearFind();
+      return null;
     }
-    if (!all) return [];
-    const matches: TerminalFindMatch[] = [];
-    text.split(/\r?\n/).forEach((line, offset) => {
-      // Ghostty's select-all starts after the first row's leading blanks; reveal reads the whole row.
-      const row = offset === 0 ? " ".repeat(all.start.x) + line : line;
-      const count = countThreadSearchOccurrences(row, query);
-      for (let index = 0; index < count; index += 1) {
-        matches.push({ row: all.start.y + offset, index });
+    if (this.findIndex?.query !== query) {
+      const previous = this.core.selectionRange();
+      try {
+        const all = this.core.selectAll();
+        if (!all) {
+          this.clearFind();
+          return null;
+        }
+        this.findIndex = new TerminalFindIndex(
+          query,
+          this.core.selectionText({ unwrap: false }),
+          all.start,
+        );
+      } finally {
+        if (previous) {
+          this.core.setSelection({ ...previous.start, tag: 2 }, { ...previous.end, tag: 2 });
+        } else {
+          this.core.clearSelection();
+        }
       }
-    });
-    return matches;
+    }
+    return this.findIndex.step(current, forward);
   }
 
   /** Scrolls a match into view and selects it, which paints it in the selection color. */
@@ -1238,6 +1248,7 @@ export class GhosttyTerminalSurface {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.findIndex = null;
     this.clearHoveredLink();
     this.stopObservingResize();
     this.stopObservingI18n();

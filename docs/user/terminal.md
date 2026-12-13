@@ -20,7 +20,7 @@ For a completed run on an existing Codex CLI instance, open **Continue in termin
 
 ## Search terminal output
 
-Focus a terminal and press `Ctrl+Shift+F` on Windows or Linux, or `Cmd+F` on macOS. Use the arrows in the search bar to move between matches. Press `Esc` to close the search. With focus outside the terminal, the project search shortcut keeps its normal behavior.
+Focus a terminal and press `Ctrl+Shift+F` on Windows or Linux, or `Cmd+F` on macOS. Search starts at the newest match. Use `Enter` for the next match and `Shift+Enter` for the previous one, or use the arrows in the search bar. After new output arrives, step again to include it. Press `Esc` to close the search. With focus outside the terminal, the project search shortcut keeps its normal behavior.
 
 ## Scrollback and navigation
 
