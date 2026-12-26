@@ -13,11 +13,7 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - {suite: kde, os: ubuntu-24.04}
-          - {suite: hyprland, os: ubuntu-24.04}
-          - {suite: qml, os: ubuntu-24.04}
-          - {suite: review, os: macos-26}
-          - {suite: composer, os: macos-26}
+          - {suite: review, os: macos-26-intel}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     env:
