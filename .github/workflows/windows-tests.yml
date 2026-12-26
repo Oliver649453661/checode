@@ -67,12 +67,31 @@ jobs:
             !/apps/mobile/modules/che-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
 
-      - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+      - name: Setup the project Node.js version
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: package.json
-          cache: false
-          run-install: false
+          package-manager-cache: false
+
+      - name: Install the project pnpm version
+        shell: pwsh
+        run: |
+          $manifest = Get-Content package.json -Raw | ConvertFrom-Json
+          if ((node -p 'process.versions.node') -ne $manifest.engines.node) { throw 'Wrong Node.js version' }
+          if ($manifest.packageManager -notmatch '^pnpm@(\d+\.\d+\.\d+)$') { throw 'Expected a pinned pnpm' }
+          $version = $Matches[1]
+          $prefix = Join-Path $env:RUNNER_TEMP 'project-pnpm'
+          New-Item -ItemType Directory -Path $prefix | Out-Null
+          Push-Location -LiteralPath $prefix
+          try {
+            npm install --prefix $prefix --cache "$prefix\cache" --no-audit --no-fund "pnpm@$version"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $bin = Join-Path $prefix 'node_modules\pnpm'
+            if ((& "$bin\pnpm.exe" --version) -ne $version) { throw 'Wrong pnpm version' }
+            $bin >> $env:GITHUB_PATH
+          } finally {
+            Pop-Location
+          }
 
       # The default gate needs only these workspaces and their dependency trees.
       # A manual package can rely on test helpers outside its declared workspace dependencies.
@@ -80,12 +99,18 @@ jobs:
         shell: pwsh
         run: |
           if ($env:TEST_GROUP -eq 'requested') {
-            vp install --frozen-lockfile
+            pnpm install --frozen-lockfile
           } elseif ($env:TEST_GROUP -eq 'desktop') {
-            vp install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/desktop..."
+            pnpm install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/desktop..."
           } else {
-            vp install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/scripts..." --filter "@cheche/shared..." --filter "@cheche/provider-setup..." --filter "che..."
+            pnpm install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/scripts..." --filter "@cheche/shared..." --filter "@cheche/provider-setup..." --filter "che..."
           }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Root is selected in every installation. Use its locked Vite+ from every workspace.
+          $bin = (Resolve-Path -LiteralPath 'node_modules\.bin').Path
+          $bin >> $env:GITHUB_PATH
+          Get-Command node, pnpm | Select-Object Name, Source
+          & "$bin\vp.cmd" --version
 
       - name: Check independence & NSIS package invariants on Windows
         if: matrix.group == 'core'
