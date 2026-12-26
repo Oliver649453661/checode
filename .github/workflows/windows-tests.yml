@@ -47,9 +47,17 @@ concurrency:
 
 jobs:
   test:
-    name: Windows Gate (${{ inputs.package || 'core + server' }})
+    name: ${{ inputs.package && format('Windows Gate ({0})', inputs.package) || format('Windows Tests ({0})', matrix.group) }}
     runs-on: windows-2025
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(inputs.package && '["requested"]' || '["core","desktop"]') }}
+    env:
+      TEST_GROUP: ${{ matrix.group }}
+      TEST_PACKAGE: ${{ inputs.package }}
+      TEST_FILES: ${{ inputs.files }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -70,25 +78,27 @@ jobs:
       # A manual package can rely on test helpers outside its declared workspace dependencies.
       - name: Install
         shell: pwsh
-        env:
-          TEST_PACKAGE: ${{ inputs.package }}
         run: |
-          if ($env:TEST_PACKAGE) {
+          if ($env:TEST_GROUP -eq 'requested') {
             vp install --frozen-lockfile
+          } elseif ($env:TEST_GROUP -eq 'desktop') {
+            vp install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/desktop..."
           } else {
-            vp install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/scripts..." --filter "@cheche/desktop..." --filter "@cheche/shared..." --filter "@cheche/provider-setup..." --filter "che..."
+            vp install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/scripts..." --filter "@cheche/shared..." --filter "@cheche/provider-setup..." --filter "che..."
           }
 
       - name: Check independence & NSIS package invariants on Windows
-        if: github.event_name != 'workflow_dispatch' || inputs.package == ''
+        if: matrix.group == 'core'
         shell: pwsh
         run: |
           pnpm audit:independence
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           vp test run scripts/audit-independence.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm pack:validate
 
       - name: Ensure Electron runtime is installed
-        if: github.event_name != 'workflow_dispatch' || inputs.package == '' || inputs.package == 'apps/desktop'
+        if: matrix.group == 'desktop' || inputs.package == 'apps/desktop'
         run: vp run --filter "@cheche/desktop" ensure:electron
 
       # `vp run ... test -- <files>` does not forward positional args to vitest,
@@ -100,19 +110,42 @@ jobs:
             $env:TEMP = $env:RUNNER_TEMP
             $env:TMP = $env:RUNNER_TEMP
           }
-          $package = '${{ inputs.package }}'
-          $files = '${{ inputs.files }}'
-          if ($package -eq '') {
-            vp run --parallel --concurrency-limit 4 --filter "@cheche/shared" --filter "@cheche/provider-setup" --filter "@cheche/desktop" test
+          $package = $env:TEST_PACKAGE
+          $files = $env:TEST_FILES
+          if ($env:TEST_GROUP -eq 'desktop') {
+            vp run --filter "@cheche/desktop" test
+          } elseif ($env:TEST_GROUP -eq 'core') {
+            vp run --parallel --concurrency-limit 4 --filter "@cheche/shared" --filter "@cheche/provider-setup" test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Push-Location apps/server
             try {
               vp test run src/provider/ManagedRecipeInstallation.test.ts src/orchestration-v2/ContextHandoffService.test.ts
             } finally {
               Pop-Location
             }
-          } elseif ($files -eq '') {
+          } elseif (-not $files) {
             vp run --filter "./$package" test
           } else {
-            Set-Location $package
-            vp test run $files.Split(' ')
+            $scriptsDir = Join-Path $PWD.Path 'scripts'
+            Set-Location -LiteralPath $package -ErrorAction Stop
+            if ($PWD.Path -eq $scriptsDir) {
+              # Match scripts/package.json so explicit files use the same setup and test budget.
+              if ([string]::IsNullOrWhiteSpace($files)) { throw 'Expected test files' }
+              vp test run --config ../vite.config.ts --dir . ($files.Trim() -split '\s+')
+            } else {
+              vp test run ($files.Trim() -split '\s+')
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+  gate:
+    name: ${{ inputs.package && 'Windows group summary' || 'Windows Gate (core + server)' }}
+    if: always() && !inputs.package
+    needs: test
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Require both groups
+        shell: pwsh
+        run: |
+          if ('${{ needs.test.result }}' -ne 'success') { exit 1 }
