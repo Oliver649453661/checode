@@ -91,11 +91,20 @@ jobs:
         if: matrix.group == 'core'
         shell: pwsh
         run: |
-          pnpm audit:independence
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          vp test run scripts/audit-independence.test.ts
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm pack:validate
+          $auditTests = Start-Job -WorkingDirectory $PWD.Path -ScriptBlock {
+            $ErrorActionPreference = 'Stop'
+            vp test run scripts/audit-independence.test.ts
+            if ($LASTEXITCODE -ne 0) { throw "Independence tests exited $LASTEXITCODE" }
+          }
+          try {
+            pnpm audit:independence
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            pnpm pack:validate
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Receive-Job -Job $auditTests -Wait -AutoRemoveJob -ErrorAction Stop
+            if ($auditTests.State -ne 'Completed') { throw "Independence tests did not finish" }
+          }
 
       - name: Ensure Electron runtime is installed
         if: matrix.group == 'desktop' || inputs.package == 'apps/desktop'
