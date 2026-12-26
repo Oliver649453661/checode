@@ -193,11 +193,12 @@ export function projectedRowBoundedSnapshotEncodedBytes(
   row: OrchestrationV2ProjectedTurnItem,
   threadId: ThreadId | string,
 ): number {
-  const rowBytes = projectedRowEncodedBytes(row);
   if (row.visibility === "local" || String(row.sourceThreadId) === String(threadId)) {
-    return rowBytes + bytesOfJson(row.item);
+    // Count the envelope without serializing the item again. JSON null occupies four bytes.
+    const envelopeBytes = bytesOfJson({ ...row, item: null }) - 4;
+    return envelopeBytes + 2 * bytesOfJson(row.item);
   }
-  return rowBytes;
+  return projectedRowEncodedBytes(row);
 }
 
 function renumberPositions<Row extends HistoryRow>(items: ReadonlyArray<Row>): Row[] {
