@@ -425,11 +425,11 @@ const make = Effect.gen(function* () {
               remoteStartQueuedAt: null,
               endedAt:
                 input.kind === "live_activity_end"
-                  ? input.deliveredAt
+                  ? sql`excluded.ended_at`
                   : relayLiveActivities.endedAt,
-              lastAggregateJson: aggregateJson,
-              lastLiveActivityDeliveryAt: input.deliveredAt,
-              updatedAt: input.deliveredAt,
+              lastAggregateJson: sql`excluded.last_aggregate_json`,
+              lastLiveActivityDeliveryAt: sql`excluded.last_live_activity_delivery_at`,
+              updatedAt: sql`excluded.updated_at`,
             },
           });
       }).pipe(
