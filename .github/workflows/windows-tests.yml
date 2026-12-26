@@ -67,12 +67,73 @@ jobs:
             !/apps/mobile/modules/che-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
 
+      - name: Resolve the pinned toolchain
+        id: toolchain
+        shell: pwsh
+        run: |
+          $manifest = Get-Content package.json -Raw | ConvertFrom-Json
+          $match = Select-String -Path pnpm-workspace.yaml -Pattern '^  vite-plus: (\d+\.\d+\.\d+)$'
+          $node = $manifest.engines.node
+          $pm = $manifest.packageManager
+          if ($match.Count -ne 1 -or $node -notmatch '^\d+\.\d+\.\d+$' -or $pm -notmatch '^pnpm@\d+\.\d+\.\d+$') { return }
+          $vp = $match.Matches[0].Groups[1].Value
+          "node=$node" >> $env:GITHUB_OUTPUT
+          "vp=$vp" >> $env:GITHUB_OUTPUT
+          "key=vp-250f29ce-$env:RUNNER_OS-$env:RUNNER_ARCH-$vp-$node-$pm-exact" >> $env:GITHUB_OUTPUT
+
+      - name: Restore Vite+
+        id: restore
+        if: steps.toolchain.outputs.key != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.vite-plus
+          key: ${{ steps.toolchain.outputs.key }}
+
+      - name: Activate the restored toolchain
+        id: activate
+        if: steps.restore.outputs.cache-hit == 'true'
+        shell: pwsh
+        env:
+          NODE_VERSION: ${{ steps.toolchain.outputs.node }}
+          VP_VERSION: ${{ steps.toolchain.outputs.vp }}
+        run: |
+          $bin = Join-Path $HOME '.vite-plus\bin'
+          try {
+            $PSNativeCommandUseErrorActionPreference = $true
+            $cli = Join-Path $HOME '.vite-plus\current\node_modules\vite-plus'
+            if ((Get-Content "$cli\package.json" -Raw | ConvertFrom-Json).version -ne $env:VP_VERSION) { throw 'Unexpected Vite+ version' }
+            & "$bin\vp.exe" env use $env:NODE_VERSION
+            & "$bin\node.exe" -e "require(process.argv[1])" "$cli\binding\index.cjs"
+            if ((& "$bin\node.exe" -p 'process.versions.node') -ne $env:NODE_VERSION) { throw 'Unexpected Node.js version' }
+            "$bin" >> $env:GITHUB_PATH
+            'ready=true' >> $env:GITHUB_OUTPUT
+          } catch {
+            Write-Warning 'Toolchain validation failed. Running the normal installer.'
+            exit 0
+          }
+
       - name: Setup Vite+
+        if: steps.activate.outputs.ready != 'true'
         uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
         with:
           node-version-file: package.json
           cache: false
           run-install: false
+
+      # Save before any project install scripts or tests run. PRs only restore.
+      - name: Fetch pnpm
+        id: prefetch
+        if: >-
+          matrix.group == 'core' && steps.toolchain.outputs.key != '' && steps.restore.outputs.cache-hit != 'true' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner))
+        run: vp pm cache dir
+
+      - name: Save Vite+
+        if: steps.prefetch.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.vite-plus
+          key: ${{ steps.toolchain.outputs.key }}
 
       # The default gate needs only these workspaces and their dependency trees.
       # A manual package can rely on test helpers outside its declared workspace dependencies.
