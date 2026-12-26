@@ -85,7 +85,9 @@ jobs:
         shell: pwsh
         run: |
           pnpm audit:independence
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           vp test run scripts/audit-independence.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm pack:validate
 
       - name: Ensure Electron runtime is installed
@@ -105,6 +107,7 @@ jobs:
           $files = '${{ inputs.files }}'
           if ($package -eq '') {
             vp run --parallel --concurrency-limit 4 --filter "@cheche/shared" --filter "@cheche/provider-setup" --filter "@cheche/desktop" test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Push-Location apps/server
             try {
               vp test run src/provider/ManagedRecipeInstallation.test.ts src/orchestration-v2/ContextHandoffService.test.ts
