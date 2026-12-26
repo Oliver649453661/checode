@@ -5,7 +5,12 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
-import { matchesTestPath, readRunSummary, relativeTestPath } from "./lib/cached-tests.ts";
+import {
+  matchesTestPath,
+  readRunSummary,
+  relativeTestPath,
+  uncachedTestFiles,
+} from "./lib/cached-tests.ts";
 
 const root = NodePath.resolve(import.meta.dirname, "..");
 const { values, positionals } = NodeUtil.parseArgs({
@@ -87,7 +92,11 @@ const env = {
     run,
     files,
     groupSize,
-    uncached: values.uncached.map((file) => relativeTestPath(root, NodePath.resolve(file))),
+    uncached: uncachedTestFiles(
+      files,
+      values.uncached.map((file) => relativeTestPath(root, NodePath.resolve(file))),
+      process.env,
+    ),
   }),
 };
 const started = performance.now();

@@ -82,6 +82,33 @@ export function matchesTestPath(file: string, filters: Array<string>) {
   );
 }
 
+// Cached tasks have no declared outputs. A replay cannot regenerate benchmark reports.
+export function uncachedTestFiles(
+  files: readonly string[],
+  requested: readonly string[],
+  env: NodeJS.ProcessEnv,
+): string[] {
+  const key = (file: string) => (NodePath.sep === "\\" ? file.toLowerCase() : file);
+  const excluded = new Set(requested.map(key));
+  if (
+    env.CHECODE_CLIENT_WIRE_BENCHMARK_REPORT_PATH ||
+    env.CHECODE_CLIENT_WIRE_BENCHMARK_RESULT_PATH
+  ) {
+    excluded.add(key("packages/client-runtime/src/state/wireEfficiency.test.ts"));
+  }
+  if (env.CHECODE_WIRE_BENCHMARK_REPORT_PATH || env.CHECODE_WIRE_BENCHMARK_RESULT_PATH) {
+    excluded.add(key("apps/server/integration/wireTransferBenchmark.integration.test.ts"));
+  }
+  if (
+    env.CHECODE_TRANSFER_BUDGET_REPORT_PATH ||
+    env.CHECODE_TRANSFER_BUDGET_RESULT_PATH ||
+    env.CHECODE_TRANSFER_BUDGET_SCENARIOS_PATH
+  ) {
+    excluded.add(key("apps/server/integration/transferBudgetV2.integration.test.ts"));
+  }
+  return files.filter((file) => excluded.has(key(file)));
+}
+
 export function cachedTestTasks(
   raw: string | undefined,
   root = NodePath.resolve(import.meta.dirname, "../.."),
