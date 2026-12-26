@@ -44,10 +44,30 @@ export function splitSocketFrame(
 ): Arr.NonEmptyReadonlyArray<string> {
   // UTF-8 spends at most 3 bytes on a UTF-16 code unit.
   if (frame.length * 3 <= partBytes) return [frame];
+  const canEncode =
+    partBytes === SOCKET_FRAME_PART_BYTES &&
+    typeof process !== "undefined" &&
+    typeof process.versions?.node === "string" &&
+    typeof Buffer !== "undefined" &&
+    typeof Buffer.byteLength === "function" &&
+    typeof TextEncoder === "function" &&
+    typeof TextEncoder.prototype.encodeInto === "function";
+  if (canEncode && frame.length < partBytes && Buffer.byteLength(frame) < partBytes) return [frame];
+  const native = canEncode
+    ? { encoder: new TextEncoder(), block: new Uint8Array(partBytes - PART_PREFIX.length) }
+    : undefined;
   const parts: Array<string> = [];
   let start = 0;
   let bytes = PART_PREFIX.length;
   for (let index = 0; index < frame.length;) {
+    if (native && index === start) {
+      const slice = frame.slice(index, index + native.block.length);
+      const { read, written } = native.encoder.encodeInto(slice, native.block);
+      index += read;
+      bytes += written;
+      if (index === frame.length) break;
+      // A short native read can still leave room for another code point.
+    }
     const code = frame.charCodeAt(index);
     const pair = isSurrogatePairAt(frame, index, code);
     const size = pair ? 4 : code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
@@ -55,6 +75,7 @@ export function splitSocketFrame(
       parts.push(PART_PREFIX + frame.slice(start, index));
       start = index;
       bytes = PART_PREFIX.length;
+      if (native) continue;
     }
     bytes += size;
     index += pair ? 2 : 1;
