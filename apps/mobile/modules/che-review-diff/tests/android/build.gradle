@@ -22,6 +22,13 @@ dependencies {
   testImplementation 'org.robolectric:android-all:15-robolectric-12650502'
   androidTestAars 'androidx.test:monitor:1.8.0@aar'
   androidTestAars 'androidx.test.espresso:espresso-idling-resource:3.7.0@aar'
+  // The canvas uses ReactFontManager. Only the real release classes are needed on the JVM.
+  androidTestAars('com.facebook.react:react-android:0.88.1') {
+    transitive = false
+    attributes {
+      attribute(Attribute.of('com.android.build.api.attributes.BuildTypeAttr', String), 'release')
+    }
+  }
   testImplementation files(layout.buildDirectory.dir('android-test-jars').map {
     fileTree(it) { include '**/*.jar' }
   })
