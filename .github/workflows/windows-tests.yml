@@ -84,7 +84,8 @@ jobs:
           } elseif ($env:TEST_GROUP -eq 'desktop') {
             vp install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/desktop..."
           } else {
-            vp install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/scripts..." --filter "@cheche/shared..." --filter "@cheche/provider-setup..." --filter "che..."
+            # The two server suites do not build or serve the web workspace.
+            vp install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/scripts..." --filter "@cheche/shared..." --filter "@cheche/provider-setup..." --filter "che..." --filter "!@cheche/web"
           }
 
       - name: Check independence & NSIS package invariants on Windows
