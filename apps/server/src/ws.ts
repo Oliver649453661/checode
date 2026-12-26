@@ -1550,6 +1550,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         ),
       );
       // An idle thread's cursor sits at its own high-water: nothing was missed, so replay nothing.
+      if (input.afterSequence === highWater) return initialThenLive([], highWater);
       if (
         input.afterSequence > highWater ||
         (input.afterSequence < highWater && input.afterSequence < prunedThrough)
