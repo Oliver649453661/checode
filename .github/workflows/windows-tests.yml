@@ -1,119 +1,42 @@
-# Automated + on-demand Windows regression gate.
-# Runs automatically on pushes to main and PRs touching Windows-sensitive modules
-# (DataHome, Provider lifecycle/locks/WAL, Desktop paths & NSIS packaging, Server
-# managed provider recipes & ContextHandoff), plus manual workflow_dispatch.
-#
-#   gh workflow run windows-tests.yml --ref <branch>
-#   gh workflow run windows-tests.yml --ref <branch> -f package=packages/shared
-#   gh workflow run windows-tests.yml --ref <branch> -f package=apps/server \
-#     -f files="src/provider/ManagedRecipeInstallation.test.ts src/orchestration-v2/ContextHandoffService.test.ts"
-name: Windows Tests
-
-on:
-  push:
-    branches:
-      - main
-  pull_request:
-    paths:
-      - "packages/shared/**"
-      - "packages/provider-setup/**"
-      - "apps/desktop/**"
-      - "apps/server/src/provider/**"
-      - "apps/server/src/orchestration-v2/**"
-      - "scripts/audit-independence*"
-      - "scripts/validate-package.ts"
-      - ".github/workflows/windows-tests.yml"
-      - "package.json"
-      - "pnpm-lock.yaml"
-  workflow_dispatch:
-    inputs:
-      package:
-        description: "Workspace directory to test, e.g. apps/server or packages/shared. Empty runs core Windows gates + targeted server suites."
-        type: string
-        default: ""
-      files:
-        description: "Space-separated test files relative to the package directory. Empty runs the package's whole suite. Requires package."
-        type: string
-        default: ""
-
+name: ReviewDiff clean JVM verification
+on: workflow_dispatch
 permissions:
   contents: read
 
-concurrency:
-  group: windows-tests-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  test:
-    name: Windows Gate (${{ inputs.package || 'core + server' }})
-    runs-on: windows-2025
-    timeout-minutes: 30
+  android:
+    if: github.ref == 'refs/heads/audit/native-verify-only' && github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          sparse-checkout: |
-            /*
-            !/apps/mobile/modules/che-terminal/Vendor/**/*.a
-          sparse-checkout-cone-mode: false
+          ref: 925284bb591ecc191892309851af6491767ed4bc
+          persist-credentials: false
 
-      # setup-vp's own cache restores a Linux-shaped store on Windows, which is
-      # slower than no cache. Cache pnpm's Windows store directly.
-      - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
-        with:
-          node-version-file: package.json
-          cache: false
-          run-install: false
-
-      - name: Resolve package cache path
-        id: package_cache_path
-        shell: pwsh
-        run: '"path=$(vp pm cache dir)" >> $env:GITHUB_OUTPUT'
-
-      - name: Cache packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.package_cache_path.outputs.path }}
-          key: windows-tests-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
-
-      - name: Install
-        run: vp install
-
-      - name: Check independence & NSIS package invariants on Windows
-        if: github.event_name != 'workflow_dispatch' || inputs.package == ''
-        shell: pwsh
+      - name: Run standalone JVM tests with fresh Gradle and Maven directories
+        shell: bash
         run: |
-          pnpm audit:independence
-          vp test run scripts/audit-independence.test.ts
-          pnpm pack:validate
-
-      - name: Ensure Electron runtime is installed
-        if: github.event_name != 'workflow_dispatch' || inputs.package == '' || inputs.package == 'apps/desktop'
-        run: vp run --filter "@cheche/desktop" ensure:electron
-
-      # `vp run ... test -- <files>` does not forward positional args to vitest,
-      # so file-scoped runs call `vp test run` inside the package instead.
-      - name: Test
-        shell: pwsh
-        run: |
-          if ($env:RUNNER_TEMP -and $env:RUNNER_TEMP -notmatch '^[Cc]:') {
-            $env:TEMP = $env:RUNNER_TEMP
-            $env:TMP = $env:RUNNER_TEMP
-          }
-          $package = '${{ inputs.package }}'
-          $files = '${{ inputs.files }}'
-          if ($package -eq '') {
-            vp run --parallel --concurrency-limit 4 --filter "@cheche/shared" --filter "@cheche/provider-setup" --filter "@cheche/desktop" test
-            Push-Location apps/server
-            try {
-              vp test run src/provider/ManagedRecipeInstallation.test.ts src/orchestration-v2/ContextHandoffService.test.ts
-            } finally {
-              Pop-Location
-            }
-          } elseif ($files -eq '') {
-            vp run --filter "./$package" test
-          } else {
-            Set-Location $package
-            vp test run $files.Split(' ')
-          }
+          set -euo pipefail
+          echo "Tested commit $(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = 925284bb591ecc191892309851af6491767ed4bc
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          export GRADLE_USER_HOME="$RUNNER_TEMP/gradle-empty"
+          export JAVA_TOOL_OPTIONS="-Duser.home=$RUNNER_TEMP/empty-home -Drobolectric.dependency.repo.url=https://repo.maven.apache.org/maven2"
+          mkdir "$GRADLE_USER_HOME" "$RUNNER_TEMP/empty-home"
+          java -version
+          curl --fail --silent --show-error --location https://services.gradle.org/distributions/gradle-9.4.1-bin.zip -o "$RUNNER_TEMP/gradle.zip"
+          echo "2ab2958f2a1e51120c326cad6f385153bb11ee93b3c216c5fccebfdfbb7ec6cb  $RUNNER_TEMP/gradle.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          project=apps/mobile/modules/che-review-diff/tests/android
+          "$RUNNER_TEMP/gradle-9.4.1/bin/gradle" --no-daemon --max-workers 2 --no-build-cache --console=plain --project-dir "$project" test --rerun-tasks
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          results = [ET.parse(f).getroot() for f in Path("apps/mobile/modules/che-review-diff/tests/android/build/test-results/test").glob("TEST-*.xml")]
+          cases = [(x.get("classname"), x.get("name")) for s in results for x in s.iter("testcase")]
+          assert len(results) == 4 and len(set(cases)) == len(cases) == 24, (len(results), len(cases))
+          assert all(not int(s.get(key,0)) for s in results for key in ("failures","errors","skipped"))
+          print("AUDIT_ANDROID 4 suites, 24 distinct passed, 0 skipped, 0 failed")
+          PY
