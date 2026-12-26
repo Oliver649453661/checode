@@ -88,4 +88,23 @@ describe("collapseBinaryFormatPatches", () => {
       ].join("\n"),
     );
   });
+
+  it("skips header-like hunk lines until the next complete file boundary", () => {
+    const text = [
+      "diff --git a/notes b/notes",
+      "--- a/notes",
+      "+++ b/notes",
+      "@@ -1 +1 @@",
+      "--- a/fake.png",
+      "+++ b/fake.png",
+      "diff --combined notes",
+      "--- a/also-fake.pdf",
+      "+++ b/also-fake.pdf",
+      "diff --git a/real.pdf b/real.pdf",
+    ].join("\n");
+    const patch = text + "\n--- a/real.pdf\n+++ b/real.pdf\n@@ -1 +1 @@\n-old\n+new";
+    expect(collapseBinaryFormatPatches(patch)).toBe(
+      text + "\nBinary files a/real.pdf and b/real.pdf differ",
+    );
+  });
 });
