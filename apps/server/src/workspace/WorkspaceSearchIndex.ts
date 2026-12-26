@@ -1503,6 +1503,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         const result = yield* Effect.promise(async () => {
           try {
             return await finder.directorySearchAsync("", {
+              includeScores: false,
               pageIndex,
               pageSize: SYMLINK_DIRECTORY_PAGE_SIZE,
             });
@@ -1901,7 +1902,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         "",
         WORKSPACE_INDEX_PAGE_SIZE,
         "mixedSearch",
-        (pageSize) => finder.mixedSearchAsync("", { pageSize }),
+        (pageSize) => finder.mixedSearchAsync("", { includeScores: false, pageSize }),
         mixedItemPath,
       );
       const mapped = mapMixedSearchResult(result, WORKSPACE_INDEX_MAX_ENTRIES, hostIsWindows);
@@ -1943,7 +1944,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           query,
           size,
           "fileSearch",
-          (fetchSize) => finder.fileSearchAsync(fileQuery, { pageSize: fetchSize }),
+          (fetchSize) =>
+            finder.fileSearchAsync(fileQuery, { includeScores: false, pageSize: fetchSize }),
           (item: FileItem) => item.relativePath,
         );
       // Adding a constraint changes fff's lone-path parse; offset pages can skip tied matches.
@@ -1962,7 +1964,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         result.totalMatched > 0
       ) {
         const unfiltered = yield* runSearch(query, 1, "fileSearch", () =>
-          finder.fileSearchAsync(query, { pageSize: 1 }),
+          finder.fileSearchAsync(query, { includeScores: false, pageSize: 1 }),
         );
         if (unfiltered.totalMatched > FFF_FILENAME_FALLBACK_MAX_MATCHES) {
           result = yield* searchFiles(query, WORKSPACE_INDEX_PAGE_SIZE);
@@ -1975,7 +1977,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         query,
         pageSize,
         "directorySearch",
-        (size) => finder.directorySearchAsync(query, { pageSize: size }),
+        (size) => finder.directorySearchAsync(query, { includeScores: false, pageSize: size }),
         (item) => item.relativePath,
       );
       return merge(mapDirectorySearchResult(result, indexLimit, hostIsWindows));
@@ -1984,7 +1986,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       query,
       pageSize,
       "mixedSearch",
-      (size) => finder.mixedSearchAsync(query, { pageSize: size }),
+      (size) => finder.mixedSearchAsync(query, { includeScores: false, pageSize: size }),
       mixedItemPath,
     );
     return merge(mapMixedSearchResult(result, indexLimit, hostIsWindows));

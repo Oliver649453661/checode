@@ -1,5 +1,5 @@
 diff --git a/dist/fff-api.d.ts b/dist/fff-api.d.ts
-index 0f90eedca20655ccd30b8f28e433b2094341fbdf..c2ef86927d6e3ab0e8584330fa0ac3fdacc06cf5 100644
+index 0f90eedca20655ccd30b8f28e433b2094341fbdf..d21be0d5174e938edb89bfde62073dc3c8a52882 100644
 --- a/dist/fff-api.d.ts
 +++ b/dist/fff-api.d.ts
 @@ -199,7 +199,7 @@ export type Location = {
@@ -7,7 +7,7 @@ index 0f90eedca20655ccd30b8f28e433b2094341fbdf..c2ef86927d6e3ab0e8584330fa0ac3fd
      /** Matched file items */
      items: FileItem[];
 -    /** Corresponding scores for each item */
-+    /** Corresponding scores for each item. Empty when the page has more than 200 items (patched in T3 Code to skip per-item score FFI calls). */
++    /** Corresponding scores for each item. Empty above 200 items or when an async search requests includeScores: false. */
      scores: Score[];
      /** Total number of files that matched */
      totalMatched: number;
@@ -16,7 +16,7 @@ index 0f90eedca20655ccd30b8f28e433b2094341fbdf..c2ef86927d6e3ab0e8584330fa0ac3fd
      /** Matched directory items */
      items: DirItem[];
 -    /** Corresponding scores for each item */
-+    /** Corresponding scores for each item. Empty when the page has more than 200 items (patched in T3 Code to skip per-item score FFI calls). */
++    /** Corresponding scores for each item. Empty above 200 items or when an async search requests includeScores: false. */
      scores: Score[];
      /** Total number of directories that matched */
      totalMatched: number;
@@ -25,12 +25,12 @@ index 0f90eedca20655ccd30b8f28e433b2094341fbdf..c2ef86927d6e3ab0e8584330fa0ac3fd
      /** Matched items (files and directories interleaved by score) */
      items: MixedItem[];
 -    /** Corresponding scores for each item */
-+    /** Corresponding scores for each item. Empty when the page has more than 200 items (patched in T3 Code to skip per-item score FFI calls). */
++    /** Corresponding scores for each item. Empty above 200 items or when an async search requests includeScores: false. */
      scores: Score[];
      /** Total number of items (files + dirs) that matched */
      totalMatched: number;
 diff --git a/dist/finder.d.ts b/dist/finder.d.ts
-index 452102d720cc19b0560cfc9e2f1a320687047c92..704b52c3d076c50c3bf15e96a574385c9862670c 100644
+index 452102d720cc19b0560cfc9e2f1a320687047c92..e16ee83800874663ef1dad60b71a75f8a2daa3bb 100644
 --- a/dist/finder.d.ts
 +++ b/dist/finder.d.ts
 @@ -242,6 +242,18 @@ export declare class FileFinder implements FileFinderApi {
@@ -42,11 +42,11 @@ index 452102d720cc19b0560cfc9e2f1a320687047c92..704b52c3d076c50c3bf15e96a574385c
 +     */
 +    scanFilesAsync(): Promise<Result<void>>;
 +    /** `fileSearch` without blocking the JS thread. Patched in T3 Code. */
-+    fileSearchAsync(query: string, options?: SearchOptions): Promise<Result<SearchResult>>;
++    fileSearchAsync(query: string, options?: SearchOptions & { includeScores?: boolean }): Promise<Result<SearchResult>>;
 +    /** `directorySearch` without blocking the JS thread. Patched in T3 Code. */
-+    directorySearchAsync(query: string, options?: DirSearchOptions): Promise<Result<DirSearchResult>>;
++    directorySearchAsync(query: string, options?: DirSearchOptions & { includeScores?: boolean }): Promise<Result<DirSearchResult>>;
 +    /** `mixedSearch` without blocking the JS thread. Patched in T3 Code. */
-+    mixedSearchAsync(query: string, options?: SearchOptions): Promise<Result<MixedSearchResult>>;
++    mixedSearchAsync(query: string, options?: SearchOptions & { includeScores?: boolean }): Promise<Result<MixedSearchResult>>;
 +    /** `grep` without blocking the JS thread. Patched in T3 Code. */
 +    grepAsync(query: string, options?: GrepOptions): Promise<Result<GrepResult>>;
      /**
@@ -73,7 +73,7 @@ index 452102d720cc19b0560cfc9e2f1a320687047c92..704b52c3d076c50c3bf15e96a574385c
       * Get health check information.
       *
 diff --git a/dist/index.js b/dist/index.js
-index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917eab68fa806 100644
+index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..8b24c022e44d8c3dd67015bf6547a2018f4ed7f3 100644
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -1,7 +1,7 @@
@@ -263,11 +263,20 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
  }
  function ptrOffset(base, bytes) {
    return load({
+@@ -726,7 +759,7 @@ function parseGrepResult(rawPtr) {
+   }
+   return { ok: true, value: grepResult };
+ }
+-function parseSearchResult(rawPtr) {
++function parseSearchResult(rawPtr, wantScores = true) {
+   loadLibrary();
+   const [envelope] = restorePointer({
+     retType: [FFF_RESULT_STRUCT],
 @@ -766,6 +799,7 @@ function parseSearchResult(rawPtr) {
    }
    const items = [];
    const scores = [];
-+  const includeScores = count <= 200;
++  const includeScores = wantScores && count <= 200;
    for (let i = 0; i < count; i++) {
      const rawItem = callAccessor(
        "fff_search_result_get_item",
@@ -294,11 +303,20 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
    }
    load({
      library: LIBRARY_KEY,
+@@ -800,7 +836,7 @@ function parseSearchResult(rawPtr) {
+   }
+   return { ok: true, value: result };
+ }
+-function parseDirSearchResult(rawPtr) {
++function parseDirSearchResult(rawPtr, wantScores = true) {
+   loadLibrary();
+   const [envelope] = restorePointer({
+     retType: [FFF_RESULT_STRUCT],
 @@ -824,6 +860,7 @@ function parseDirSearchResult(rawPtr) {
    const count = sr.count;
    const items = [];
    const scores = [];
-+  const includeScores = count <= 200;
++  const includeScores = wantScores && count <= 200;
    for (let i = 0; i < count; i++) {
      const rawItem = callAccessor(
        "fff_dir_search_result_get_item",
@@ -325,11 +343,20 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
    }
    load({
      library: LIBRARY_KEY,
+@@ -857,7 +896,7 @@ function parseDirSearchResult(rawPtr) {
+     }
+   };
+ }
+-function parseMixedSearchResult(rawPtr) {
++function parseMixedSearchResult(rawPtr, wantScores = true) {
+   loadLibrary();
+   const [envelope] = restorePointer({
+     retType: [FFF_RESULT_STRUCT],
 @@ -897,6 +936,7 @@ function parseMixedSearchResult(rawPtr) {
    }
    const items = [];
    const scores = [];
-+  const includeScores = count <= 200;
++  const includeScores = wantScores && count <= 200;
    for (let i = 0; i < count; i++) {
      const rawItem = callAccessor(
        "fff_mixed_search_result_get_item",
@@ -361,7 +388,7 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
    return { ok: true, value: result };
  }
 -function ffiSearch(handle, query, currentFile, maxThreads, pageIndex, pageSize, comboBoostMultiplier, minComboCount) {
-+function ffiSearch(handle, query, currentFile, maxThreads, pageIndex, pageSize, comboBoostMultiplier, minComboCount, onNativeThread = false) {
++function ffiSearch(handle, query, currentFile, maxThreads, pageIndex, pageSize, comboBoostMultiplier, minComboCount, onNativeThread = false, includeScores = true) {
    loadLibrary();
    const rawPtr = load({
      library: LIBRARY_KEY,
@@ -374,7 +401,7 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
 +    runInNewThread: onNativeThread
    });
 -  return parseSearchResult(rawPtr);
-+  return onNativeThread ? rawPtr.then(parseSearchResult) : parseSearchResult(rawPtr);
++  return onNativeThread ? rawPtr.then((ptr) => parseSearchResult(ptr, includeScores)) : parseSearchResult(rawPtr);
  }
  function ffiGlob(handle, pattern, currentFile, maxThreads, pageIndex, pageSize) {
    loadLibrary();
@@ -383,7 +410,7 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
    return parseSearchResult(rawPtr);
  }
 -function ffiSearchDirectories(handle, query, currentFile, maxThreads, pageIndex, pageSize) {
-+function ffiSearchDirectories(handle, query, currentFile, maxThreads, pageIndex, pageSize, onNativeThread = false) {
++function ffiSearchDirectories(handle, query, currentFile, maxThreads, pageIndex, pageSize, onNativeThread = false, includeScores = true) {
    loadLibrary();
    const rawPtr = load({
      library: LIBRARY_KEY,
@@ -396,10 +423,10 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
 +    runInNewThread: onNativeThread
    });
 -  return parseDirSearchResult(rawPtr);
-+  return onNativeThread ? rawPtr.then(parseDirSearchResult) : parseDirSearchResult(rawPtr);
++  return onNativeThread ? rawPtr.then((ptr) => parseDirSearchResult(ptr, includeScores)) : parseDirSearchResult(rawPtr);
  }
 -function ffiSearchMixed(handle, query, currentFile, maxThreads, pageIndex, pageSize, comboBoostMultiplier, minComboCount) {
-+function ffiSearchMixed(handle, query, currentFile, maxThreads, pageIndex, pageSize, comboBoostMultiplier, minComboCount, onNativeThread = false) {
++function ffiSearchMixed(handle, query, currentFile, maxThreads, pageIndex, pageSize, comboBoostMultiplier, minComboCount, onNativeThread = false, includeScores = true) {
    loadLibrary();
    const rawPtr = load({
      library: LIBRARY_KEY,
@@ -412,7 +439,7 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
 +    runInNewThread: onNativeThread
    });
 -  return parseMixedSearchResult(rawPtr);
-+  return onNativeThread ? rawPtr.then(parseMixedSearchResult) : parseMixedSearchResult(rawPtr);
++  return onNativeThread ? rawPtr.then((ptr) => parseMixedSearchResult(ptr, includeScores)) : parseMixedSearchResult(rawPtr);
  }
 -function ffiLiveGrep(handle, query, mode, maxFileSize, maxMatchesPerFile, smartCase, fileOffset, pageLimit, timeBudgetMs, enforceTimeBudget, beforeContext, afterContext, classifyDefinitions) {
 +function ffiLiveGrep(handle, query, mode, maxFileSize, maxMatchesPerFile, smartCase, fileOffset, pageLimit, timeBudgetMs, enforceTimeBudget, beforeContext, afterContext, classifyDefinitions, onNativeThread = false) {
@@ -456,7 +483,7 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
    constructor(handle) {
      this.handle = handle;
    }
-@@ -1485,11 +1539,147 @@ var FileFinder = class _FileFinder {
+@@ -1485,12 +1539,151 @@ var FileFinder = class _FileFinder {
    destroy() {
      if (this.handle !== null) {
        const handle = this.handle;
@@ -478,8 +505,8 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
 +      } else {
 +        release();
 +      }
-+    }
-+  }
+     }
+   }
 +  /**
 +   * Patched in T3 Code: runs a handle-only call on a libuv pool thread so waiting on fff's
 +   * picker lock never blocks the JS thread. Concurrent callers share one call, so one finder
@@ -525,7 +552,8 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
 +      options?.pageSize ?? 0,
 +      options?.comboBoostMultiplier ?? 0,
 +      options?.minComboCount ?? 0,
-+      true
++      true,
++      options?.includeScores !== false
 +    ));
 +  }
 +  /** Patched in T3 Code: `directorySearch` without blocking the JS thread. */
@@ -537,7 +565,8 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
 +      options?.maxThreads ?? 0,
 +      options?.pageIndex ?? 0,
 +      options?.pageSize ?? 0,
-+      true
++      true,
++      options?.includeScores !== false
 +    ));
 +  }
 +  /** Patched in T3 Code: `mixedSearch` without blocking the JS thread. */
@@ -551,7 +580,8 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
 +      options?.pageSize ?? 0,
 +      options?.comboBoostMultiplier ?? 0,
 +      options?.minComboCount ?? 0,
-+      true
++      true,
++      options?.includeScores !== false
 +    ));
 +  }
 +  /**
@@ -561,7 +591,7 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
 +  watchAsync(callback, options) {
 +    if (typeof callback !== "function") {
 +      return Promise.resolve(err("watch callback must be a function"));
-     }
++    }
 +    const ignore = options?.ignore ?? [];
 +    return this.searchOnNativeThread(async (handle) => {
 +      const registered = ensureWatchCallbackRegistered(handle);
@@ -604,10 +634,11 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
 +      options?.classifyDefinitions ?? false,
 +      true
 +    ));
-   }
++  }
    /**
     * Check if this instance has been destroyed.
-@@ -1757,6 +1947,18 @@ var FileFinder = class _FileFinder {
+    */
+@@ -1757,6 +1950,18 @@ var FileFinder = class _FileFinder {
      if (!guard.ok) return guard;
      return ffiScanFiles(guard.value);
    }
@@ -626,7 +657,7 @@ index 7c1d722eabc8d8eb98998eb48c5fe9d70b749d10..69bfa2cc9023103f52cc469bbec917ea
    /**
     * Check if a scan is currently in progress.
     */
-@@ -1838,7 +2040,8 @@ var FileFinder = class _FileFinder {
+@@ -1838,7 +2043,8 @@ var FileFinder = class _FileFinder {
      if (!guard.ok) return guard;
      const deadline = Date.now() + timeoutMs;
      while (true) {
