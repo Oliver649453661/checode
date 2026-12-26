@@ -1,96 +1,36 @@
-name: CheCode native test audit
+name: Check native workspace search on Unix
 
 on: workflow_dispatch
 permissions:
   contents: read
 
 jobs:
-  native:
-    name: Native (${{ matrix.suite }})
+  workspace:
+    name: Workspace search (${{ matrix.os }})
     if: github.ref == 'refs/heads/audit/native-baseline-tests' && github.actor == github.repository_owner
     strategy:
       fail-fast: false
-      max-parallel: 3
       matrix:
-        include:
-          - {suite: review, os: macos-26-intel}
+        os: [ubuntu-24.04, macos-26-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
-    env:
-      SUITE: ${{ matrix.suite }}
-      CARGO_BUILD_JOBS: 3
-      QT_QUICK_BACKEND: software
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: b44672fab7097b73db86d7c743e9bf6aa3471277
+          ref: c32119997beb215a6218d5869f3e375ee47999bc
           persist-credentials: false
-      - name: Verify public baseline and test prerequisites
-        shell: bash
+      - name: Verify tested revision
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = b44672fab7097b73db86d7c743e9bf6aa3471277
-          case "$SUITE" in
-            kde|hyprland)
-              rustc --version
-              cargo --version
-              command -v dbus-daemon
-              cargo test --locked --no-run --manifest-path "native/$SUITE-snap-shot/Cargo.toml"
-              ;;
-            qml)
-              sudo -n apt-get update -qq
-              sudo -n apt-get install -y --no-install-recommends qt6-declarative-dev-tools qt6-qpa-plugins qml6-module-qttest qml6-module-qtquick qml6-module-qtquick-window qml6-module-qtqml qml6-module-qtqml-models qml6-module-qtqml-workerscript
-              test -x /usr/lib/qt6/bin/qmltestrunner
-              ;;
-            review|composer)
-              xcodebuild -version
-              xcrun --sdk macosx --show-sdk-version
-              xcrun --find swiftc
-              ;;
-          esac
-      - name: Run ten separate test processes and preserve every exit status
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import json, os, re, subprocess, sys, tempfile, time
-          name = os.environ['SUITE']
-          repo = Path.cwd()
-          base = repo / 'native' / (name+'-snap-shot')
-          if name in ('kde','hyprland'):
-              cmd = ['cargo','test','--locked','--offline']
-          elif name == 'qml':
-              base = repo / 'native/kde-snap-shot'
-              cmd = ['/usr/lib/qt6/bin/qmltestrunner','-platform','offscreen','-import',str(base/'tests/qml/imports'),'-input',str(base/'tests/qml/tst_feedback.qml')]
-          else:
-              module = 'che-review-diff' if name=='review' else 'che-composer-editor'
-              base = repo / 'apps/mobile/modules' / module
-              cmd = ['bash','tests/run-ios.sh']
-          ok = True
-          for n in range(1,11):
-              scratch = tempfile.mkdtemp(prefix=name+'-',dir=os.environ['RUNNER_TEMP'])
-              env = dict(os.environ,TMPDIR=scratch)
-              begin = time.monotonic()
-              try:
-                  run = subprocess.run(cmd,cwd=base,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=150)
-                  code, out = run.returncode, run.stdout.decode('utf8','replace')
-              except subprocess.TimeoutExpired:
-                  code, out = 124,'timeout'
-              elapsed = round(time.monotonic()-begin,3)
-              if name in ('kde','hyprland'):
-                  passed = sum(map(int,re.findall(r'test result: ok\. (\d+) passed',out)))
-                  valid = passed=={'kde':12,'hyprland':15}[name]
-              elif name=='qml':
-                  passed = len(re.findall(r'PASS\s+:.*::test_',out))
-                  valid = passed==7
-              else:
-                  passed = int(('Passed ' in out) if name=='review' else ('Composer GIF-paste checks passed' in out))
-                  valid = passed==1
-              row = dict(suite=name,round=n,seconds=elapsed,exit=code,passed=passed,valid=valid)
-              print('AUDIT_NATIVE '+json.dumps(row),flush=True)
-              if code!=0 or not valid:
-                  if ok: print(out[-3600:])
-                  ok=False
-                  if code==124: break
-          sys.exit(0 if ok else 1)
-          PY
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = c32119997beb215a6218d5869f3e375ee47999bc
+      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+      - name: Install the server and its workspace dependencies
+        run: vp install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/scripts..." --filter "@cheche/oxlint-plugin-checode..." --filter "che..."
+      - name: Run native entry/search tests
+        working-directory: apps/server
+        run: vp test run src/workspace/WorkspaceSearchIndex.test.ts src/workspace/WorkspaceEntries.test.ts
