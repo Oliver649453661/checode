@@ -27,6 +27,7 @@ const FINAL_STATUSES: ReadonlySet<string> = new Set([
 const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const analytics = yield* AnalyticsService.AnalyticsService;
+  if (analytics.disabledForProcess === true) return;
   const registry = yield* ProviderRegistry.ProviderRegistry;
   // A task can be re-reported with the same final status; count it once per process.
   const reported = new Set<string>();

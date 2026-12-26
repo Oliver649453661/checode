@@ -178,6 +178,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
         respondWithStatus(204),
         Effect.gen(function* () {
           const analytics = yield* AnalyticsService.AnalyticsService;
+          assert.notEqual(analytics.disabledForProcess, true);
           yield* analytics.record("test.before-discovery");
           yield* analytics.flush;
           env.CHECODE_TELEMETRY_ENABLED = "false";
@@ -204,6 +205,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
         respondWithStatus(204),
         Effect.gen(function* () {
           const analytics = yield* AnalyticsService.AnalyticsService;
+          assert.notEqual(analytics.disabledForProcess, true);
           yield* analytics.record("test.do-not-track");
           yield* analytics.flush;
           env.DO_NOT_TRACK = "0";
@@ -446,6 +448,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
       yield* Effect.gen(function* () {
         yield* Layer.launch(layerBatchServer).pipe(Effect.forkScoped);
         const analytics = yield* AnalyticsService.AnalyticsService;
+        assert.equal(analytics.disabledForProcess, true);
         yield* analytics.record("test.disabled", { index: 1 });
         yield* analytics.flush;
       }).pipe(Effect.provide(layerRuntime));
