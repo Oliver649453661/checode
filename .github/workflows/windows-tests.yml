@@ -110,6 +110,10 @@ jobs:
             $env:TEMP = $env:RUNNER_TEMP
             $env:TMP = $env:RUNNER_TEMP
           }
+          if ($env:TEST_GROUP -in 'desktop', 'core') {
+            # Compile code once per ephemeral job. Each test still runs in isolation.
+            $env:NODE_COMPILE_CACHE = Join-Path $env:RUNNER_TEMP 'che-node-compile'
+          }
           $package = $env:TEST_PACKAGE
           $files = $env:TEST_FILES
           if ($env:TEST_GROUP -eq 'desktop') {
@@ -136,6 +140,18 @@ jobs:
               vp test run ($files.Trim() -split '\s+')
             }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Report job-local compilation cache size
+        if: matrix.group != 'requested'
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP 'che-node-compile'
+          if (Test-Path -LiteralPath $path) {
+            $stats = Get-ChildItem -LiteralPath $path -Recurse -File | Measure-Object -Property Length -Sum
+            "Compilation cache files $($stats.Count) bytes $($stats.Sum)"
+          } else {
+            "Compilation cache files 0 bytes 0"
           }
 
   gate:
