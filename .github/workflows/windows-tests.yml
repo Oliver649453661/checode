@@ -93,7 +93,7 @@ jobs:
         run: |
           $auditTests = Start-Job -WorkingDirectory $PWD.Path -ScriptBlock {
             $ErrorActionPreference = 'Stop'
-            vp test run scripts/audit-independence.test.ts
+            vp test run scripts/audit-independence.test.ts 2>&1 | ForEach-Object { $_.ToString() }
             if ($LASTEXITCODE -ne 0) { throw "Independence tests exited $LASTEXITCODE" }
           }
           try {
