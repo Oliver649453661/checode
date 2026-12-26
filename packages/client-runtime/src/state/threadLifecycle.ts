@@ -19,7 +19,13 @@ import {
 interface PendingThreadUpdate {
   readonly threadId: ThreadId;
   readonly apply: (thread: OrchestrationV2ThreadShell) => OrchestrationV2ThreadShell;
-  sequence?: number;
+  confirmation?: {
+    readonly expired: (
+      snapshot: OrchestrationV2ShellSnapshot | null,
+      history: EnvironmentShellState["commandHistory"],
+    ) => boolean;
+    readonly unsubscribe: () => void;
+  };
 }
 
 export function createOptimisticThreadLifecycle(
@@ -33,14 +39,25 @@ export function createOptimisticThreadLifecycle(
   const pendingAtom = Atom.family((_environmentId: EnvironmentId) =>
     Atom.make<ReadonlyArray<PendingThreadUpdate>>([]).pipe(Atom.keepAlive),
   );
+  // A history change can retire several confirmations, or just acknowledge the same session.
+  // Keep the list identity in the latter case so a marker alone doesn't redraw the rows.
+  const visibleUpdatesAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const updates = get(pendingAtom(environmentId));
+      if (updates.length === 0) return updates;
+      const snapshot = get(sourceSnapshotAtom(environmentId));
+      const history = get(commandHistoryAtom(environmentId));
+      const active = updates.filter((item) => !item.confirmation?.expired(snapshot, history));
+      return active.length === updates.length ? updates : active;
+    }),
+  );
   const snapshotAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
       const snapshot = get(sourceSnapshotAtom(environmentId));
-      const pending = get(pendingAtom(environmentId));
+      const pending = get(visibleUpdatesAtom(environmentId));
       if (snapshot === null || pending.length === 0) return snapshot;
       const byThread = new Map<ThreadId, PendingThreadUpdate[]>();
       for (const update of pending) {
-        if (update.sequence !== undefined && update.sequence <= snapshot.snapshotSequence) continue;
         const updates = byThread.get(update.threadId) ?? [];
         updates.push(update);
         byThread.set(update.threadId, updates);
@@ -62,7 +79,7 @@ export function createOptimisticThreadLifecycle(
   const pendingThreadIdsAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make(
       (get): ReadonlySet<ThreadId> =>
-        new Set(get(pendingAtom(environmentId)).map((update) => update.threadId)),
+        new Set(get(visibleUpdatesAtom(environmentId)).map((update) => update.threadId)),
     ),
   );
 
@@ -94,34 +111,48 @@ export function createOptimisticThreadLifecycle(
           let latestSequence = registry.get(source)?.snapshotSequence ?? -Infinity;
           const update: PendingThreadUpdate = {
             threadId: target.input.threadId,
-            apply: (thread) => apply(thread, target.input, now, update.sequence !== undefined),
+            apply: (thread) => apply(thread, target.input, now, update.confirmation !== undefined),
           };
           const remove = () =>
             registry.update(pending, (current) => current.filter((item) => item !== update));
           // Stays applied after the reply until a snapshot at or past its sequence replaces it,
           // or the shell rewinds (a restored backup) past the event log the reply refers to.
           const confirm = ({ value: { sequence }, dispatched }: ShellCommandReceipt) => {
-            update.sequence = sequence;
-            registry.update(pending, (current) => [...current]);
+            const expired = (
+              snapshot: OrchestrationV2ShellSnapshot | null,
+              currentHistory: EnvironmentShellState["commandHistory"],
+            ) =>
+              shellCommandHistoryInvalidated(dispatched, currentHistory) ||
+              snapshot === null ||
+              snapshot.snapshotSequence >= sequence ||
+              (currentHistory === undefined && snapshot.snapshotSequence < latestSequence);
             const reconcile = () => {
               const snapshot = registry.get(source);
               const currentHistory = registry.get(history);
-              if (
-                shellCommandHistoryInvalidated(dispatched, currentHistory) ||
-                snapshot === null ||
-                snapshot.snapshotSequence >= sequence ||
-                (currentHistory === undefined && snapshot.snapshotSequence < latestSequence)
-              ) {
-                remove();
-                unsubscribeSource();
-                unsubscribeHistory();
-              } else {
+              if (snapshot !== null && !expired(snapshot, currentHistory)) {
                 latestSequence = snapshot.snapshotSequence;
+                return true;
               }
+              // One rewind can settle multiple replies. Publish only the remaining updates.
+              registry.update(pending, (current) =>
+                current.filter((item) => {
+                  if (!item.confirmation?.expired(snapshot, currentHistory)) return true;
+                  item.confirmation.unsubscribe();
+                  return false;
+                }),
+              );
+              return false;
             };
             const unsubscribeSource = registry.subscribe(source, reconcile);
             const unsubscribeHistory = registry.subscribe(history, reconcile);
-            reconcile();
+            update.confirmation = {
+              expired,
+              unsubscribe: () => {
+                unsubscribeSource();
+                unsubscribeHistory();
+              },
+            };
+            if (reconcile()) registry.update(pending, (current) => [...current]);
           };
           registry.update(pending, (current) => [...current, update]);
           return command.run(registry, target).pipe(
