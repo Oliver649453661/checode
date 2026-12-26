@@ -326,9 +326,11 @@ export function layerWithRegistry<Error>(
   const layerScenarioWorkspacePolicy = Layer.effect(
     RuntimePolicy.RuntimePolicyV2,
     Effect.gen(function* () {
-      const workspace = yield* checkpointWorkspace(
-        scenario.name.replace(/[^a-z0-9_-]+/gi, "-"),
-      ).pipe(Effect.orDie);
+      const workspace =
+        scenario.runtimePolicyOverride?.cwd ??
+        (yield* checkpointWorkspace(scenario.name.replace(/[^a-z0-9_-]+/gi, "-")).pipe(
+          Effect.orDie,
+        ));
       return {
         resolve: (input) =>
           Effect.succeed({
