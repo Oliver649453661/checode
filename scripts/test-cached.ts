@@ -6,7 +6,6 @@ import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
 import { matchesTestPath, readRunSummary, relativeTestPath } from "./lib/cached-tests.ts";
-import { shardedTestFiles } from "./lib/sharded-tests.ts";
 
 const root = NodePath.resolve(import.meta.dirname, "..");
 const { values, positionals } = NodeUtil.parseArgs({
@@ -38,16 +37,32 @@ if (![groupSize, concurrency].every((value) => Number.isSafeInteger(value) && va
 if (values.shard && positionals.length !== 1) {
   throw new Error("Sharding requires exactly one test project directory");
 }
-const candidates = values.shard
-  ? (await shardedTestFiles(NodePath.resolve(positionals[0]!), values.shard)).map((file) =>
-      relativeTestPath(root, file),
-    )
-  : NodeChildProcess.execFileSync(
-      "git",
-      ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-      { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
-    ).split("\0");
 const filters = positionals.map((path) => relativeTestPath(root, NodePath.resolve(path)));
+let candidates: Array<string>;
+if (values.shard) {
+  const { shardedTestFiles } = await import("./lib/sharded-tests.ts");
+  const discovered = await shardedTestFiles(NodePath.resolve(positionals[0]!), values.shard);
+  candidates = discovered.map((file) => relativeTestPath(root, file));
+} else {
+  const args = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"];
+  const filter = filters.length === 1 ? filters[0] : undefined;
+  // Git narrows the walk. Keep the exact match below, including on case-insensitive volumes.
+  if (
+    filter &&
+    filter !== ".." &&
+    !filter.startsWith("../") &&
+    !NodePath.isAbsolute(filter) &&
+    !process.permission &&
+    !Object.keys(process.env).some((key) => /^GIT_.*PATHSPECS$/i.test(key))
+  ) {
+    args.push("--", `:(literal,icase)${filter}`);
+  }
+  candidates = NodeChildProcess.execFileSync("git", args, {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  }).split("\0");
+}
 const isSelectable = (file: string) =>
   /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) &&
   NodeFS.existsSync(NodePath.join(root, file)) &&
