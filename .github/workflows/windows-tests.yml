@@ -126,8 +126,16 @@ jobs:
           } elseif (-not $files) {
             vp run --filter "./$package" test
           } else {
-            Set-Location -LiteralPath $package
-            vp test run ($files.Trim() -split '\s+')
+            $scriptsDir = Join-Path $PWD.Path 'scripts'
+            Set-Location -LiteralPath $package -ErrorAction Stop
+            if ($PWD.Path -eq $scriptsDir) {
+              # Match scripts/package.json so explicit files use the same setup and test budget.
+              if ([string]::IsNullOrWhiteSpace($files)) { throw 'Expected test files' }
+              vp test run --config ../vite.config.ts --dir . ($files.Trim() -split '\s+')
+            } else {
+              vp test run ($files.Trim() -split '\s+')
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
   gate:
