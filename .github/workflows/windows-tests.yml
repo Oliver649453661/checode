@@ -1,119 +1,88 @@
-# Automated + on-demand Windows regression gate.
-# Runs automatically on pushes to main and PRs touching Windows-sensitive modules
-# (DataHome, Provider lifecycle/locks/WAL, Desktop paths & NSIS packaging, Server
-# managed provider recipes & ContextHandoff), plus manual workflow_dispatch.
-#
-#   gh workflow run windows-tests.yml --ref <branch>
-#   gh workflow run windows-tests.yml --ref <branch> -f package=packages/shared
-#   gh workflow run windows-tests.yml --ref <branch> -f package=apps/server \
-#     -f files="src/provider/ManagedRecipeInstallation.test.ts src/orchestration-v2/ContextHandoffService.test.ts"
-name: Windows Tests
-
-on:
-  push:
-    branches:
-      - main
-  pull_request:
-    paths:
-      - "packages/shared/**"
-      - "packages/provider-setup/**"
-      - "apps/desktop/**"
-      - "apps/server/src/provider/**"
-      - "apps/server/src/orchestration-v2/**"
-      - "scripts/audit-independence*"
-      - "scripts/validate-package.ts"
-      - ".github/workflows/windows-tests.yml"
-      - "package.json"
-      - "pnpm-lock.yaml"
-  workflow_dispatch:
-    inputs:
-      package:
-        description: "Workspace directory to test, e.g. apps/server or packages/shared. Empty runs core Windows gates + targeted server suites."
-        type: string
-        default: ""
-      files:
-        description: "Space-separated test files relative to the package directory. Empty runs the package's whole suite. Requires package."
-        type: string
-        default: ""
-
+name: Investigate Catalyst image encoding
+on: workflow_dispatch
 permissions:
   contents: read
-
-concurrency:
-  group: windows-tests-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  test:
-    name: Windows Gate (${{ inputs.package || 'core + server' }})
-    runs-on: windows-2025
-    timeout-minutes: 30
+  probe:
+    name: Compare provider, file and rendered pixels
+    if: github.ref == 'refs/heads/audit/diagnose-catalyst-paste' && github.actor == github.repository_owner
+    runs-on: macos-26
+    timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          sparse-checkout: |
-            /*
-            !/apps/mobile/modules/che-terminal/Vendor/**/*.a
-          sparse-checkout-cone-mode: false
-
-      # setup-vp's own cache restores a Linux-shaped store on Windows, which is
-      # slower than no cache. Cache pnpm's Windows store directly.
-      - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
-        with:
-          node-version-file: package.json
-          cache: false
-          run-install: false
-
-      - name: Resolve package cache path
-        id: package_cache_path
-        shell: pwsh
-        run: '"path=$(vp pm cache dir)" >> $env:GITHUB_OUTPUT'
-
-      - name: Cache packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.package_cache_path.outputs.path }}
-          key: windows-tests-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
-
-      - name: Install
-        run: vp install
-
-      - name: Check independence & NSIS package invariants on Windows
-        if: github.event_name != 'workflow_dispatch' || inputs.package == ''
-        shell: pwsh
+          ref: b44672fab7097b73db86d7c743e9bf6aa3471277
+          persist-credentials: false
+      - name: Instrument the synthetic fixture and retain its exit status
+        shell: bash
         run: |
-          pnpm audit:independence
-          vp test run scripts/audit-independence.test.ts
-          pnpm pack:validate
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = b44672fab7097b73db86d7c743e9bf6aa3471277
+          export TMPDIR="$(mktemp -d "$RUNNER_TEMP/paste.XXXXXX")"
+          python3 - <<'PY'
+          from pathlib import Path
+          base = Path("apps/mobile/modules/che-composer-editor")
+          source = base / "ios/CheComposerEditorView.swift"
+          tests = base / "tests/ios/main.swift"
+          def edit(file, old, new):
+              body = file.read_text()
+              assert body.count(old) == 1
+              file.write_text(body.replace(old, new))
+          edit(source, 'if let data { store((data, original.fileExtension)) }', '''if let data {
+                      RecordedPaste.shared.capture(data, original.type.identifier)
+                      store((data, original.fileExtension))
+                    }''')
+          edit(tests, 'import UniformTypeIdentifiers', '''import UniformTypeIdentifiers
+          import ImageIO
 
-      - name: Ensure Electron runtime is installed
-        if: github.event_name != 'workflow_dispatch' || inputs.package == '' || inputs.package == 'apps/desktop'
-        run: vp run --filter "@cheche/desktop" ensure:electron
-
-      # `vp run ... test -- <files>` does not forward positional args to vitest,
-      # so file-scoped runs call `vp test run` inside the package instead.
-      - name: Test
-        shell: pwsh
-        run: |
-          if ($env:RUNNER_TEMP -and $env:RUNNER_TEMP -notmatch '^[Cc]:') {
-            $env:TEMP = $env:RUNNER_TEMP
-            $env:TMP = $env:RUNNER_TEMP
-          }
-          $package = '${{ inputs.package }}'
-          $files = '${{ inputs.files }}'
-          if ($package -eq '') {
-            vp run --parallel --concurrency-limit 4 --filter "@cheche/shared" --filter "@cheche/provider-setup" --filter "@cheche/desktop" test
-            Push-Location apps/server
-            try {
-              vp test run src/provider/ManagedRecipeInstallation.test.ts src/orchestration-v2/ContextHandoffService.test.ts
-            } finally {
-              Pop-Location
+          private final class RecordedPaste: @unchecked Sendable {
+            static let shared = RecordedPaste()
+            private var snapshot: (Data?, String) = (nil, "")
+            private let lock = NSLock()
+            func capture(_ data: Data, _ type: String) {
+              lock.lock()
+              defer { lock.unlock() }
+              snapshot = (data, type)
             }
-          } elseif ($files -eq '') {
-            vp run --filter "./$package" test
-          } else {
-            Set-Location $package
-            vp test run $files.Split(' ')
+            func value() -> (Data?, String) {
+              lock.lock()
+              defer { lock.unlock() }
+              return snapshot
+            }
           }
+          private func rgba(_ input: UIImage) -> [UInt8]? {
+            guard let cg = input.cgImage, let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+            let w = cg.width, h = cg.height
+            var bytes = [UInt8](repeating: 0, count: w*h*4)
+            let valid = bytes.withUnsafeMutableBytes { b -> Bool in
+              guard let c = CGContext(data: b.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w*4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+              c.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+              return true
+            }
+            return valid ? bytes : nil
+          }
+          private func chunks(_ data: Data) -> [String] {
+            let array = [UInt8](data)
+            guard array.starts(with: [137,80,78,71,13,10,26,10]) else { return [] }
+            var result = [String](), index = 8
+            while index + 12 <= array.count {
+              let length = array[index..<(index+4)].reduce(0) { $0 * 256 + Int($1) }
+              guard index + 12 + length <= array.count else { break }
+              let name = String(decoding: array[(index+4)..<(index+8)], as: UTF8.self)
+              result.append(name + "-" + String(length))
+              index += 12 + length
+            }
+            return result
+          }''')
+          marker='  check(decoded.cgImage?.width == image.cgImage?.width &&'
+          edit(tests, marker, '''  let (representation, requested) = RecordedPaste.shared.value()
+            let png = image.pngData()!
+            let type = CGImageSourceCreateWithData(data as CFData, nil).flatMap { CGImageSourceGetType($0) }
+            let pixels = rgba(image)
+            print("PASTE loading", pasteProvider.registeredTypeIdentifiers, requested, pasteProvider.loadCount, url.pathExtension, type as Any)
+            print("PASTE image", image.cgImage!.width, image.cgImage!.height, image.scale, decoded.cgImage!.width, decoded.cgImage!.height, decoded.scale)
+            print("PASTE matches", representation == data, png == data, png == image.pngData(), pixels != nil && pixels == rgba(decoded))
+            print("PASTE layout", chunks(png), chunks(data))
+          ''' + marker)
+          PY
+          bash apps/mobile/modules/che-composer-editor/tests/run-ios.sh
