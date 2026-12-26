@@ -1405,6 +1405,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       : new RegExp(escapeRegExp(input.query), input.caseSensitive ? "gu" : "giu");
 
     const isExcludedByIgnoreFiles = makeIgnoreFileFilter();
+    let previousPath: string | undefined;
+    let previousExcluded = false;
     const matches: Array<ProjectSearchContentsResult["matches"][number]> = [];
     const matchesPerFile = new Map<string, number>();
     let fileCapped = false;
@@ -1415,7 +1417,11 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       result.value.stdoutTruncated,
     )) {
       const [relativePath, lineNumber, rawLine] = record as [string, string, string];
-      if (yield* isExcludedByIgnoreFiles(relativePath)) continue;
+      if (relativePath !== previousPath) {
+        previousExcluded = yield* isExcludedByIgnoreFiles(relativePath);
+        previousPath = relativePath;
+      }
+      if (previousExcluded) continue;
       const key = `${relativePath}\0${lineNumber}`;
       // Lines past the cut-off of a truncated ranges run have no ranges; stop there instead.
       if (rangesTruncated && !regexMatches.has(key)) {
