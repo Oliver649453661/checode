@@ -195,6 +195,10 @@ it.layer(layerTest)("ThreadSearch", (it) => {
             plan.some((row) => row.detail.includes("TEMP B-TREE")),
             plan.map((row) => row.detail).join("\n"),
           );
+          assert.isFalse(
+            plan.some((row) => /SCAN (substring|token) VIRTUAL TABLE/.test(row.detail)),
+            plan.map((row) => row.detail).join("\n"),
+          );
           if (match !== null) {
             assert.lengthOf(
               plan.filter((row) =>
