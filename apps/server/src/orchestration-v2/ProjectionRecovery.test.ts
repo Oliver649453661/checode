@@ -414,6 +414,15 @@ it.effect("selects unfinished recovery work without reading settled thread histo
         plan.some((row) => row.detail.includes(index)),
         JSON.stringify(plan),
       );
+      if (kind === "runtime") {
+        assert.isAtLeast(
+          plan.filter(
+            ({ detail }) => detail.startsWith("SEARCH ") && detail.includes("runs_recovery_idx"),
+          ).length,
+          2,
+          JSON.stringify(plan),
+        );
+      }
       if (kind === "delegated-completions") {
         assert.isTrue(
           plan.some((row) => row.detail.includes("subagents_pending_delivery_idx")),

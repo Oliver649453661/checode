@@ -6271,13 +6271,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     OR CASE WHEN json_valid(payload_json)
                       THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
                       ELSE 0 END
+                ), eligible_runs AS NOT MATERIALIZED (
+                  -- Keep the predicate aligned with the partial runs_recovery_idx.
+                  SELECT thread_id, status, payload_json FROM orchestration_v2_projection_runs
+                  WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
                 )
-                SELECT thread_id FROM orchestration_v2_projection_runs
-                WHERE status IN ('preparing', 'starting', 'running', 'waiting')
+                SELECT thread_id FROM eligible_runs
+                WHERE status <> 'queued'
                 UNION
                 -- A held queue already went through recovery; rereading it on
                 -- every boot costs a projection read per held thread.
-                SELECT thread_id FROM orchestration_v2_projection_runs
+                SELECT thread_id FROM eligible_runs
                 WHERE status = 'queued'
                   AND CASE WHEN json_valid(payload_json)
                     THEN json_extract(payload_json, '$.queueHeld') IS NOT 1
