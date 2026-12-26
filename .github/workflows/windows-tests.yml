@@ -131,7 +131,7 @@ jobs:
           }
 
   gate:
-    name: Windows Gate (core + server)
+    name: ${{ inputs.package && 'Windows group summary' || 'Windows Gate (core + server)' }}
     if: always() && !inputs.package
     needs: test
     runs-on: windows-2025
