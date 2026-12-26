@@ -375,7 +375,19 @@ export const make = Effect.gen(function* () {
     const automaticSettlementEnabled = autoSettlementConfigured(settings);
     const threads = yield* projections.getSettlementCandidates(threadId);
     if (threads.length === 0) return;
-    const projectShells = yield* projectStore.listShells();
+    // Moving a thread can leave its linked pull request in a different project.
+    const projectShells = yield* projectStore.listShells(
+      threadId === undefined
+        ? undefined
+        : {
+            projectIds: threads.flatMap((thread) => {
+              const reference = thread.linkedPullRequest ?? thread.branchPullRequest;
+              return reference != null && reference.projectId !== thread.projectId
+                ? [thread.projectId, reference.projectId]
+                : [thread.projectId];
+            }),
+          },
+    );
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const projects = new Map(projectShells.map((project) => [project.id, project]));
     for (const [key, readAtMs] of quietOpenReadAt) {

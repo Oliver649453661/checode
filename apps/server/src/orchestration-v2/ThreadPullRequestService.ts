@@ -226,10 +226,15 @@ export const make = Effect.gen(function* () {
   const synchronize = Effect.fn("ThreadPullRequestServiceV2.synchronize")(function* (
     request: RefreshRequest,
   ) {
-    const [threadSnapshot, projectShells] = yield* Effect.all([
-      readThreadSnapshot(request),
-      projectStore.listShells(),
-    ]);
+    const threadSnapshot = yield* readThreadSnapshot(request);
+    const projectShells =
+      request.threadId === null
+        ? yield* projectStore.listShells()
+        : threadSnapshot.threads.length === 0
+          ? []
+          : yield* projectStore.listShells({
+              projectIds: threadSnapshot.threads.map((thread) => thread.projectId),
+            });
     // Subagent children refresh after their own runs; sweeping them costs a lookup each per minute.
     const snapshotThreads =
       request.threadId === null
