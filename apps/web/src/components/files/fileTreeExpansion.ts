@@ -1,10 +1,12 @@
 import type { ProjectEntry } from "@cheche/contracts";
+import { FileTree, type FileTreeOptions } from "@pierre/trees";
 import * as Schema from "effect/Schema";
 
 import { getLocalStorageItem, setLocalStorageItem } from "~/hooks/useLocalStorage";
 
 export interface FileTreeExpansionModel {
   getItem(path: string): unknown;
+  isSearchOpen?(): boolean;
 }
 
 type DirectoryHandle = {
@@ -57,10 +59,147 @@ export function subscribeOncePerTask(
   };
 }
 
+// A batch exists only during one synchronous expand-all or collapse-all call.
+// Count notifications before exposing the model. Another listener can change
+// the tree before either the selector or the directory loader runs.
+interface ExpansionClock {
+  revision: number;
+  batch?: ExpansionBatch;
+}
+
+interface ExpansionBatch {
+  readonly clock: ExpansionClock;
+  readonly expanded: boolean;
+  expected: number;
+  path: string;
+  item: DirectoryHandle;
+  selector?: { paths: readonly string[]; included: Set<string>; closed: Set<string> };
+  scan?: { paths: readonly string[]; index: Map<string, number> };
+  levels?: Set<string>[];
+}
+
+const clocks = new WeakMap<FileTreeExpansionModel, ExpansionClock>();
+
+export function createPanelTree(options: FileTreeOptions): FileTree {
+  const clock: ExpansionClock = { revision: 0 };
+  // Pierre can run these callbacks before notifying subscribers. A throwing or
+  // reentrant callback can otherwise hide a reset from the revision counter.
+  const { onSelectionChange, onSearchChange } = options;
+  const model = new FileTree({
+    ...options,
+    onSelectionChange(paths) {
+      delete clock.batch;
+      onSelectionChange?.(paths);
+    },
+    onSearchChange(query) {
+      delete clock.batch;
+      onSearchChange?.(query);
+    },
+  });
+  model.subscribe(() => {
+    clock.revision++;
+  });
+  clocks.set(model, clock);
+  return model;
+}
+
+function currentBatch(model: FileTreeExpansionModel) {
+  const batch = clocks.get(model)?.batch;
+  if (!batch) return;
+  // An implicit ancestor expansion can notify before the target itself changes.
+  if (
+    batch.clock.revision !== batch.expected ||
+    batch.item.isExpanded() !== batch.expanded ||
+    model.isSearchOpen?.()
+  ) {
+    delete batch.clock.batch;
+    return;
+  }
+  return batch;
+}
+
+export function* directoryPathsToLoad(
+  model: FileTree,
+  paths: readonly string[],
+  pending: ReadonlySet<string>,
+): Iterable<string> {
+  const batch = currentBatch(model);
+  if (!batch || pending.size) {
+    if (batch) delete batch.clock.batch;
+    yield* paths;
+    return;
+  }
+  // Synchronize on the first notification, including any missed initial loads.
+  if (!batch.scan) {
+    batch.scan = { paths, index: new Map(paths.map((path, index) => [path, index])) };
+    yield* paths;
+    return;
+  }
+  const index = batch.scan.index.get(batch.path);
+  if (paths !== batch.scan.paths || index === undefined) {
+    delete batch.clock.batch;
+    yield* paths;
+    return;
+  }
+  yield batch.path;
+  // Loading a child can synchronously open another folder. Finish this pass
+  // in the original order before the coalesced subscriber starts its next one.
+  if (!currentBatch(model)) {
+    for (let i = index + 1; i < paths.length; i++) yield paths[i]!;
+  }
+}
+
+export function pathsForExpansionWrite(
+  model: FileTree,
+  expanded: ReadonlySet<string>,
+  pending: ReadonlySet<string>,
+): readonly string[] {
+  const batch = currentBatch(model);
+  if (!batch?.scan || pending.size) return [...expanded, ...pending];
+  // Insertion order within a depth is the tie-breaker used by nearestToRoot.
+  const levels = batch.levels ?? [];
+  const level = (path: string) => (levels[path.split("/").length] ??= new Set<string>());
+  if (!batch.levels) {
+    for (const path of expanded) level(path).add(path);
+    batch.levels = levels;
+  } else if (expanded.has(batch.path)) {
+    level(batch.path).add(batch.path);
+  } else {
+    level(batch.path).delete(batch.path);
+  }
+  if (expanded.size <= MAX_STORED_PATHS_PER_ROOT) return [...expanded];
+  const paths: string[] = [];
+  for (const group of levels) {
+    if (!group) continue;
+    for (const path of group) {
+      paths.push(path);
+      if (paths.length === MAX_STORED_PATHS_PER_ROOT) return paths;
+    }
+  }
+  return paths;
+}
+
 export function areAllDirectoriesExpanded(
   model: FileTreeExpansionModel,
   directoryPaths: readonly string[],
 ): boolean {
+  const batch = currentBatch(model);
+  if (batch) {
+    if (batch.selector?.paths !== directoryPaths) {
+      const closed = directoryPaths.filter(
+        (path) => !asDirectoryHandle(model.getItem(path))?.isExpanded(),
+      );
+      batch.selector = {
+        paths: directoryPaths,
+        included: new Set(directoryPaths),
+        closed: new Set(closed),
+      };
+    } else if (batch.selector.included.has(batch.path)) {
+      if (batch.expanded) batch.selector.closed.delete(batch.path);
+      else batch.selector.closed.add(batch.path);
+    }
+    return directoryPaths.length > 0 && batch.selector.closed.size === 0;
+  }
   return (
     directoryPaths.length > 0 &&
     directoryPaths.every((path) => {
@@ -75,11 +214,33 @@ export function setAllDirectoriesExpanded(
   directoryPaths: readonly string[],
   expanded: boolean,
 ): void {
-  for (const path of directoryPaths) {
-    const item = asDirectoryHandle(model.getItem(path));
-    if (item === null || item.isExpanded() === expanded) continue;
-    if (expanded) item.expand();
-    else item.collapse();
+  const clock = clocks.get(model);
+  const outer = clock?.batch;
+  if (outer) delete outer.clock.batch;
+  let batch: ExpansionBatch | undefined;
+  try {
+    for (const path of directoryPaths) {
+      const item = asDirectoryHandle(model.getItem(path));
+      if (item === null || item.isExpanded() === expanded) continue;
+      if (
+        clock &&
+        !outer &&
+        directoryPaths.length >= MAX_STORED_PATHS_PER_ROOT &&
+        clock.batch === batch
+      ) {
+        batch ??= { clock, expanded, expected: 0, path, item };
+        batch.path = path;
+        batch.item = item;
+        batch.expected = clock.revision + 1;
+        clock.batch = batch;
+      }
+      if (expanded) item.expand();
+      else item.collapse();
+      // A later subscriber may have changed the tree or interrupted a nested notification.
+      if (batch) currentBatch(model);
+    }
+  } finally {
+    if (clock) delete clock.batch;
   }
 }
 
