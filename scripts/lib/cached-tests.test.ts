@@ -51,9 +51,15 @@ describe("cachedTestTasks", () => {
   });
 
   it("keeps compiler inputs and explicit node:test entries in mixed package runs", () => {
+    const compiler =
+      NodePath.sep === "\\"
+        ? "src/reactcompilercoverage.test.ts"
+        : "src/reactCompilerCoverage.test.ts";
     const files = [
       "apps/web/src/bootstrap.test.ts",
-      "apps/web/src/reactCompilerCoverage.test.ts",
+      `apps/web/${compiler}`,
+      "apps/web/src/wslPaths.test.ts",
+      "apps/mobile/src/reactCompilerCoverage.test.ts",
       "packages/provider-setup/src/setup.test.ts",
       "packages/shared/src/DataHome.test.ts",
     ];
@@ -65,9 +71,16 @@ describe("cachedTestTasks", () => {
     expect(tasks.find((task) => task.cwd === "packages/shared")?.command).toContain(
       "Che_CACHED_TEST_INCLUDE=1 vp test run",
     );
-    const web = tasks.find((task) => task.cwd === "apps/web");
-    expect(web?.command).toContain("'src/bootstrap.test.ts' 'src/reactCompilerCoverage.test.ts'");
-    expect(web?.cache).toMatchObject({ input: [{ auto: true }] });
+    const web = tasks.find((task) => task.cwd === "apps/web" && task.command.includes(compiler));
+    expect(web?.command).toContain(`'src/bootstrap.test.ts' '${compiler}'`);
+    expect(web?.cache).toMatchObject({
+      input: [{ auto: true }, "!apps/web/node_modules/.vite", "!apps/web/node_modules/.vite/**"],
+    });
+    for (const cwd of ["apps/mobile", "apps/web", "packages/shared"]) {
+      expect(tasks.find((task) => task.cwd === cwd && task !== web)?.cache).toMatchObject({
+        input: [{ auto: true }, "!**/node_modules/.vite/**", "!**/node_modules/.vitest-cache/**"],
+      });
+    }
   });
 
   it("matches a native file or directory argument against a Git path", () => {

@@ -147,6 +147,7 @@ export function cachedTestTasks(
     files.push(file);
   }
   const tasks: Record<string, CachedTestTask> = {};
+  const webCompiler = NodePath.join(root, "apps/web/src/reactCompilerCoverage.test.ts");
   const sorted = [...new Set(files)].sort();
   const packages = new Map<string, Array<string>>();
   for (const file of sorted) {
@@ -192,11 +193,11 @@ export function cachedTestTasks(
     for (const group of groups) {
       const key = NodeCrypto.createHash("sha256").update(group.join("\0")).digest("hex");
       const cached = !uncached.includes(group[0]!);
-      // The Web compiler walks all of src, including nested directories named like tool caches.
-      // Its Vite+ project already excludes the actual Vitest caches from automatic tracking.
-      const scansWebSources =
-        cwd === "apps/web" &&
-        group.some((file) => packagePath(file) === "src/reactCompilerCoverage.test.ts");
+      // The compiler walks all of src. Exclude the browser optimizer's real cache,
+      // keeping nested source directories with the same names in the fingerprint.
+      const scansWebSources = group.some(
+        (file) => NodePath.relative(webCompiler, NodePath.join(root, file)) === "",
+      );
       const runner = nodeTest
         ? "node --test --"
         : `${cached ? `${includeMarker}=1 ` : ""}${command}`;
@@ -208,7 +209,11 @@ export function cachedTestTasks(
         cache: cached
           ? {
               input: scansWebSources
-                ? [{ auto: true }]
+                ? [
+                    { auto: true },
+                    "!apps/web/node_modules/.vite",
+                    "!apps/web/node_modules/.vite/**",
+                  ]
                 : [
                     { auto: true },
                     "!**/node_modules/.vite/**",
