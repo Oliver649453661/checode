@@ -35,6 +35,10 @@ on:
         description: "Space-separated test files relative to the package directory. Empty runs the package's whole suite. Requires package."
         type: string
         default: ""
+      split_server:
+        description: "Use two Windows runners for long apps/server runs. Provide at least two exact src/*.test.ts paths."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,10 +49,11 @@ concurrency:
 
 jobs:
   test:
+    if: inputs.split_server != true
     name: Windows Gate (${{ inputs.package || 'core + server' }})
     runs-on: windows-2025
     timeout-minutes: 30
-    steps:
+    steps: &windows_steps
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -96,13 +101,30 @@ jobs:
       # so file-scoped runs call `vp test run` inside the package instead.
       - name: Test
         shell: pwsh
+        env:
+          TEST_PACKAGE: ${{ inputs.package }}
+          TEST_FILES: ${{ inputs.files }}
         run: |
           if ($env:RUNNER_TEMP -and $env:RUNNER_TEMP -notmatch '^[Cc]:') {
             $env:TEMP = $env:RUNNER_TEMP
             $env:TMP = $env:RUNNER_TEMP
           }
-          $package = '${{ inputs.package }}'
-          $files = '${{ inputs.files }}'
+          $package = [string]$env:TEST_PACKAGE
+          $files = [string]$env:TEST_FILES
+          if ($env:SERVER_SHARD) {
+            if ($package -cne 'apps/server') { throw 'Splitting requires apps/server' }
+            Set-Location -LiteralPath apps/server
+            $paths = @($files.Trim() -split '\s+' | Sort-Object -Unique -CaseSensitive)
+            if ($paths.Count -lt 2 -or ($paths -cnotmatch '^src/.+\.test\.ts$')) {
+              throw 'Provide at least two distinct src/*.test.ts paths'
+            }
+            # Vitest filters match substrings. Reject missing or ambiguous paths before sharding.
+            $selected = @(vp test list --filesOnly @paths)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Compare-Object $paths $selected -CaseSensitive) { throw 'Expected exact test paths' }
+            vp test run "--shard=$env:SERVER_SHARD/2" @paths
+            exit $LASTEXITCODE
+          }
           if ($package -eq '') {
             vp run --parallel --concurrency-limit 4 --filter "@cheche/shared" --filter "@cheche/provider-setup" --filter "@cheche/desktop" test
             Push-Location apps/server
@@ -117,3 +139,16 @@ jobs:
             Set-Location $package
             vp test run $files.Split(' ')
           }
+
+  server:
+    if: inputs.split_server == true
+    name: Windows Server (${{ matrix.shard }}/2)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      SERVER_SHARD: ${{ matrix.shard }}
+    steps: *windows_steps
