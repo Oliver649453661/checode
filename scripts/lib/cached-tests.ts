@@ -174,6 +174,7 @@ export function cachedTestTasks(
         ? manifest.scripts.test
         : "vp test run";
     const packagePath = (file: string) => relativeTestPath(directory, NodePath.join(root, file));
+    const cwd = relativeTestPath(root, directory);
     // A package can name its single node:test file in the script. Do not pass
     // that file twice or use Vitest's include override for the Node runner.
     const nodeTest =
@@ -191,6 +192,11 @@ export function cachedTestTasks(
     for (const group of groups) {
       const key = NodeCrypto.createHash("sha256").update(group.join("\0")).digest("hex");
       const cached = !uncached.includes(group[0]!);
+      // The Web compiler walks all of src, including nested directories named like tool caches.
+      // Its Vite+ project already excludes the actual Vitest caches from automatic tracking.
+      const scansWebSources =
+        cwd === "apps/web" &&
+        group.some((file) => packagePath(file) === "src/reactCompilerCoverage.test.ts");
       const runner = nodeTest
         ? "node --test --"
         : `${cached ? `${includeMarker}=1 ` : ""}${command}`;
@@ -198,15 +204,16 @@ export function cachedTestTasks(
       tasks[`test-cache:${key}`] = {
         dependsOn: [runTask],
         command: `${runner} ${args.join(" ")}`,
-        ...(directory === root ? {} : { cwd: relativeTestPath(root, directory) }),
+        ...(directory === root ? {} : { cwd }),
         cache: cached
           ? {
-              // Vitest reads and rewrites these caches while running otherwise unchanged tests.
-              input: [
-                { auto: true },
-                "!**/node_modules/.vite/**",
-                "!**/node_modules/.vitest-cache/**",
-              ],
+              input: scansWebSources
+                ? [{ auto: true }]
+                : [
+                    { auto: true },
+                    "!**/node_modules/.vite/**",
+                    "!**/node_modules/.vitest-cache/**",
+                  ],
               output: [],
               // Vite+ withholds GITHUB_* from cached tasks; Vitest needs these for CI annotations
               // and the job summary.

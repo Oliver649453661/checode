@@ -50,8 +50,10 @@ describe("cachedTestTasks", () => {
     );
   });
 
-  it("runs a package's explicit node:test entry once alongside Vitest packages", () => {
+  it("keeps compiler inputs and explicit node:test entries in mixed package runs", () => {
     const files = [
+      "apps/web/src/bootstrap.test.ts",
+      "apps/web/src/reactCompilerCoverage.test.ts",
       "packages/provider-setup/src/setup.test.ts",
       "packages/shared/src/DataHome.test.ts",
     ];
@@ -63,6 +65,9 @@ describe("cachedTestTasks", () => {
     expect(tasks.find((task) => task.cwd === "packages/shared")?.command).toContain(
       "Che_CACHED_TEST_INCLUDE=1 vp test run",
     );
+    const web = tasks.find((task) => task.cwd === "apps/web");
+    expect(web?.command).toContain("'src/bootstrap.test.ts' 'src/reactCompilerCoverage.test.ts'");
+    expect(web?.cache).toMatchObject({ input: [{ auto: true }] });
   });
 
   it("matches a native file or directory argument against a Git path", () => {
