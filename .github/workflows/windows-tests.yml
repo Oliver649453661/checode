@@ -113,6 +113,7 @@ jobs:
           $package = $env:TEST_PACKAGE
           $files = $env:TEST_FILES
           if ($env:TEST_GROUP -eq 'desktop') {
+            $env:NODE_COMPILE_CACHE = Join-Path $env:RUNNER_TEMP 'che-node-compile'
             vp run --filter "@cheche/desktop" test
           } elseif ($env:TEST_GROUP -eq 'core') {
             vp run --parallel --concurrency-limit 4 --filter "@cheche/shared" --filter "@cheche/provider-setup" test
