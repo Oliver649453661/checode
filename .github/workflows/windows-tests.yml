@@ -17,14 +17,14 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 93a8d1e91fe37aaaf5a7ce686593337d9add4111
+          ref: 9ad8341a44d5d04270b6258c486a5d55dfd3a72c
           persist-credentials: false
       - name: Verify tested revision
         shell: bash
         run: |
           set -euo pipefail
           git rev-parse HEAD
-          test "$(git rev-parse HEAD)" = 93a8d1e91fe37aaaf5a7ce686593337d9add4111
+          test "$(git rev-parse HEAD)" = 9ad8341a44d5d04270b6258c486a5d55dfd3a72c
       - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
         with:
           node-version-file: package.json
@@ -37,4 +37,4 @@ jobs:
         run: pnpm exec playwright install --only-shell chromium
       - name: Run targeted unit and browser tests
         working-directory: apps/web
-        run: vp test run src/composer-text-direction.browser.test.ts src/composer-text-direction.test.ts src/components/ComposerPromptEditorTiptap.input.browser.test.tsx src/composer-list-split.browser.test.ts src/composer-rich-text-doc.test.ts
+        run: vp test run src/components/files/fileTreeExpansion.browser.test.ts src/components/files/FileBrowserPanel.browser.test.tsx src/components/files/fileTreePathReconciliation.test.ts src/components/files/fileTreeDragMention.test.ts
