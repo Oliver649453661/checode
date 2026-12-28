@@ -138,8 +138,8 @@ const make = Effect.gen(function* () {
             relayAgentActivityRows.threadId,
           ],
           set: {
-            stateJson,
-            updatedAt: input.state.updatedAt,
+            stateJson: sql`excluded.state_json`,
+            updatedAt: sql`excluded.updated_at`,
           },
         })
         .pipe(
