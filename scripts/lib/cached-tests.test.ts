@@ -11,9 +11,45 @@ import {
   matchesTestPath,
   readRunSummary,
   relativeTestPath,
+  uncachedTestFiles,
 } from "./cached-tests.ts";
 
 describe("cachedTestTasks", () => {
+  it("runs only selected benchmarks with requested outputs outside the cache", () => {
+    const client = "packages/client-runtime/src/state/wireEfficiency.test.ts";
+    const wire = "apps/server/integration/wireTransferBenchmark.integration.test.ts";
+    const budget = "apps/server/integration/transferBudgetV2.integration.test.ts";
+    const files = [client, wire, budget];
+    for (const [variable, file] of [
+      ["CHECODE_CLIENT_WIRE_BENCHMARK_REPORT_PATH", client],
+      ["CHECODE_CLIENT_WIRE_BENCHMARK_RESULT_PATH", client],
+      ["CHECODE_WIRE_BENCHMARK_REPORT_PATH", wire],
+      ["CHECODE_WIRE_BENCHMARK_RESULT_PATH", wire],
+      ["CHECODE_TRANSFER_BUDGET_REPORT_PATH", budget],
+      ["CHECODE_TRANSFER_BUDGET_RESULT_PATH", budget],
+      ["CHECODE_TRANSFER_BUDGET_SCENARIOS_PATH", budget],
+    ] as const) {
+      expect(uncachedTestFiles(files, [], { [variable]: "output" }), variable).toEqual([file]);
+    }
+    const uncached = uncachedTestFiles(files, [], {
+      CHECODE_CLIENT_WIRE_BENCHMARK_RESULT_PATH: "client.json",
+      CHECODE_TRANSFER_BUDGET_SCENARIOS_PATH: "scenarios.json",
+    });
+    const tasks = Object.values(
+      cachedTestTasks(JSON.stringify({ run: "reports", files, groupSize: 3, uncached })),
+    );
+    const task = (file: string) => tasks.find((t) => t.command.includes(NodePath.basename(file)));
+    expect(task(client)?.cache).toBe(false);
+    expect(task(budget)?.cache).toBe(false);
+    expect(task(wire)?.cache).toBeTypeOf("object");
+    expect(
+      uncachedTestFiles([client], [], { CHECODE_WIRE_BENCHMARK_REPORT_PATH: "wire.md" }),
+    ).toEqual([]);
+    expect(uncachedTestFiles(files, [wire.toUpperCase()], {})).toEqual(
+      NodePath.sep === "\\" ? [wire] : [],
+    );
+  });
+
   it("runs a package's explicit node:test entry once alongside Vitest packages", () => {
     const files = [
       "packages/provider-setup/src/setup.test.ts",
