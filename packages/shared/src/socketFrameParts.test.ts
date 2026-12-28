@@ -43,6 +43,13 @@ describe("socketFrameParts", () => {
 
     const medium = "a".repeat(SOCKET_FRAME_PART_BYTES - 1);
     expect(splitSocketFrame(medium)).toEqual([medium]);
+    expect(splitSocketFrame(medium + "b")).toEqual(["\u001e" + medium, "b"]);
+    expect(splitSocketFrame(medium + medium)).toEqual(["\u001e" + medium, medium]);
+    // encodeInto can stop before a final multibyte character that still fits.
+    const exact = medium.slice(2) + "é";
+    expect(splitSocketFrame(exact + "tail")).toEqual(["\u001e" + exact, "tail"]);
+    const prefix = medium.slice(1);
+    expect(splitSocketFrame(prefix + "😀")).toEqual(["\u001e" + prefix, "😀"]);
 
     const large = "é€😀x".repeat(16 * 1024);
     const parts = splitSocketFrame(large);
