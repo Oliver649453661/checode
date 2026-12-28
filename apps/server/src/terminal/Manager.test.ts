@@ -355,6 +355,18 @@ const createManager = (
 const layerWithHostPlatform = (platform: NodeJS.Platform) =>
   Layer.succeed(HostProcess.Platform, platform);
 
+it("preserves mixed text and a split surrogate beside large ASCII chunks", () => {
+  const text = "a".repeat(16 * 1024) + "名".repeat(16 * 1024 - 3) + "é\u0000\ud83d";
+  const history = new TerminalManager.BoundedTerminalHistory(5000, text);
+  expect(history.value()).toBe(text);
+  const initial = history.persistenceUpdate();
+  history.append("\ude80!");
+  const update = history.persistenceUpdate(initial.cursor);
+  expect(update.append).toBe(false);
+  expect(update.data).toBe(text + "\ude80!");
+  expect(update.cursor.fileBytes).toBe(Buffer.byteLength(update.data));
+});
+
 function retainedHistory(text: string, maxLines: number, maxBytes = Infinity): string {
   const terminated = text.endsWith("\n");
   const lines = text.split("\n");

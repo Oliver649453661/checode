@@ -1226,20 +1226,21 @@ export class BoundedTerminalHistory {
       if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) {
         end -= 1;
       }
-      const data = text.slice(offset, end);
-      // Detach small chunks from large input strings so evicted prefixes can be collected.
-      this.appendChunk(
-        text.length > MAX_HISTORY_CHUNK_LENGTH
-          ? Buffer.from(data, "utf16le").toString("utf16le")
-          : data,
-      );
+      this.appendChunk(text.slice(offset, end), text.length > MAX_HISTORY_CHUNK_LENGTH);
       this.trim();
       offset = end;
     }
   }
 
-  private appendChunk(data: string): void {
-    const byteLength = Buffer.byteLength(data);
+  private appendChunk(input: string, detach = false): void {
+    const byteLength = Buffer.byteLength(input);
+    let data = input;
+    if (detach) {
+      // Detach slices so evicted prefixes can be collected. Only ASCII has one
+      // UTF-8 byte per UTF-16 code unit. Keep lone surrogates intact otherwise.
+      const encoding = byteLength === input.length ? "latin1" : "utf16le";
+      data = Buffer.from(input, encoding).toString(encoding);
+    }
     const lineBreaks = countLineBreaks(data);
     const previous = this.chunks.at(-1);
     if (previous && previous.data.length + data.length <= MAX_HISTORY_CHUNK_LENGTH) {
