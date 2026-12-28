@@ -332,6 +332,51 @@ describe("interrupt turn", () => {
 });
 
 describe("remote thread lifecycle commands", () => {
+  it.effect("withdraws acknowledged pins together on a single shell rewind", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const source = h.snapshotAtom(ENVIRONMENT_ID);
+        const threads = [SNAPSHOT.threads[0]!, { ...SNAPSHOT.threads[0]!, id: ThreadId.make("b") }];
+        h.registry.set(source, { ...SNAPSHOT, threads, snapshotSequence: 10 });
+        for (const [index, thread] of threads.entries()) {
+          const action = yield* Effect.forkChild(
+            h.commands.pin.run(h.registry, {
+              environmentId: ENVIRONMENT_ID,
+              input: { threadId: thread.id, orderKey: String(index) },
+            }),
+            { startImmediately: true },
+          );
+          const request = yield* Queue.take(h.requests);
+          yield* Deferred.succeed(request.reply, { sequence: 11 + index });
+          yield* Fiber.join(action);
+        }
+        const pending = h.commands.pendingThreadIdsAtom(ENVIRONMENT_ID);
+        expect(h.registry.get(pending).size).toBe(2);
+        const visible = h.registry.get(h.visibleAtom);
+        h.registry.set(h.history(ENVIRONMENT_ID), {});
+        expect(h.registry.get(h.visibleAtom)).toBe(visible);
+        const counts: number[] = [];
+        const pendingAtPublication: number[] = [];
+        const stop = h.registry.subscribe(h.visibleAtom, () => {
+          pendingAtPublication.push(h.registry.get(pending).size);
+        });
+        const unsubscribe = h.registry.subscribe(pending, (value) => counts.push(value.size));
+        Atom.batch(() => {
+          h.registry.set(source, { ...SNAPSHOT, threads });
+          h.registry.set(h.history(ENVIRONMENT_ID), {
+            rewind: { generation: 1, session: undefined, bootstrap: false },
+          });
+        });
+        unsubscribe();
+        stop();
+        expect(pendingAtPublication).toEqual([0]);
+        expect(counts).toEqual([0]);
+        expect(h.registry.get(h.visibleAtom)?.threads).toEqual(threads);
+      }),
+    ),
+  );
+
   const actions = [
     ["settle", {}, { settledOverride: "settled", pinnedAt: null, snoozedUntil: null }],
     ["unsettle", { reason: "user" }, { settledOverride: "active", settledAt: null }],
