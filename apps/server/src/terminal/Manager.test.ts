@@ -377,6 +377,17 @@ function retainedHistory(text: string, maxLines: number, maxBytes = Infinity): s
   return kept.slice(terminalSequenceEnd(state, kept));
 }
 
+it("preserves parser context and surrogate replacement at a snapshot chunk boundary", () => {
+  const prefix = "x".repeat(16 * 1024);
+  const clipped = (text: string) => {
+    const history = new TerminalManager.BoundedTerminalHistory(5000, text);
+    return retainedTerminalHistory(history.snapshotSource(4), 4);
+  };
+  expect(clipped(prefix.slice(2) + "\u001b[31mOK")).toBe("OK");
+  expect(clipped(prefix + "\ud800Q")).toBe("\ufffdQ");
+  expect(clipped("\ud800Q")).toBe("\ud800Q");
+});
+
 it("preserves line and byte limits across arbitrary chunks, Unicode, ANSI sequences, and clear", () => {
   let randomSeed = 0x20260904;
   const fragments = [

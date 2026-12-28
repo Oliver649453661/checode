@@ -475,6 +475,7 @@ function terminalWireLabel(session: TerminalSessionState): string {
 function snapshot(
   session: TerminalSessionState,
   supportsSnapshotSequenceState = false,
+  maxHistoryBytes?: number,
 ): TerminalSessionSnapshot {
   return {
     threadId: session.threadId,
@@ -484,7 +485,7 @@ function snapshot(
     status: session.status,
     pid: session.pid,
     supportsConditionalWrites: true,
-    ...snapshotHistory(session, supportsSnapshotSequenceState),
+    ...snapshotHistory(session, supportsSnapshotSequenceState, maxHistoryBytes),
     exitCode: session.exitCode,
     exitSignal: session.exitSignal,
     label: terminalWireLabel(session),
@@ -565,7 +566,7 @@ function snapshotForAttach(
     input.maxHistoryBytes,
   );
   if (delta === null) {
-    return snapshot(session, input.supportsSnapshotSequenceState);
+    return snapshot(session, input.supportsSnapshotSequenceState, input.maxHistoryBytes);
   }
   return {
     threadId: session.threadId,
@@ -1374,13 +1375,40 @@ export class BoundedTerminalHistory {
     };
   }
 
+  // Leave the boundary chunk intact. The stream's UTF-8 clipper must still see an
+  // over-budget input, even at an exact chunk boundary, to normalize lone surrogates.
+  snapshotSource(maxBytes: number): string {
+    if (maxBytes <= 0 || this.byteLength <= maxBytes) return this.value();
+    let edge = this.chunks.length - 1;
+    let remaining = maxBytes;
+    while (edge > this.start && this.chunks[edge]!.byteLength <= remaining) {
+      remaining -= this.chunks[edge]!.byteLength;
+      edge -= 1;
+    }
+    // ESC resets the parser from any state. Keep the full input when the last
+    // discarded escape might continue into the retained chunks.
+    for (let i = edge - 1; i >= this.start; i -= 1) {
+      const data = this.chunks[i]!.data;
+      if (!data.includes("\u001b")) continue;
+      if (terminalSequenceStateAfter(TERMINAL_SEQUENCE_GROUND, data) !== TERMINAL_SEQUENCE_GROUND) {
+        return this.value();
+      }
+      break;
+    }
+    return this.joinFrom(edge);
+  }
+
   value(): string {
-    const count = this.chunks.length - this.start;
+    return this.joinFrom(this.start);
+  }
+
+  private joinFrom(start: number): string {
+    const count = this.chunks.length - start;
     if (count <= 0) return "";
-    if (count === 1) return this.chunks[this.start]!.data;
+    if (count === 1) return this.chunks[start]!.data;
     const parts = new Array<string>(count);
     for (let i = 0; i < count; i += 1) {
-      parts[i] = this.chunks[this.start + i]!.data;
+      parts[i] = this.chunks[start + i]!.data;
     }
     return parts.join("");
   }
@@ -1632,9 +1660,16 @@ function unfinishedSequenceReplay(held: string): string {
   return introducer + tail;
 }
 
-function snapshotHistory(session: TerminalSessionState, supportsSnapshotSequenceState: boolean) {
-  const history = session.history.value();
+function snapshotHistory(
+  session: TerminalSessionState,
+  supportsSnapshotSequenceState: boolean,
+  maxHistoryBytes?: number,
+) {
   const held = session.pendingHistoryControlSequence;
+  const history =
+    maxHistoryBytes !== undefined && held.length === 0
+      ? session.history.snapshotSource(maxHistoryBytes)
+      : session.history.value();
   const oversized = held.startsWith(OVERSIZED_SEQUENCE);
   // A long CSI compacts into a faithful replay, so only strings and oversized prefixes are omitted.
   if (
@@ -4355,7 +4390,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       getSession(input.threadId, input.terminalId).pipe(
         Effect.map((session) =>
           Option.isSome(session)
-            ? snapshot(session.value, input.supportsSnapshotSequenceState)
+            ? snapshot(session.value, input.supportsSnapshotSequenceState, input.maxHistoryBytes)
             : null,
         ),
       ),
