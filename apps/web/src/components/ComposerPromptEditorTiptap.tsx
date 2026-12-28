@@ -1040,7 +1040,7 @@ function createComposerExtensions(richText: boolean) {
     // Ctrl/Cmd+click would node-select and outline the whole line (Wispr Flow holds Ctrl to dictate).
     Paragraph.extend({ selectable: false }),
     ComposerUndoGroupingExtension,
-    ComposerTextDirectionExtension,
+    ComposerTextDirectionExtension.configure({ ownParagraphDirection: true }),
     ComposerMentionExtension,
     ComposerSkillExtension,
     ComposerModelExtension,
