@@ -18,6 +18,39 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it.live("omits score details without changing the native search results", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "che-search-scores-" });
+    yield* fs.makeDirectory(path.join(cwd, "module"));
+    yield* fs.writeFileString(path.join(cwd, "module", "module.ts"), "");
+    yield* fs.writeFileString(path.join(cwd, "module-name.ts"), "");
+    const created = FileFinder.create({
+      basePath: cwd,
+      disableWatch: true,
+      disableContentIndexing: true,
+    });
+    if (!created.ok) return yield* Effect.die("Cannot create the native test index");
+    const finder = created.value;
+    yield* Effect.addFinalizer(() => Effect.sync(() => finder.destroy()));
+    expect(yield* Effect.promise(() => finder.waitForIndexReady(15_000))).toEqual({
+      ok: true,
+      value: true,
+    });
+    for (const method of ["fileSearchAsync", "directorySearchAsync", "mixedSearchAsync"] as const) {
+      const scored = yield* Effect.promise(async () => finder[method]("module"));
+      if (!scored.ok) return yield* Effect.die("Cannot search the native test index");
+      expect(scored.value.items.length).toBeGreaterThan(0);
+      expect(scored.value.scores).toHaveLength(scored.value.items.length);
+      const plain = yield* Effect.promise(async () =>
+        finder[method]("module", { includeScores: false }),
+      );
+      expect(plain).toEqual({ ok: true, value: { ...scored.value, scores: [] } });
+    }
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
 it.live("answers content searches with git grep while a slow content index builds", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
