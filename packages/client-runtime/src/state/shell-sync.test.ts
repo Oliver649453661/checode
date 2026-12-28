@@ -12,6 +12,7 @@ import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -19,6 +20,8 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { vi } from "vite-plus/test";
 
 import {
   AVAILABLE_CONNECTION_STATE,
@@ -31,7 +34,12 @@ import * as ConnectionWakeups from "../connection/wakeups.ts";
 import * as Persistence from "../platform/persistence.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
-import { type EnvironmentShellState, makeEnvironmentShellState } from "./shell.ts";
+import {
+  createEnvironmentShellAtoms,
+  EMPTY_SHELL_STATE,
+  type EnvironmentShellState,
+  makeEnvironmentShellState,
+} from "./shell.ts";
 import * as ShellSnapshotLoader from "./shellSnapshotHttp.ts";
 import { v2Project, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 
@@ -136,6 +144,51 @@ const makePersistenceHarness = Effect.fn("test.makeShellPersistenceHarness")(fun
 });
 
 describe("environment shell synchronization", () => {
+  it("publishes a complete list for each shell update without intermediate rows", () => {
+    const snapshot = (titles: string[]) =>
+      AsyncResult.success<EnvironmentShellState>({
+        ...EMPTY_SHELL_STATE,
+        snapshot: Option.some({
+          ...LIVE_SHELL_SNAPSHOT,
+          threads: titles.map((title, i) => ({
+            ...v2ThreadShell,
+            id: ThreadId.make(`t-${i}`),
+            title,
+          })),
+        }),
+      });
+    const source = Atom.make(snapshot(["a", "b", "c"]));
+    const runtime = Atom.runtime(Layer.effectContext(Effect.die("Unexpected live connection")));
+    const stream = vi.spyOn(runtime, "atom").mockReturnValue(source);
+    const registry = AtomRegistry.make();
+    try {
+      const state = createEnvironmentShellAtoms(runtime).stateValueAtom(TARGET.environmentId);
+      const rows = [0, 1, 2].map((i) =>
+        Atom.map(state, (value) => Option.getOrThrow(value.snapshot).threads[i]!.title),
+      );
+      const list = Atom.make((get) => rows.map((row) => get(row)));
+      const counts = [0, 0, 0];
+      const seen: string[][] = [];
+      rows.forEach((row, i) =>
+        registry.subscribe(row, () => {
+          counts[i]! += 1;
+        }),
+      );
+      registry.subscribe(list, (titles) => seen.push(titles));
+      registry.set(source, snapshot(["A", "B", "c"]));
+      expect(seen).toEqual([["A", "B", "c"]]);
+      expect(counts).toEqual([1, 1, 0]);
+      registry.set(source, snapshot(["a", "b", "c"]));
+      expect(seen).toEqual([
+        ["A", "B", "c"],
+        ["a", "b", "c"],
+      ]);
+    } finally {
+      registry.dispose();
+      stream.mockRestore();
+    }
+  });
+
   it.effect.each([
     { bufferSize: Infinity, expectedSequences: [51], existingRows: true },
     { bufferSize: 16, expectedSequences: [17, 33, 49, 51], existingRows: true },

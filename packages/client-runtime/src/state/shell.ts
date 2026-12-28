@@ -1443,11 +1443,20 @@ export function createEnvironmentShellAtoms<R, E>(
     E
   >,
 ) {
-  const stateAtom = Atom.family((environmentId: EnvironmentId) =>
-    runtime.atom(shellStateChanges(environmentId), {
+  const stateAtom = Atom.family((environmentId: EnvironmentId) => {
+    const source = runtime.atom(shellStateChanges(environmentId), {
       initialValue: EMPTY_SHELL_STATE,
-    }),
-  );
+    });
+    // Publish one stream item atomically so list subscribers never see a partially updated shell.
+    return Atom.transform(
+      source,
+      (get) => {
+        get.subscribe(source, (value) => Atom.batch(() => get.setSelf(value)));
+        return get.once(source);
+      },
+      { initialValueTarget: source },
+    );
+  });
 
   const stateValueAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) =>
