@@ -539,6 +539,16 @@ const sample = Effect.fn("serverMetrics.sample")(function* (pid: number) {
     );
   }
   if (platform === "win32") {
+    if ((yield* HostProcess.Architecture) === "x64") {
+      const native = yield* Effect.tryPromise({
+        try: async () => {
+          const { readWindowsProcess } = await import("./windows-process.ts");
+          return readWindowsProcess(pid);
+        },
+        catch: () => new MetricsError({ message: "Windows process counters unavailable" }),
+      }).pipe(Effect.orElseSucceed(() => undefined));
+      if (native) return yield* checked(native.cpuSeconds, native.rss, "Windows process counters");
+    }
     const line = yield* powershell(
       `$p = Get-Process -Id ${pid}; "$($p.TotalProcessorTime.TotalSeconds) $($p.WorkingSet64)"`,
     );
@@ -957,7 +967,7 @@ const startServer = Effect.fn("serverMetrics.startServer")(function* (
     });
   }
 
-  // Spawning PowerShell for each sample costs a few hundred ms of the machine's CPU.
+  // Keep the same cadence when native counters are unavailable and sampling uses PowerShell.
   const sampleEvery = Duration.millis(platform === "win32" ? 5_000 : 1_000);
   const measure = Effect.fn("serverMetrics.measure")(function* (seconds: number) {
     // Each counter is divided by the time between its own two reads; a CIM probe can take seconds.
