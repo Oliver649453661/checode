@@ -870,7 +870,7 @@ describe("compactItemBodies wire projection", () => {
       third.event.type !== "turn-item.updated" ||
       third.event.payload.type !== "subagent"
     ) {
-      return;
+      throw new Error("Expected two subagent updates followed by a subagent turn item");
     }
 
     const clientRunning = first.event.payload;

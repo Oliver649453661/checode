@@ -918,6 +918,22 @@ it.effect("resolves a branch's base once while its refs and branch config are un
 );
 
 describe("pullCurrentBranch", () => {
+  // Each fetch gets a separate repository and remote, copied before any failure is staged.
+  const makeFetchBlockers = (cwd: string, remote: string) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const blockers: string[] = [];
+      for (let i = 0; i < 4; i++) {
+        const copy = yield* makeTmpDir();
+        const origin = yield* makeTmpDir("git-vcs-driver-remote-");
+        yield* fs.copy(cwd, copy);
+        yield* fs.copy(remote, origin);
+        yield* git(copy, ["remote", "set-url", "origin", origin]);
+        blockers.push(NodeFS.realpathSync.native(copy));
+      }
+      return blockers;
+    });
+
   // A fast-forward that prints over 1 MB takes thousands of files, so the real pull's output is
   // padded past the cap instead.
   const withPaddedPull = (
@@ -975,12 +991,8 @@ describe("pullCurrentBranch", () => {
   it.effect("resolves a status waiter when Pull claims its queued fetch", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { cwd, remoteHead } = yield* cloneBehindRemote;
-        const blockers: string[] = [];
-        for (let index = 0; index < 4; index++) {
-          const blocker = yield* cloneBehindRemote;
-          blockers.push(NodeFS.realpathSync.native(blocker.cwd));
-        }
+        const { cwd, remoteHead, remote } = yield* cloneBehindRemote;
+        const blockers = yield* makeFetchBlockers(cwd, remote);
         const targetPath = NodeFS.realpathSync.native(cwd);
         const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
         const release = yield* Deferred.make<void>();
@@ -1056,7 +1068,8 @@ describe("pullCurrentBranch", () => {
     (failure) =>
       Effect.scoped(
         Effect.gen(function* () {
-          const { cwd, updater, remoteHead } = yield* cloneBehindRemote;
+          const { cwd, updater, remoteHead, remote } = yield* cloneBehindRemote;
+          const blockers = yield* makeFetchBlockers(cwd, remote);
           if (failure === "upstream-only") {
             yield* git(updater, ["push", "origin", "HEAD:refs/heads/other"]);
             yield* writeTextFile(cwd, ".git/refs/remotes/origin/other.lock", "");
@@ -1065,11 +1078,6 @@ describe("pullCurrentBranch", () => {
             yield* writeTextFile(cwd, "local.txt", "local\n");
             yield* git(cwd, ["add", "local.txt"]);
             yield* git(cwd, ["commit", "-m", "local commit"]);
-          }
-          const blockers: string[] = [];
-          for (let index = 0; index < 4; index++) {
-            const blocker = yield* cloneBehindRemote;
-            blockers.push(NodeFS.realpathSync.native(blocker.cwd));
           }
           const targetPath = NodeFS.realpathSync.native(cwd);
           const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
