@@ -3,11 +3,12 @@ import { contextMenuSourceOf } from "../../contextMenuSource";
 import { m } from "~/i18n/messages";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import type {
+  FileTreeOptions,
   ContextMenuItem as TreeContextMenuItem,
   ContextMenuOpenContext as TreeContextMenuOpenContext,
 } from "@pierre/trees";
 import type { ContextMenuSource, EnvironmentId, ProjectEntry } from "@cheche/contracts";
-import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
+import { FileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
 import { settlePromise } from "@cheche/client-runtime/state/runtime";
 import { serializeComposerFileLink } from "@cheche/shared/composerTrigger";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -39,6 +40,9 @@ import { createFileTreeDragMentionController } from "./fileTreeDragMention";
 import {
   areAllDirectoriesExpanded,
   coalesceReentrantCalls,
+  createPanelTree,
+  directoryPathsToLoad,
+  pathsForExpansionWrite,
   onlyChildren,
   readExpandedDirectories,
   setAllDirectoriesExpanded,
@@ -137,6 +141,19 @@ function FileSearchField({
       />
     </InputGroup>
   );
+}
+
+function usePanelTree(options: FileTreeOptions) {
+  const [model] = useState(() => createPanelTree(options));
+  const cleanup = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- release the Pierre tree after unmount, allowing a Strict Mode remount to cancel cleanup
+  useEffect(() => {
+    clearTimeout(cleanup.current);
+    return () => {
+      cleanup.current = setTimeout(() => model.cleanUp(), 1);
+    };
+  }, [model]);
+  return model;
 }
 
 function buildTreeEntries(
@@ -332,7 +349,7 @@ export default function FileBrowserPanel({
   const dragMention = createFileTreeDragMentionController(
     hostFolder ? { mentionPath: (path: string) => joinHostPath(cwd, path) } : {},
   );
-  const { model } = useFileTree({
+  const model = usePanelTree({
     composition: {
       contextMenu: {
         triggerMode: "right-click",
@@ -458,7 +475,7 @@ export default function FileBrowserPanel({
     const loadExpanded = coalesceReentrantCalls(() => {
       if (model.isSearchOpen()) return;
       let changed = false;
-      for (const path of directoryPaths) {
+      for (const path of directoryPathsToLoad(model, directoryPaths, pendingExpandedPaths)) {
         const item = model.getItem(path);
         const restored = item?.isDirectory() && pendingExpandedPaths.delete(path);
         if (restored && item && "expand" in item) item.expand();
@@ -479,10 +496,10 @@ export default function FileBrowserPanel({
         }
       }
       if (changed) {
-        writeExpandedDirectories(expansionRoot, [
-          ...expandedPathsRef.current,
-          ...pendingExpandedPaths,
-        ]);
+        writeExpandedDirectories(
+          expansionRoot,
+          pathsForExpansionWrite(model, expandedPathsRef.current, pendingExpandedPaths),
+        );
       }
     });
     loadExpanded();
