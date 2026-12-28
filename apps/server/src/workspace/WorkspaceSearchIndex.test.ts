@@ -51,7 +51,7 @@ it.live("answers content searches with git grep while a slow content index build
     // fff leaves out what `.ignore` excludes, so git results must leave it out too.
     yield* fileSystem.writeFileString(path.join(cwd, ".ignore"), "out/\n!data/\n");
     yield* fileSystem.makeDirectory(path.join(cwd, "out/deep"), { recursive: true });
-    yield* fileSystem.writeFileString(path.join(cwd, "out/deep/g.txt"), "needle\n");
+    yield* fileSystem.writeFileString(path.join(cwd, "out/deep/g.txt"), "needle\nneedle\nneedle\n");
     // Git grep reads a file whole, so it must not be given one over fff's 10 MiB cap: untracked,
     // under a folder `.ignore` re-includes, or tracked with a small blob behind a clean filter.
     const oversized = Buffer.alloc(10 * 1024 * 1024 + 64, " ");
