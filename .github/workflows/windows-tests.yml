@@ -25,6 +25,8 @@ on:
       - ".github/workflows/windows-tests.yml"
       - "package.json"
       - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - ".pnpmfile.cjs"
   workflow_dispatch:
     inputs:
       package:
@@ -57,8 +59,6 @@ jobs:
             !/apps/mobile/modules/che-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
 
-      # setup-vp's own cache restores a Linux-shaped store on Windows, which is
-      # slower than no cache. Cache pnpm's Windows store directly.
       - name: Setup Vite+
         uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
         with:
@@ -66,19 +66,18 @@ jobs:
           cache: false
           run-install: false
 
-      - name: Resolve package cache path
-        id: package_cache_path
-        shell: pwsh
-        run: '"path=$(vp pm cache dir)" >> $env:GITHUB_OUTPUT'
-
-      - name: Cache packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.package_cache_path.outputs.path }}
-          key: windows-tests-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
-
+      # The default gate needs only these workspaces and their dependency trees.
+      # A manual package can rely on test helpers outside its declared workspace dependencies.
       - name: Install
-        run: vp install
+        shell: pwsh
+        env:
+          TEST_PACKAGE: ${{ inputs.package }}
+        run: |
+          if ($env:TEST_PACKAGE) {
+            vp install --frozen-lockfile
+          } else {
+            vp install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/scripts..." --filter "@cheche/desktop..." --filter "@cheche/shared..." --filter "@cheche/provider-setup..." --filter "che..."
+          }
 
       - name: Check independence & NSIS package invariants on Windows
         if: github.event_name != 'workflow_dispatch' || inputs.package == ''
