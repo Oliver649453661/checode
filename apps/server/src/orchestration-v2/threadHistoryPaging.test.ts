@@ -472,6 +472,25 @@ describe("threadHistoryPaging", () => {
     expect(computeLatestLocalTurnOrdinal(full.turnItems)).toBe(40);
   });
 
+  it("measures exact snapshot bytes for local, same-thread and inherited items", () => {
+    const local = makeRow(0);
+    const item = { ...local.item, title: '中文 "quoted"\n😀' };
+    const other = ThreadId.make("parent");
+    for (const [visibility, sourceThreadId, copies] of [
+      ["local", THREAD, 2],
+      ["local", other, 2],
+      ["synthetic", THREAD, 2],
+      ["inherited", THREAD, 2],
+      ["inherited", other, 1],
+    ] as const) {
+      const row = { ...local, item, visibility, sourceThreadId };
+      const bytes = Buffer.byteLength(JSON.stringify(row));
+      expect(projectedRowBoundedSnapshotEncodedBytes(row, THREAD)).toBe(
+        copies === 2 ? bytes + Buffer.byteLength(JSON.stringify(item)) : bytes,
+      );
+    }
+  });
+
   it("charges local row.item duplication when measuring bounded timeline bytes", () => {
     const rows = Array.from({ length: 8 }, (_, index) => makeRow(index, { outputBytes: 2_000 }));
     const full = makeProjection(rows);
