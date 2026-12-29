@@ -2450,6 +2450,62 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }).pipe(Effect.provide(Layer.fresh(layerEffectOutboxProvided))),
   );
 
+  it.effect("uses read-only idle checks and recovers work after a missed notification", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const parked = yield* Deferred.make<void>();
+      const executed = yield* Deferred.make<void>();
+      let checks = 0;
+      let claims = 0;
+      const worker = EffectWorker.layerWithOptions({ workerId: "idle-check" }).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(EffectOutbox.EffectOutboxV2, {
+              ...outbox,
+              claimNext: (input) =>
+                Effect.sync(() => {
+                  claims += 1;
+                }).pipe(Effect.andThen(outbox.claimNext(input))),
+              nextClaimableAt: (input) =>
+                outbox
+                  .nextClaimableAt(input)
+                  .pipe(
+                    Effect.tap(() =>
+                      ++checks === 4 ? Deferred.succeed(parked, undefined) : Effect.void,
+                    ),
+                  ),
+            }),
+            Layer.succeed(
+              EffectWorker.OrchestrationEffectExecutorV2,
+              EffectWorker.OrchestrationEffectExecutorV2.of({
+                execute: () => Deferred.succeed(executed, undefined).pipe(Effect.asVoid),
+              }),
+            ),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        yield* EffectWorker.runDaemonWithOptions({ concurrency: 4 }).pipe(Effect.forkScoped);
+        yield* Deferred.await(parked);
+        claims = 0;
+        yield* TestClock.adjust(Duration.seconds(65));
+        assert.equal(claims, 0);
+
+        // Commit without the usual notification. The liveness probe must find the pending turn.
+        yield* outbox.enqueue([
+          {
+            id: "effect:missed-notification",
+            commandId: CommandId.make("cmd:missed-notification"),
+            threadId: ThreadId.make("thread:missed-notification"),
+            request: { type: "provider-turn.start", runId: RunId.make("run:missed-notification") },
+          },
+        ]);
+        yield* TestClock.adjust(Duration.seconds(31));
+        assert.isTrue(yield* Deferred.isDone(executed));
+      }).pipe(Effect.provide(worker), Effect.scoped);
+    }).pipe(Effect.provide(Layer.fresh(layerEffectOutboxProvided))),
+  );
+
   it.effect("runs distinct threads concurrently while serializing effects within a thread", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;

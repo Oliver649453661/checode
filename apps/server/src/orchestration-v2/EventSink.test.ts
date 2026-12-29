@@ -2,12 +2,18 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EventId,
+  MessageId,
+  NodeId,
   ProjectId,
   ProviderInstanceId,
   RunId,
   ThreadId,
   type OrchestrationV2AppThread,
 } from "@cheche/contracts";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
+import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -30,6 +36,41 @@ const layer = EventSink.layer.pipe(
   Layer.provide(Sqlite.layerMemory),
 );
 
+const ev = (id: string, threadId: ThreadId, occurredAt: DateTime.Utc) => ({
+  id: EventId.make(id),
+  threadId,
+  occurredAt,
+});
+function makeThread(sourceId: ThreadId, now: DateTime.Utc): OrchestrationV2AppThread {
+  const providerInstanceId = ProviderInstanceId.make("codex");
+  const source: OrchestrationV2AppThread = {
+    id: sourceId,
+    projectId: ProjectId.make("project"),
+    title: "Source",
+    createdBy: "user",
+    creationSource: "web",
+    providerInstanceId,
+    modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: { rootThreadId: sourceId, parentThreadId: null, relationshipToParent: null },
+    forkedFrom: null,
+    createdAt: now,
+    updatedAt: now,
+    archivedAt: null,
+    deletedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    snoozedUntil: null,
+    snoozedAt: null,
+    lastVisitedAt: null,
+  };
+  return source;
+}
+
 it.effect("rejects a planned fork whose source was deleted before it committed", () =>
   Effect.gen(function* () {
     const sink = yield* EventSink.EventSinkV2;
@@ -37,32 +78,7 @@ it.effect("rejects a planned fork whose source was deleted before it committed",
     const now = yield* DateTime.now;
     const sourceId = ThreadId.make("fork-source");
     const targetId = ThreadId.make("fork-target");
-    const providerInstanceId = ProviderInstanceId.make("codex");
-    const source: OrchestrationV2AppThread = {
-      id: sourceId,
-      projectId: ProjectId.make("project"),
-      title: "Source",
-      createdBy: "user",
-      creationSource: "web",
-      providerInstanceId,
-      modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: null,
-      activeProviderThreadId: null,
-      lineage: { rootThreadId: sourceId, parentThreadId: null, relationshipToParent: null },
-      forkedFrom: null,
-      createdAt: now,
-      updatedAt: now,
-      archivedAt: null,
-      deletedAt: null,
-      settledOverride: null,
-      settledAt: null,
-      snoozedUntil: null,
-      snoozedAt: null,
-      lastVisitedAt: null,
-    };
+    const source = makeThread(sourceId, now);
     yield* sink.write({
       events: [
         {
@@ -152,4 +168,117 @@ it.effect("skips a project command's pre-commit write when a thread command owns
       .pipe(Effect.flip);
     assert.isFalse(wrote);
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "routes typed eventTypes in order and wakes zero unrelated subscribers on streaming deltas",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:typed-stream");
+      const runId = RunId.make("run:typed-stream");
+      const nodeId = NodeId.make("node:typed-stream");
+      const msgId = MessageId.make("msg:typed-stream");
+      const thread = makeThread(threadId, now);
+
+      const created = yield* sink.write({
+        events: [{ ...ev("typed:create", threadId, now), type: "thread.created", payload: thread }],
+      });
+      const afterSeq = created.at(-1)!.sequence;
+
+      const unrelatedReady = yield* Deferred.make<void>();
+      const filteredReady = yield* Deferred.make<void>();
+      const unrelatedWakeups = yield* Ref.make(0);
+      const seenByMultiType = yield* Ref.make<ReadonlyArray<string>>([]);
+      const filteredWakeups = yield* Ref.make(0);
+
+      // Unrelated subscriber: only interested in thread.metadata-updated and thread.deleted.
+      const unrelatedFiber = yield* sink
+        .stream({
+          afterSequence: afterSeq,
+          eventTypes: ["thread.metadata-updated", "thread.deleted"],
+        })
+        .pipe(
+          Stream.onStart(Deferred.succeed(unrelatedReady, undefined)),
+          Stream.tap((stored) =>
+            Ref.update(unrelatedWakeups, (count) => count + 1).pipe(
+              Effect.andThen(Ref.update(seenByMultiType, (ids) => [...ids, stored.event.id])),
+            ),
+          ),
+          Stream.take(2),
+          Stream.runDrain,
+          Effect.forkChild,
+        );
+
+      // Filtered message subscriber (e.g. monitor-only): must not wake on streaming assistant deltas.
+      const filteredFiber = yield* sink
+        .stream({
+          afterSequence: afterSeq,
+          eventTypes: ["message.updated"],
+          filter: (event) =>
+            event.type === "message.updated" &&
+            event.payload.notification?.source?.kind === "monitor",
+        })
+        .pipe(
+          Stream.onStart(Deferred.succeed(filteredReady, undefined)),
+          Stream.tap(() => Ref.update(filteredWakeups, (count) => count + 1)),
+          Stream.runDrain,
+          Effect.forkChild,
+        );
+
+      yield* Deferred.await(unrelatedReady);
+      yield* Deferred.await(filteredReady);
+
+      // Emit 5 streaming message.updated deltas: neither typed subscriber should wake.
+      for (let index = 0; index < 5; index += 1) {
+        yield* sink.write({
+          events: [
+            {
+              ...ev(`typed:delta:${index}`, threadId, now),
+              type: "message.updated",
+              payload: {
+                id: msgId,
+                threadId,
+                runId,
+                nodeId,
+                role: "assistant",
+                text: `chunk-${index}`,
+                attachments: [],
+                streaming: true,
+                createdBy: "agent",
+                creationSource: "provider",
+                createdAt: now,
+                updatedAt: DateTime.add(now, { seconds: index + 1 }),
+              },
+            },
+          ],
+        });
+      }
+      yield* Effect.yieldNow;
+      assert.equal(yield* Ref.get(unrelatedWakeups), 0);
+      assert.equal(yield* Ref.get(filteredWakeups), 0);
+
+      // Emit a multi-type batch and verify exact sequence order on unrelatedFiber.
+      yield* sink.write({
+        events: [
+          {
+            ...ev("typed:meta", threadId, now),
+            type: "thread.metadata-updated",
+            payload: { ...thread, title: "Updated" },
+          },
+          {
+            ...ev("typed:del", threadId, now),
+            type: "thread.deleted",
+            payload: { ...thread, deletedAt: now },
+          },
+        ],
+      });
+      yield* Fiber.join(unrelatedFiber);
+      yield* Fiber.interrupt(filteredFiber);
+
+      assert.equal(yield* Ref.get(unrelatedWakeups), 2);
+      assert.deepEqual(yield* Ref.get(seenByMultiType), ["typed:meta", "typed:del"]);
+      assert.equal(yield* Ref.get(filteredWakeups), 0);
+    }).pipe(Effect.provide(layer)),
 );

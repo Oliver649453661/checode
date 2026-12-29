@@ -251,8 +251,16 @@ const make = Effect.gen(function* () {
     "DelegatedTaskQuestionReactor.start",
   )(function* () {
     const parentReactions = yield* KeyedLock.makeRunner<ThreadId>();
+    const events = Orchestrator.streamDomainEventsFor(
+      engine,
+      ["run.updated", "subagent.updated", "runtime-request.updated"],
+      {
+        filter: (event) =>
+          event.type !== "runtime-request.updated" || event.payload.kind === "user_input",
+      },
+    );
     yield* forkParked(
-      Stream.runForEach(engine.streamDomainEvents, (event) =>
+      Stream.runForEach(events, (event) =>
         parentOf(event).pipe(
           Effect.flatMap((parentThreadId) =>
             parentThreadId === null

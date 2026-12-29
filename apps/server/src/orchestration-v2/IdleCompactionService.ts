@@ -176,21 +176,27 @@ export const make = Effect.gen(function* () {
     const timers = yield* FiberMap.make<ThreadId>();
     const highestOrdinalByThread = new Map<ThreadId, number>();
     yield* forkParked(
-      Stream.runForEach(orchestrator.streamDomainEvents, (event) => {
-        if (event.type !== "run.updated" || event.payload.status !== "completed") {
-          return Effect.void;
-        }
-        const highest = highestOrdinalByThread.get(event.threadId);
-        if (highest !== undefined && event.payload.ordinal < highest) {
-          return Effect.void;
-        }
-        if (highestOrdinalByThread.size >= 4096 && !highestOrdinalByThread.has(event.threadId)) {
-          const oldest = highestOrdinalByThread.keys().next().value;
-          if (oldest !== undefined) highestOrdinalByThread.delete(oldest);
-        }
-        highestOrdinalByThread.set(event.threadId, event.payload.ordinal);
-        return FiberMap.run(timers, event.threadId, compactWhenDue(event.threadId, event.payload));
-      }),
+      Stream.runForEach(
+        Orchestrator.streamDomainEventsFor(orchestrator, ["run.updated"], {
+          filter: (event) => event.payload.status === "completed",
+        }),
+        (event) => {
+          const highest = highestOrdinalByThread.get(event.threadId);
+          if (highest !== undefined && event.payload.ordinal < highest) {
+            return Effect.void;
+          }
+          if (highestOrdinalByThread.size >= 4096 && !highestOrdinalByThread.has(event.threadId)) {
+            const oldest = highestOrdinalByThread.keys().next().value;
+            if (oldest !== undefined) highestOrdinalByThread.delete(oldest);
+          }
+          highestOrdinalByThread.set(event.threadId, event.payload.ordinal);
+          return FiberMap.run(
+            timers,
+            event.threadId,
+            compactWhenDue(event.threadId, event.payload),
+          );
+        },
+      ),
     );
   });
   return { start };

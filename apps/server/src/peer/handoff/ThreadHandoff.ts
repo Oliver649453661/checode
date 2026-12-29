@@ -1,3 +1,4 @@
+import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import {
   CommandId,
   type EnvironmentId,
@@ -1000,13 +1001,11 @@ const make = Effect.gen(function* () {
           (shell) => settle(shell.id).pipe(Effect.forkIn(handoffs)),
           { discard: true },
         );
-        yield* threads.streamDomainEvents.pipe(
-          Stream.filter(
-            (event) =>
-              event.type === "run.updated" &&
-              ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(
-                event.payload.status,
-              ),
+        yield* Orchestrator.streamDomainEventsFor(threads, ["run.updated"]).pipe(
+          Stream.filter((event) =>
+            ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(
+              event.payload.status,
+            ),
           ),
           Stream.map((event) => event.threadId),
           Stream.merge(

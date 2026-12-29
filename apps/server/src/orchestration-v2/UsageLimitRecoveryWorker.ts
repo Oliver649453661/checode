@@ -80,6 +80,59 @@ export function limitRecoveryCommand(
 }
 
 // Events that can make a thread a candidate or change its command; streaming items cannot.
+const LIMIT_RECOVERY_EVENT_TYPES = [
+  "thread.created",
+  "thread.archived",
+  "thread.unarchived",
+  "thread.deleted",
+  "thread.settled",
+  "thread.unsettled",
+  "thread.snoozed",
+  "thread.unsnoozed",
+  "thread.pinned",
+  "thread.auto-settle-set",
+  "thread.unpinned",
+  "thread.pin-reordered",
+  "thread.active-reordered",
+  "thread.tags-updated",
+  "thread.tool-overrides-updated",
+  "thread.visited",
+  "thread.marked-unread",
+  "thread.metadata-updated",
+  "thread.pull-request-synced",
+  "thread.issue-synced",
+  "thread.runtime-mode-updated",
+  "thread.interaction-mode-updated",
+  "thread.model-selection-updated",
+  "thread.provider-switched",
+  "thread.guest-share-updated",
+  "thread.pull-request-link-updated",
+  "thread.visit-recorded",
+  "run.created",
+  "run.updated",
+  "runtime-request.updated",
+  "provider-session.attached",
+  "provider-session.updated",
+  "provider-session.detached",
+  "turn-item.updated",
+] as const satisfies ReadonlyArray<OrchestrationV2DomainEvent["type"]>;
+
+type MissingLimitRecoveryEventType = Exclude<
+  Extract<
+    OrchestrationV2DomainEvent["type"],
+    | `thread.${string}`
+    | `provider-session.${string}`
+    | "run.created"
+    | "run.updated"
+    | "runtime-request.updated"
+    | "turn-item.updated"
+  >,
+  (typeof LIMIT_RECOVERY_EVENT_TYPES)[number]
+>;
+const _assertLimitRecoveryEventTypes: MissingLimitRecoveryEventType extends never ? true : never =
+  true;
+void _assertLimitRecoveryEventTypes;
+
 const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>
   event.type.startsWith("thread.") ||
   event.type === "run.created" ||
@@ -95,8 +148,11 @@ const makeSweep = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const due = DueHint.make();
   yield* forkParked(
-    Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
-      affectsLimitRecovery(event) ? due.invalidate : Effect.void,
+    Stream.runForEach(
+      Orchestrator.streamDomainEventsFor(orchestrator, LIMIT_RECOVERY_EVENT_TYPES, {
+        filter: affectsLimitRecovery,
+      }),
+      () => due.invalidate,
     ),
   );
   yield* forkParked(Stream.runForEach(settings.streamChanges, () => due.invalidate));
