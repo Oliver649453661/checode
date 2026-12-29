@@ -12,10 +12,18 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Version output must flush before Electron exits, without acquiring the runtime.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
-import * as SecureRandom from "effect/crypto/SecureRandom";
+import type * as Digest from "effect/crypto/Digest";
+import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
+import type * as FileSystem from "effect/FileSystem";
+import * as Function from "effect/Function";
+import type * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import type * as Path from "effect/Path";
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Scope from "effect/Scope";
+import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as Electron from "electron";
 
@@ -50,7 +58,7 @@ import * as DesktopNetworkInterfaces from "./backend/DesktopNetworkInterfaces.ts
 import * as DesktopEnvironment from "./app/DesktopEnvironment.ts";
 import * as DesktopManagedPolicy from "./app/DesktopManagedPolicy.ts";
 import * as DesktopLifecycle from "./app/DesktopLifecycle.ts";
-import * as DesktopLinuxUrlHandler from "./app/DesktopLinuxUrlHandler.ts";
+import * as DesktopLinuxUrlHandlerEntry from "./app/DesktopLinuxUrlHandlerEntry.ts";
 import * as DesktopShutdown from "./app/DesktopShutdown.ts";
 import * as DesktopObservability from "./app/DesktopObservability.ts";
 import * as DesktopServerExposure from "./backend/DesktopServerExposure.ts";
@@ -61,7 +69,7 @@ import * as DesktopAppSettings from "./settings/DesktopAppSettings.ts";
 import * as DesktopPreReadyFileSystem from "./app/DesktopPreReadyFileSystem.ts";
 import * as DesktopPreReadyPlatform from "./app/DesktopPreReadyPlatform.ts";
 import * as DesktopShellEnvironment from "./shell/DesktopShellEnvironment.ts";
-import * as DesktopSshEnvironment from "./ssh/DesktopSshEnvironment.ts";
+import * as DesktopSshEnvironmentService from "./ssh/DesktopSshEnvironmentService.ts";
 import * as DesktopSshPasswordPrompts from "./ssh/DesktopSshPasswordPrompts.ts";
 import * as DesktopState from "./app/DesktopState.ts";
 import * as DesktopLegacyLocalStorage from "./app/DesktopLegacyLocalStorage.ts";
@@ -69,9 +77,8 @@ import * as DesktopTelemetryPublisher from "./telemetry/DesktopTelemetryPublishe
 import * as DesktopRendererHistory from "./telemetry/DesktopRendererHistory.ts";
 import * as DesktopUpdatePolicy from "./updates/DesktopUpdatePolicy.ts";
 import * as DesktopUpdates from "./updates/DesktopUpdates.ts";
-import * as BrowserImport from "./preview/BrowserImport/BrowserImport.ts";
-import * as LinuxBrowserSecret from "./preview/BrowserImport/LinuxBrowserSecret.ts";
-import * as AppleSpeech from "./speech/AppleSpeech.ts";
+import * as BrowserImportService from "./preview/BrowserImport/BrowserImportService.ts";
+import * as AppleSpeechService from "./speech/AppleSpeechService.ts";
 import * as BrowserSession from "./preview/BrowserSession.ts";
 import * as DesktopBrowserHost from "./preview/DesktopBrowserHost.ts";
 import * as LoopbackTunnel from "./preview/LoopbackTunnel.ts";
@@ -108,25 +115,144 @@ const layerDesktopEnvironment = Layer.unwrap(
   }),
 );
 
-const layerDesktopSshEnvironment = Layer.unwrap(
+const layerDesktopSshEnvironment = Layer.effect(
+  DesktopSshEnvironmentService.DesktopSshEnvironment,
   Effect.gen(function* () {
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const env = yield* HostProcess.Environment;
-    return DesktopSshEnvironment.layer({
-      // Per connect: the login shell's environment is installed after this layer is built.
-      resolveCliRunner: Effect.sync(() =>
-        DesktopSshEnvironment.resolveDesktopSshCliRunner(environment, env),
-      ),
-      resolveLauncherId: yield* Effect.cached(
-        DesktopSshEnvironment.readOrCreateLauncherId(
-          environment.path.join(environment.stateDir, "ssh-launcher-id"),
-        ).pipe(
-          Effect.provide(
-            yield* Effect.context<FileSystem.FileSystem | SecureRandom.SecureRandom>(),
-          ),
+    const layerScope = yield* Scope.Scope;
+    const runtimeContext = yield* Effect.context<
+      | DesktopSshPasswordPrompts.DesktopSshPasswordPrompts
+      | ChildProcessSpawner.ChildProcessSpawner
+      | Digest.Digest
+      | SecureRandom.SecureRandom
+      | FileSystem.FileSystem
+      | Path.Path
+      | HttpClient.HttpClient
+      | NetService.NetService
+    >();
+    const instanceRef = yield* SynchronizedRef.make(
+      Option.none<DesktopSshEnvironmentService.DesktopSshEnvironment["Service"]>(),
+    );
+    const getService = SynchronizedRef.modifyEffect(instanceRef, (current) => {
+      if (Option.isSome(current)) return Effect.succeed([current.value, current] as const);
+      return Effect.gen(function* () {
+        const mod = yield* Effect.promise(() => import("./ssh/DesktopSshEnvironment.ts"));
+        const resolveLauncherId = yield* Effect.cached(
+          mod
+            .readOrCreateLauncherId(environment.path.join(environment.stateDir, "ssh-launcher-id"))
+            .pipe(Effect.provide(runtimeContext)),
+        );
+        const sshLayer = mod.layer({
+          // Per connect: the login shell's environment is installed after this layer is built.
+          resolveCliRunner: Effect.sync(() => mod.resolveDesktopSshCliRunner(environment, env)),
+          resolveLauncherId,
+        });
+        const built = yield* Layer.build(sshLayer).pipe(
+          Scope.provide(layerScope),
+          Effect.provide(runtimeContext),
+        );
+        const service = yield* Effect.service(
+          DesktopSshEnvironmentService.DesktopSshEnvironment,
+        ).pipe(Effect.provide(built));
+        return [service, Option.some(service)] as const;
+      });
+    });
+
+    return DesktopSshEnvironmentService.DesktopSshEnvironment.of({
+      discoverHosts: Effect.fnUntraced(function* (input) {
+        return yield* (yield* getService).discoverHosts(input);
+      }),
+      resolveHost: Effect.fnUntraced(function* (alias) {
+        return yield* (yield* getService).resolveHost(alias);
+      }),
+      ensureEnvironment: Effect.fnUntraced(function* (target, options) {
+        return yield* (yield* getService).ensureEnvironment(target, options);
+      }),
+      finishTunnelClaim: Effect.fnUntraced(function* (claim, retain) {
+        const current = yield* SynchronizedRef.get(instanceRef);
+        if (Option.isSome(current)) yield* current.value.finishTunnelClaim(claim, retain);
+      }),
+      disconnectEnvironment: Effect.fnUntraced(function* (target) {
+        return yield* (yield* getService).disconnectEnvironment(target);
+      }),
+      closeAllTunnels: SynchronizedRef.get(instanceRef).pipe(
+        Effect.flatMap(
+          Option.match({
+            onNone: () => Effect.void,
+            onSome: (service) => service.closeAllTunnels,
+          }),
         ),
       ),
     });
+  }),
+);
+
+const layerAppleSpeech = Layer.unwrap(
+  Effect.gen(function* () {
+    const platform = yield* HostProcess.Platform;
+    if (platform !== "darwin") {
+      const unavailable = { ok: false, code: "unavailable" } as const;
+      const returnUnavailable = Function.constant(Effect.succeed(unavailable));
+      return Layer.succeed(AppleSpeechService.AppleSpeech, {
+        supportedLocales: Effect.succeed([]),
+        prepare: returnUnavailable,
+        transcribe: returnUnavailable,
+      });
+    }
+    const mod = yield* Effect.promise(() => import("./speech/AppleSpeech.ts"));
+    return mod.layer;
+  }),
+);
+
+const layerBrowserImport = Layer.effect(
+  BrowserImportService.BrowserImport,
+  Effect.gen(function* () {
+    const platform = yield* HostProcess.Platform;
+    const runtimeContext = yield* Effect.context<
+      | BrowserSession.BrowserSession
+      | DesktopEnvironment.DesktopEnvironment
+      | DesktopManagedPolicy.DesktopManagedPolicy
+      | FileSystem.FileSystem
+      | Path.Path
+      | ChildProcessSpawner.ChildProcessSpawner
+    >();
+    const loadService = yield* Effect.cached(
+      Effect.gen(function* () {
+        const browserImportMod = yield* Effect.promise(
+          () => import("./preview/BrowserImport/BrowserImport.ts"),
+        );
+        if (platform === "linux") {
+          const linuxSecretMod = yield* Effect.promise(
+            () => import("./preview/BrowserImport/LinuxBrowserSecret.ts"),
+          );
+          return yield* browserImportMod.make.pipe(
+            Effect.provide(linuxSecretMod.layer),
+            Effect.provide(runtimeContext),
+          );
+        }
+        return yield* browserImportMod.make.pipe(Effect.provide(runtimeContext));
+      }),
+    );
+    return BrowserImportService.BrowserImport.of({
+      listSources: loadService.pipe(Effect.flatMap((service) => service.listSources)),
+      importCookies: Effect.fnUntraced(function* (input) {
+        return yield* (yield* loadService).importCookies(input);
+      }),
+    });
+  }),
+);
+
+const layerDesktopLinuxUrlHandler = Layer.unwrap(
+  Effect.gen(function* () {
+    const platform = yield* HostProcess.Platform;
+    if (platform !== "linux") {
+      return Layer.succeed(DesktopLinuxUrlHandlerEntry.DesktopLinuxUrlHandler, {
+        register: Effect.void,
+      });
+    }
+    const mod = yield* Effect.promise(() => import("./app/DesktopLinuxUrlHandler.ts"));
+    return mod.layer;
   }),
 );
 
@@ -157,7 +283,7 @@ const layerDesktopFoundation = Layer.mergeAll(
   DesktopPrimaryPaste.layer,
   DesktopObservability.layer,
   DesktopRendererHistory.layer,
-  AppleSpeech.layer,
+  layerAppleSpeech,
 ).pipe(Layer.provideMerge(layerDesktopEnvironment));
 
 const layerDesktopSsh = layerDesktopSshEnvironment.pipe(
@@ -173,7 +299,7 @@ const layerDesktopPreview = PreviewManager.layer.pipe(
   Layer.provideMerge(LoopbackTunnel.layer),
   Layer.provideMerge(DesktopBrowserHost.layer),
   // IPC needs both services on the same BrowserSession.
-  Layer.provideMerge(BrowserImport.layer.pipe(Layer.provide(LinuxBrowserSecret.layer))),
+  Layer.provideMerge(layerBrowserImport),
   Layer.provideMerge(BrowserSession.layer),
   Layer.provideMerge(PreviewPasskeys.layer),
   Layer.provideMerge(layerDesktopFoundation),
@@ -215,7 +341,7 @@ const layerDesktopApplication = Layer.mergeAll(
   layerDesktopAppActivation,
   DesktopWebLinks.layer,
   DesktopApplicationMenu.layer,
-  DesktopLinuxUrlHandler.layer,
+  layerDesktopLinuxUrlHandler,
   DesktopCliCommand.layer,
 ).pipe(
   Layer.provideMerge(layerDesktopSnapShot),

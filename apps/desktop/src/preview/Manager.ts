@@ -1816,12 +1816,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           if (currentMainWindow !== window) return;
           currentMainWindow = undefined;
           frameCaptureWindowOpen = false;
-          mainWindowCleanupFiber = runFork(
-            Effect.all([closeAllPictureInPicture(), stopAllRecordings()], {
-              concurrency: "unbounded",
-              discard: true,
-            }).pipe(Effect.ignore),
-          );
+          mainWindowCleanupFiber = runFork(resetTabs().pipe(Effect.ignore));
         });
         return [undefined, sessions] as const;
       }),
@@ -2206,14 +2201,6 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       );
       runFork(detachControlSession(webContentsId));
     });
-    yield* ensureControlSession(wc).pipe(
-      Effect.catchCause((cause) =>
-        Effect.logDebug("Preview webview control session was not opened on attach.", {
-          webContentsId,
-          cause,
-        }),
-      ),
-    );
   });
 
   /**
@@ -3880,9 +3867,28 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         }),
     ).pipe(Effect.asVoid);
 
-  const destroy = Effect.fn("PreviewManager.destroy")(function* () {
+  // Renderer-owned tabs cannot outlive a reload, crash or window close.
+  const resetTabs = Effect.fn("PreviewManager.resetTabs")(function* () {
     const tabs = yield* SynchronizedRef.get(tabsRef);
-    yield* Effect.forEach(tabs.keys(), closeTab, { discard: true });
+    yield* Effect.forEach(tabs.keys(), closeTab, { concurrency: "unbounded", discard: true });
+    yield* Effect.all([closeAllPictureInPicture(), stopAllRecordings()], {
+      concurrency: "unbounded",
+      discard: true,
+    });
+    const remainingLeases = [...serverCaptureLeases.values()];
+    serverCaptureLeases.clear();
+    yield* Effect.forEach(remainingLeases, ({ tabId, lease }) => stopFrameCapture(tabId, lease), {
+      concurrency: "unbounded",
+      discard: true,
+    });
+    annotationSendEnabled.clear();
+    tabLifecycleGenerations.clear();
+    guestLoadFailures.clear();
+    browserHost.clearAllShown?.();
+  });
+
+  const destroy = Effect.fn("PreviewManager.destroy")(function* () {
+    yield* resetTabs();
     yield* Effect.all(
       [
         Ref.set(listenersRef, new Set()),
@@ -3901,6 +3907,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     cancelPickElement,
     captureScreenshot,
     closeTab,
+    resetTabs,
     copyArtifactToClipboard,
     createTab,
     findInPage,
@@ -4131,6 +4138,7 @@ export class PreviewManager extends Context.Service<
       defaults?: DesktopPreviewTabDefaults,
     ) => Effect.Effect<PreviewTabState, PreviewManagerError>;
     readonly closeTab: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
+    readonly resetTabs?: () => Effect.Effect<void>;
     readonly registerWebview: (
       tabId: string,
       webContentsId: number,
@@ -4317,6 +4325,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     isBrowserPartition: browserSession.isPartition,
     createTab: operations.createTab,
     closeTab: operations.closeTab,
+    resetTabs: operations.resetTabs,
     registerWebview: operations.registerWebview,
     prepareWebview: operations.prepareWebview,
     navigate: operations.navigate,

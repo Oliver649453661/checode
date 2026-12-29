@@ -15,9 +15,15 @@ import {
   type MessageLike,
 } from "dbus-next";
 import * as Schema from "effect/Schema";
-import { isKdeCaptureSession, type KdeCapturePaths } from "./KdeSnapShot.ts";
-import { isGnomeCaptureSession, readPortalPng, resizeLinuxCapture } from "./linuxCaptureSession.ts";
-import { isHyprlandCaptureSession, type HyprlandCapturePaths } from "./HyprlandSnapShot.ts";
+import type { KdeCapturePaths } from "./KdeSnapShot.ts";
+import {
+  isGnomeCaptureSession,
+  isHyprlandCaptureSession,
+  isKdeCaptureSession,
+  readPortalPng,
+  resizeLinuxCapture,
+} from "./linuxCaptureSession.ts";
+import type { HyprlandCapturePaths } from "./HyprlandSnapShot.ts";
 
 const PORTAL = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH = "/org/freedesktop/portal/desktop";

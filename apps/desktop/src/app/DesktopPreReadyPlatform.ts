@@ -19,7 +19,7 @@ import {
   renderAppImageUrlHandler,
   renderUrlHandlerDesktopEntry,
   replacedVersionedAppImagePath,
-} from "./DesktopLinuxUrlHandler.ts";
+} from "./DesktopLinuxUrlHandlerEntry.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 
 export interface DesktopPreReadyCommandLineReader {

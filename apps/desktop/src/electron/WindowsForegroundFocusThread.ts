@@ -1,4 +1,4 @@
-// @effect-diagnostics globalTimers:off -- The helper timeout runs at a worker callback boundary outside any Effect fiber.
+// @effect-diagnostics globalTimers:off -- The helper timeout and idle TTL run at a worker callback boundary outside any Effect fiber.
 // @effect-diagnostics nodeBuiltinImport:off -- This desktop-only helper owns a Node worker.
 
 import * as NodeWorkerThreads from "node:worker_threads";
@@ -6,6 +6,7 @@ import * as NodeWorkerThreads from "node:worker_threads";
 import type * as Electron from "electron";
 
 const FOCUS_TIMEOUT_MS = 1_000;
+const DEFAULT_IDLE_TTL_MS = 60_000;
 
 export type WindowsForegroundFocusTarget = {
   readonly windowId: number;
@@ -33,19 +34,32 @@ type FocusResult = {
   readonly focused: boolean;
 };
 
-const unavailableThread = (): WindowsForegroundFocusThread => ({
-  prepare: async () => false,
-  focus: async () => false,
-  close: () => undefined,
-});
+export interface WindowsForegroundFocusWorkerHandle {
+  readonly on: (event: "message", listener: (message: unknown) => void) => void;
+  readonly once: (event: "error" | "exit", listener: () => void) => void;
+  readonly postMessage: (message: unknown) => void;
+  readonly terminate: () => Promise<number>;
+  readonly unref?: () => void;
+}
 
 export function startWindowsForegroundFocusThread(
   workerPath: string,
+  options?: {
+    readonly idleTtlMs?: number;
+    readonly timeoutMs?: number;
+    readonly createWorker?: (workerPath: string) => WindowsForegroundFocusWorkerHandle;
+  },
 ): WindowsForegroundFocusThread {
-  let worker: NodeWorkerThreads.Worker | undefined;
+  const idleTtlMs = options?.idleTtlMs ?? DEFAULT_IDLE_TTL_MS;
+  const timeoutMs = options?.timeoutMs ?? FOCUS_TIMEOUT_MS;
+  const createWorker =
+    options?.createWorker ?? ((path: string) => new NodeWorkerThreads.Worker(path));
+
+  let worker: WindowsForegroundFocusWorkerHandle | undefined;
   let ready = false;
   let closed = false;
   let nextRequestId = 1;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
   const pending = new Map<
     number,
     {
@@ -55,14 +69,36 @@ export function startWindowsForegroundFocusThread(
     }
   >();
 
+  const clearIdleTimer = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
+  const retireIdleWorker = () => {
+    idleTimer = undefined;
+    if (closed || pending.size > 0 || !worker) return;
+    const activeWorker = worker;
+    worker = undefined;
+    ready = false;
+    void activeWorker.terminate();
+  };
+  const scheduleIdleExit = () => {
+    clearIdleTimer();
+    if (closed || !worker || pending.size > 0 || idleTtlMs <= 0) return;
+    idleTimer = setTimeout(retireIdleWorker, idleTtlMs);
+    idleTimer.unref();
+  };
+
   const finish = (requestId: number, focused: boolean) => {
     const request = pending.get(requestId);
     if (!request) return;
     pending.delete(requestId);
     clearTimeout(request.timeout);
     request.resolve(focused);
+    if (pending.size === 0) scheduleIdleExit();
   };
-  const send = (request: FocusRequest, targetWorker: NodeWorkerThreads.Worker) => {
+  const send = (request: FocusRequest, targetWorker: WindowsForegroundFocusWorkerHandle) => {
     if (!ready || closed || worker !== targetWorker) return;
     try {
       // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
@@ -73,10 +109,10 @@ export function startWindowsForegroundFocusThread(
   };
   const start = (): boolean => {
     if (closed) return false;
-    let nextWorker: NodeWorkerThreads.Worker;
+    let nextWorker: WindowsForegroundFocusWorkerHandle;
     try {
-      nextWorker = new NodeWorkerThreads.Worker(workerPath);
-      nextWorker.unref();
+      nextWorker = createWorker(workerPath);
+      nextWorker.unref?.();
     } catch {
       return false;
     }
@@ -85,6 +121,7 @@ export function startWindowsForegroundFocusThread(
     ready = false;
     const reset = () => {
       if (worker !== nextWorker) return;
+      clearIdleTimer();
       worker = undefined;
       ready = false;
       for (const requestId of pending.keys()) finish(requestId, false);
@@ -94,6 +131,7 @@ export function startWindowsForegroundFocusThread(
       if (rawMessage === "ready") {
         ready = true;
         for (const request of pending.values()) send(request.request, nextWorker);
+        if (pending.size === 0) scheduleIdleExit();
         return;
       }
       const message = rawMessage as FocusResult;
@@ -104,18 +142,17 @@ export function startWindowsForegroundFocusThread(
     return true;
   };
 
-  if (!start()) return unavailableThread();
-
-  const restart = (timedOutWorker: NodeWorkerThreads.Worker | undefined) => {
+  const restart = (timedOutWorker: WindowsForegroundFocusWorkerHandle | undefined) => {
     if (!timedOutWorker || worker !== timedOutWorker) return;
+    clearIdleTimer();
     worker = undefined;
     ready = false;
     for (const requestId of pending.keys()) finish(requestId, false);
     void timedOutWorker.terminate();
-    start();
   };
   const request = (type: FocusRequest["type"], target: WindowsForegroundFocusTarget) =>
     new Promise<boolean>((resolve) => {
+      clearIdleTimer();
       if (closed || (!worker && !start())) {
         resolve(false);
         return;
@@ -126,7 +163,7 @@ export function startWindowsForegroundFocusThread(
       const timeout = setTimeout(() => {
         finish(requestId, false);
         restart(requestWorker);
-      }, FOCUS_TIMEOUT_MS);
+      }, timeoutMs);
       timeout.unref();
       pending.set(requestId, { request: focusRequest, resolve, timeout });
       send(focusRequest, requestWorker);
@@ -138,6 +175,7 @@ export function startWindowsForegroundFocusThread(
     close: () => {
       if (closed) return;
       closed = true;
+      clearIdleTimer();
       const activeWorker = worker;
       worker = undefined;
       ready = false;

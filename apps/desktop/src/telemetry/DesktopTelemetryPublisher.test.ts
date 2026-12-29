@@ -1,15 +1,20 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { type DesktopShellEnvironmentSnapshot } from "@cheche/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Option from "effect/Option";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import type * as Electron from "electron";
 import * as NodeEvents from "node:events";
@@ -114,6 +119,7 @@ describe("DesktopTelemetryPublisher", () => {
         assert.isTrue(Option.isSome(update));
         if (Option.isSome(update))
           assert.include(new TextDecoder().decode(update.value), "/discovered/bin");
+        yield* TestClock.adjust(Duration.seconds(5));
         yield* Deferred.await(pollStarted);
 
         const closeFiber = yield* Scope.close(scope, Exit.void).pipe(Effect.forkDetach);
@@ -122,6 +128,137 @@ describe("DesktopTelemetryPublisher", () => {
 
         assert.isDefined(closeFiber.pollUnsafe());
       }),
+  );
+
+  it.effect(
+    "defers initial sample past cold boot, skips 30s getAppMetrics when idle, and samples on 3-min cadence or crash/demand",
+    () => {
+      const fakeMetric = {
+        pid: 4242,
+        type: "Tab",
+        creationTime: 1_000,
+        cpu: { percentCPUUsage: 1.5, idleWakeupsPerSecond: 2 },
+        memory: { workingSetSize: 1024, peakWorkingSetSize: 2048 },
+      } as unknown as Electron.ProcessMetric;
+      let getAppMetricsCalls = 0;
+      let recordedMetricBatches = 0;
+      const appListeners = new Map<string, (...args: unknown[]) => void>();
+      const layer = DesktopTelemetryPublisher.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(ElectronApp.ElectronApp, {
+              metadata: Effect.die("unused"),
+              name: Effect.succeed("CheCode"),
+              systemLocale: Effect.succeed("en-US"),
+              preferredSystemLanguages: Effect.succeed(["en-US"]),
+              whenReady: Effect.void,
+              requestSingleInstanceLock: Effect.succeed(true),
+              quit: Effect.void,
+              exit: () => Effect.void,
+              relaunch: () => Effect.void,
+              setPath: () => Effect.void,
+              setName: () => Effect.void,
+              setAboutPanelOptions: () => Effect.void,
+              setAppUserModelId: () => Effect.void,
+              getAppMetrics: Effect.sync(() => {
+                getAppMetricsCalls += 1;
+                return [fakeMetric];
+              }),
+              setAsDefaultProtocolClient: () => Effect.succeed(true),
+              setDesktopName: () => Effect.void,
+              setDockIcon: () => Effect.void,
+              appendCommandLineSwitch: () => Effect.void,
+              removeCommandLineSwitch: () => Effect.void,
+              onBeforeQuitForUpdate: () => Effect.void,
+              on: (eventName, listener) =>
+                Effect.sync(() => {
+                  appListeners.set(eventName, listener as unknown as (...args: unknown[]) => void);
+                }),
+            } satisfies ElectronApp.ElectronApp["Service"]),
+            Layer.succeed(ElectronPowerMonitor.ElectronPowerMonitor, {
+              getSystemIdleTime: Effect.succeed(0),
+              getSystemIdleState: () => Effect.succeed("active"),
+              isOnBatteryPower: Effect.succeed(false),
+              getCurrentThermalState: Effect.succeed("nominal"),
+              onSimpleEvent: () => Effect.void,
+              onThermalStateChange: () => Effect.void,
+              onSpeedLimitChange: () => Effect.void,
+            } satisfies ElectronPowerMonitor.ElectronPowerMonitor["Service"]),
+            Layer.succeed(DesktopRendererHistory.DesktopRendererHistory, {
+              register: () => Effect.void,
+              recordMetrics: () =>
+                Effect.sync(() => {
+                  recordedMetricBatches += 1;
+                }),
+              shutdown: Effect.void,
+            } satisfies DesktopRendererHistory.DesktopRendererHistory["Service"]),
+            Layer.effect(
+              DesktopShellEnvironment.DesktopShellEnvironment,
+              Effect.gen(function* () {
+                const discovered = yield* Ref.make(true);
+                const updates = yield* PubSub.unbounded<DesktopShellEnvironmentSnapshot>();
+                return {
+                  installIntoProcess: Ref.get(discovered),
+                  awaitDiscovery: Ref.get(discovered),
+                  awaitUserShellDiscovery: Ref.get(discovered),
+                  discoveryFinished: Ref.get(discovered),
+                  updates: Stream.fromPubSub(updates),
+                };
+              }),
+            ),
+          ),
+        ),
+      );
+
+      return Effect.gen(function* () {
+        const publisher = yield* DesktopTelemetryPublisher.DesktopTelemetryPublisher;
+        // Immediately after ready (t=0), initial sample is deferred by 5s.
+        yield* Effect.yieldNow;
+        assert.equal(getAppMetricsCalls, 0);
+        assert.isTrue(Option.isNone(yield* publisher.latest));
+
+        // At t=5s, initial baseline sample runs once.
+        yield* TestClock.adjust(Duration.seconds(5));
+        assert.equal(getAppMetricsCalls, 1);
+        assert.equal(recordedMetricBatches, 1);
+        const first = yield* publisher.latest;
+        assert(Option.isSome(first));
+        assert.equal(first.value.sequence, 1);
+
+        // Over the next 2 minutes of 30s active intervals without diagnostics demand,
+        // power snapshots still publish but getAppMetrics is skipped.
+        yield* TestClock.adjust(Duration.seconds(30));
+        yield* TestClock.adjust(Duration.seconds(30));
+        yield* TestClock.adjust(Duration.seconds(30));
+        assert.equal(getAppMetricsCalls, 1);
+        const afterIdleTicks = yield* publisher.latest;
+        assert(Option.isSome(afterIdleTicks));
+        assert.isAbove(afterIdleTicks.value.sequence, 1);
+
+        // At 180s after the first sample (another 90s), steady-state cadence runs getAppMetrics once.
+        yield* TestClock.adjust(Duration.seconds(90));
+        assert.equal(getAppMetricsCalls, 2);
+
+        // A render-process-gone crash triggers getAppMetrics immediately even with demand off.
+        appListeners.get("render-process-gone")?.();
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust(Duration.millis(1));
+        assert.equal(getAppMetricsCalls, 3);
+
+        // Enabling diagnostics demand samples getAppMetrics immediately and populates electronProcesses.
+        yield* publisher.handleControlForSource("source-1", {
+          version: 1,
+          type: "setDiagnosticsDemand",
+          enabled: true,
+        });
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust(Duration.millis(1));
+        assert.isAtLeast(getAppMetricsCalls, 4);
+        const demanded = yield* publisher.latest;
+        assert(Option.isSome(demanded));
+        assert.equal(demanded.value.electronProcesses.length, 1);
+      }).pipe(Effect.scoped, Effect.provide(layer));
+    },
   );
 });
 

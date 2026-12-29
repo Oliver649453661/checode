@@ -55,13 +55,11 @@ export default defineConfig({
       build: {
         command:
           "node scripts/build-browser-secret.mjs && node scripts/build-apple-speech.mjs && node scripts/build-preview-annotation-css.mjs && vp pack",
-        dependsOn: ["che#build"],
         cache: false,
       },
       // CI bundle jobs skip the Linux browser secret helper; packaging stages one per arch.
       "build:bundle": {
         command: "node scripts/build-preview-annotation-css.mjs && vp pack",
-        dependsOn: ["che#build"],
         cache: false,
       },
       dev: {
@@ -98,6 +96,8 @@ export default defineConfig({
       define: publicConfigDefine,
       // Main only uses a small set of schemas; avoid pulling unused client/RPC re-exports at boot.
       inputOptions: {
+        // Lazy chunks may share helpers, but must never require the startup entry.
+        preserveEntrySignatures: "strict",
         treeshake: {
           moduleSideEffects: [
             { test: /[\\/]packages[\\/]contracts[\\/]src[\\/][^\\/]+\.ts$/, sideEffects: false },
@@ -109,7 +109,7 @@ export default defineConfig({
         },
       },
       // One non-ASCII character widens V8's in-memory source buffer to UTF-16 (doubling RAM & parse cost).
-      outputOptions: { codeSplitting: false, charset: "ascii", keepNames: true },
+      outputOptions: { codeSplitting: true, charset: "ascii", keepNames: true },
       entry: ["src/main.ts"],
       clean: true,
       deps: {

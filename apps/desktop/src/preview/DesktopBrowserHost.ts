@@ -186,6 +186,8 @@ export class DesktopBrowserHost extends Context.Service<
     readonly loadFailed: (key: DesktopBrowserTabKey, failure: PreviewAutomationLoadError) => void;
     readonly isShown: (key: DesktopBrowserTabKey) => boolean;
     readonly setShown: (key: DesktopBrowserTabKey, shown: boolean | undefined) => void;
+    /** Drops all tracked visibility/draw state when the host renderer resets or closes. */
+    readonly clearAllShown?: () => void;
     /** Whether the client draws the guest at full detail while it is captured. */
     readonly setCaptureDrawn: (key: DesktopBrowserTabKey, drawn: boolean | undefined) => void;
     readonly humanStartedDownload: (source: Electron.WebContents) => boolean;
@@ -905,6 +907,15 @@ export const make = Effect.gen(function* () {
     drawWaiters.delete(id);
   };
 
+  const clearAllShown = () => {
+    shownTabs.clear();
+    drawnTabs.clear();
+    for (const waiters of drawWaiters.values()) {
+      for (const done of waiters) done();
+    }
+    drawWaiters.clear();
+  };
+
   const loadFailed: DesktopBrowserHost["Service"]["loadFailed"] = (key, failure) => {
     if (tabs.has(keyOf(key))) emit({ type: "loadFailed", ...key, ...failure });
   };
@@ -995,6 +1006,7 @@ export const make = Effect.gen(function* () {
     loadFailed,
     isShown,
     setShown,
+    clearAllShown,
     setCaptureDrawn,
     placeDownload,
     humanStartedDownload,

@@ -1018,7 +1018,13 @@ export const make = Effect.gen(function* () {
       }
     };
     // A committed load replaces the page. A link that `will-navigate` cancels does not.
-    window.webContents.on("did-navigate", closeThreadPopouts);
+    const resetRendererOwnedSurfaces = () => {
+      closeThreadPopouts();
+      if (previewManager.resetTabs) {
+        runFork(previewManager.resetTabs().pipe(Effect.ignore));
+      }
+    };
+    window.webContents.on("did-navigate", resetRendererOwnedSurfaces);
     window.webContents.on("before-input-event", (event, input) => {
       quitShortcutHandler(event, input);
       if (window.isDestroyed()) return;
@@ -1194,7 +1200,7 @@ export const make = Effect.gen(function* () {
       },
     );
     window.webContents.on("render-process-gone", (_event, details) => {
-      closeThreadPopouts();
+      resetRendererOwnedSurfaces();
       const recoverable =
         details.reason === "crashed" ||
         details.reason === "oom" ||
@@ -1247,6 +1253,7 @@ export const make = Effect.gen(function* () {
     }
     let rendererReady = false;
     const revealWhenReady = Effect.gen(function* () {
+      yield* desktopState.startupRevealGate.await;
       if (
         !rendererReady ||
         firstRevealComplete ||
@@ -1288,7 +1295,7 @@ export const make = Effect.gen(function* () {
     }
 
     window.on("closed", () => {
-      closeThreadPopouts();
+      resetRendererOwnedSurfaces();
       closeToTray?.dispose();
       if (activeWindowsTray === closeToTray) activeWindowsTray = undefined;
       if (!backendHasStarted) mainClosedDuringStartup = true;

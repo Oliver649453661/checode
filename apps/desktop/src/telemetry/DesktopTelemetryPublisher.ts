@@ -1,3 +1,4 @@
+import type * as Electron from "electron";
 import {
   DesktopHostTelemetryMessage,
   type DesktopHostTelemetrySnapshot,
@@ -29,6 +30,8 @@ import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 const LIVE_SAMPLE_INTERVAL = Duration.seconds(1);
 const BATTERY_SAMPLE_INTERVAL = Duration.seconds(5);
 const CONSTRAINED_SAMPLE_INTERVAL = Duration.seconds(15);
+const INITIAL_SAMPLE_DELAY = Duration.seconds(5);
+const STEADY_STATE_APP_METRICS_INTERVAL_MS = 180_000;
 const DEFAULT_HOST_POWER_ACTIVE_INTERVAL = Duration.seconds(30);
 const DEFAULT_HOST_POWER_IDLE_INTERVAL = Duration.minutes(2);
 const IDLE_THRESHOLD_SECONDS = 60;
@@ -170,6 +173,8 @@ export const make = Effect.fn("desktop.telemetryPublisher.make")(function* () {
   const powerEvents = yield* Queue.unbounded<PowerEvent>();
   const sampleTriggers = yield* Queue.sliding<void>(1);
   const diagnosticsDemandSources = yield* Ref.make<ReadonlySet<string>>(new Set());
+  let forceAppMetricsPending = false;
+  let lastAppMetricsSampledAtMs = -Infinity;
   const latest = yield* Ref.make(Option.none<DesktopHostTelemetrySnapshot>());
   const changes = yield* PubSub.sliding<DesktopHostTelemetrySnapshot>(8);
   const sequence = yield* Ref.make(0);
@@ -189,19 +194,35 @@ export const make = Effect.fn("desktop.telemetryPublisher.make")(function* () {
       function* (allowSuspendRecovery: boolean) {
         const sampledAt = yield* DateTime.now;
         const sampledAtUnixMs = DateTime.toEpochMillis(sampledAt);
-        const demand = (yield* Ref.get(diagnosticsDemandSources)).size > 0;
-        const [currentPower, idleSeconds, systemIdleState, onBattery, metrics] = yield* Effect.all(
+        const [currentPower, demand] = yield* Effect.all([
+          Ref.get(powerState),
+          Ref.get(diagnosticsDemandSources).pipe(Effect.map((sources) => sources.size > 0)),
+        ]);
+        const forcedByIncident = forceAppMetricsPending;
+        forceAppMetricsPending = false;
+        const isThermalPressure =
+          currentPower.thermalState === "serious" || currentPower.thermalState === "critical";
+        const shouldSampleAppMetrics =
+          demand ||
+          forcedByIncident ||
+          isThermalPressure ||
+          sampledAtUnixMs - lastAppMetricsSampledAtMs >= STEADY_STATE_APP_METRICS_INTERVAL_MS;
+        const [idleSeconds, systemIdleState, onBattery, metrics] = yield* Effect.all(
           [
-            Ref.get(powerState),
             powerMonitor.getSystemIdleTime,
             powerMonitor.getSystemIdleState(IDLE_THRESHOLD_SECONDS),
             powerMonitor.isOnBatteryPower,
-            electronApp.getAppMetrics,
+            shouldSampleAppMetrics
+              ? electronApp.getAppMetrics
+              : Effect.succeed<ReadonlyArray<Electron.ProcessMetric>>([]),
           ],
           { concurrency: "unbounded" },
         );
-        // One Electron sampler preserves the shared CPU measurement interval.
-        yield* rendererHistory.recordMetrics(metrics);
+        if (shouldSampleAppMetrics) {
+          lastAppMetricsSampledAtMs = sampledAtUnixMs;
+          // One Electron sampler preserves the shared CPU measurement interval.
+          yield* rendererHistory.recordMetrics(metrics);
+        }
         const polledLocked =
           systemIdleState === "unknown"
             ? currentPower.locked
@@ -305,17 +326,39 @@ export const make = Effect.fn("desktop.telemetryPublisher.make")(function* () {
         powerMonitor.onSimpleEvent("on-ac", () => offer({ type: "onBattery", value: false })),
         powerMonitor.onThermalStateChange((value) => offer({ type: "thermal", value })),
         powerMonitor.onSpeedLimitChange((value) => offer({ type: "speedLimit", value })),
+        electronApp.on("render-process-gone", () => {
+          forceAppMetricsPending = true;
+          Queue.offerUnsafe(sampleTriggers, undefined);
+        }),
       ],
       { concurrency: "unbounded" },
     );
     yield* Effect.forever(
       Queue.take(powerEvents).pipe(
         Effect.flatMap((event) =>
-          Ref.update(powerState, (state) => updatePowerState(state, event)),
+          Ref.update(powerState, (state) => updatePowerState(state, event)).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (
+                  (event.type === "thermal" &&
+                    (event.value === "serious" || event.value === "critical")) ||
+                  event.type === "speedLimit"
+                ) {
+                  forceAppMetricsPending = true;
+                }
+              }),
+            ),
+          ),
         ),
         Effect.andThen(Queue.offer(sampleTriggers, undefined)),
       ),
     ).pipe(Effect.forkScoped);
+    // Defer initial sampling past cold-boot reveal unless diagnostics demand or an incident triggers early.
+    // @effect-diagnostics-next-line raceFirstWithSleepToTimeout:off - races a trigger queue against the initial startup delay; both arms are real outcomes
+    yield* Effect.raceFirst(
+      Queue.take(sampleTriggers).pipe(Effect.asVoid),
+      Effect.sleep(INITIAL_SAMPLE_DELAY),
+    );
     yield* sampleOnce(false);
     while (true) {
       const [currentPower, demand, intervals] = yield* Effect.all([

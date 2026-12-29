@@ -24,7 +24,7 @@ import {
   AuthAccessTokenResult,
   AuthSessionState,
 } from "@cheche/contracts";
-import { SshHttpBridgeError } from "@cheche/ssh/errors";
+import type { SshHttpBridgeError } from "@cheche/ssh/errors";
 import { resolveLoopbackSshHttpBaseUrl } from "@cheche/ssh/tunnel";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -33,7 +33,7 @@ import * as Electron from "electron";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import * as SshOnboardingClaims from "../SshOnboardingClaims.ts";
-import * as DesktopSshEnvironment from "../../ssh/DesktopSshEnvironment.ts";
+import * as DesktopSshEnvironment from "../../ssh/DesktopSshEnvironmentService.ts";
 import * as DesktopSshPasswordPrompts from "../../ssh/DesktopSshPasswordPrompts.ts";
 
 const DesktopSshEnvironmentRequestOperation = Schema.Literals([
@@ -53,7 +53,9 @@ const isEnvironmentScopeRequiredError = Schema.is(EnvironmentScopeRequiredError)
 const isRemoteEnvironmentAuthUndeclaredStatusError = Schema.is(
   RemoteEnvironmentAuthUndeclaredStatusError,
 );
-const isSshHttpBridgeError = Schema.is(SshHttpBridgeError);
+const isSshHttpBridgeError = (
+  cause: DesktopSshEnvironmentRequestCause,
+): cause is SshHttpBridgeError => cause._tag === "SshHttpBridgeError";
 
 function readSshHttpStatus(cause: DesktopSshEnvironmentRequestCause): number | null {
   if (isRemoteEnvironmentAuthUndeclaredStatusError(cause) || isSshHttpBridgeError(cause)) {

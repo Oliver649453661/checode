@@ -21,6 +21,7 @@ import { ChildProcessSpawner } from "effect/process";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopManagedPolicy from "../app/DesktopManagedPolicy.ts";
+import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as DesktopBackendConfiguration from "./DesktopBackendConfiguration.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
@@ -691,4 +692,91 @@ describe("DesktopBackendConfiguration", () => {
       await runtime.dispose();
     }
   });
+
+  it.effect("does not probe WSL at layer construction and reuses cached settings.json once", () =>
+    Effect.gen(function* () {
+      const realFs = yield* FileSystem.FileSystem;
+      const baseDir = yield* realFs.makeTempDirectoryScoped({
+        prefix: "che-desktop-backend-config-test-",
+      });
+      let availabilityChecks = 0;
+      let settingsReads = 0;
+      let cacheConsumeCalls = 0;
+
+      const wrappedFs: FileSystem.FileSystem = {
+        ...realFs,
+        readFileString: (filePath, encoding) => {
+          if (filePath.endsWith("settings.json")) settingsReads += 1;
+          return realFs.readFileString(filePath, encoding);
+        },
+      };
+      let cachedOnce: Option.Option<{
+        readonly otlpTracesUrl: string | undefined;
+        readonly otlpMetricsUrl: string | undefined;
+        readonly otlpLogsUrl: string | undefined;
+      }> = Option.some({
+        otlpTracesUrl: "http://127.0.0.1:4318/v1/traces",
+        otlpMetricsUrl: undefined,
+        otlpLogsUrl: undefined,
+      });
+
+      const cacheLayer = Layer.succeed(DesktopObservability.PersistedObservabilitySettingsCache, {
+        consumeInitial: () =>
+          Effect.sync(() => {
+            cacheConsumeCalls += 1;
+            const current = cachedOnce;
+            cachedOnce = Option.none();
+            return current;
+          }),
+      });
+      const wslLayer = Layer.effect(
+        DesktopWslEnvironment.DesktopWslEnvironment,
+        Effect.gen(function* () {
+          const base = yield* DesktopWslEnvironment.DesktopWslEnvironment;
+          return {
+            ...base,
+            isAvailable: Effect.sync(() => {
+              availabilityChecks += 1;
+              return false;
+            }),
+          };
+        }),
+      ).pipe(Layer.provide(DesktopWslEnvironment.layerTest({ isAvailable: false })));
+
+      yield* Effect.gen(function* () {
+        const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+        // Layer construction must not probe WSL eagerly.
+        assert.equal(availabilityChecks, 0);
+
+        // First resolvePrimary reuses the cached settings.json without reading disk.
+        const first = yield* configuration.resolvePrimary;
+        assert.equal(first.bootstrap.otlpTracesUrl, "http://127.0.0.1:4318/v1/traces");
+        assert.equal(cacheConsumeCalls, 1);
+        assert.equal(settingsReads, 0);
+        assert.equal(availabilityChecks, 1);
+
+        // Second resolvePrimary reads disk fresh.
+        yield* configuration.resolvePrimary;
+        assert.equal(settingsReads, 1);
+      }).pipe(
+        Effect.provide(
+          layerBackendConfiguration().pipe(
+            Layer.provideMerge(cacheLayer),
+            Layer.provideMerge(layerServerExposure),
+            Layer.provideMerge(
+              DesktopAppSettings.layerTest({
+                ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+                wslBackendEnabled: true,
+                wslOnly: true,
+              }),
+            ),
+            Layer.provideMerge(DesktopWslServerTree.layerTest()),
+            Layer.provideMerge(wslLayer),
+            Layer.provideMerge(layerEnvironment(baseDir, { platform: "win32" })),
+            Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, wrappedFs)),
+          ),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
 });

@@ -1,15 +1,9 @@
 import type {
   BrowserImportInput,
-  BrowserImportResult,
   BrowserImportSource,
   BrowserImportUnavailableReason,
 } from "@cheche/contracts";
-import {
-  BrowserImportFailureReason,
-  type ManagedPolicyDocument,
-  managedPolicyDeniedMessage,
-} from "@cheche/contracts";
-import * as Context from "effect/Context";
+import { type ManagedPolicyDocument } from "@cheche/contracts";
 import type { Session } from "electron";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -24,6 +18,11 @@ import type { ManagedPolicyFileError } from "@cheche/shared/managedPolicyFile";
 
 import * as DesktopManagedPolicy from "../../app/DesktopManagedPolicy.ts";
 import * as BrowserSession from "../BrowserSession.ts";
+import {
+  BrowserImport,
+  BrowserImportFailedError,
+  BrowserImportPolicyError,
+} from "./BrowserImportService.ts";
 import { ChromiumCookieReadError, readChromiumCookies } from "./ChromiumCookies.ts";
 import type { CookieReadResult } from "./CookieDatabase.ts";
 import { FirefoxCookieReadError, readFirefoxCookies } from "./FirefoxCookies.ts";
@@ -38,37 +37,6 @@ import {
   type BrowserImportPathContext,
   type BrowserImportSourceDefinition,
 } from "./Sources.ts";
-
-export class BrowserImportFailedError extends Schema.TaggedError<BrowserImportFailedError>()(
-  "BrowserImportFailedError",
-  {
-    sourceId: Schema.String,
-    reason: BrowserImportFailureReason,
-    cause: Schema.optional(Schema.Defect()),
-  },
-) {
-  // IPC preserves only the message; the renderer needs its reason token for user-facing copy.
-  override get message(): string {
-    return `Importing cookies from ${this.sourceId} failed: ${this.reason}.`;
-  }
-}
-
-/** An administrator's policy forbids the import, or the policy file could not be checked. */
-export class BrowserImportPolicyError extends Schema.TaggedError<BrowserImportPolicyError>()(
-  "BrowserImportPolicyError",
-  {
-    policyPath: Schema.String,
-    /** Absent when the policy could not be read or decoded. */
-    organization: Schema.optional(Schema.String),
-    cause: Schema.optional(Schema.Defect()),
-  },
-) {
-  override get message(): string {
-    return this.organization === undefined
-      ? `The managed policy at ${this.policyPath} could not be read, so importing browser cookies is not allowed.`
-      : managedPolicyDeniedMessage(this.organization, "importing browser cookies");
-  }
-}
 
 /**
  * A policy that cannot be read or decoded denies the import: cookies are credentials, and the
@@ -113,19 +81,6 @@ export class BrowserCookieWriteError extends Schema.TaggedError<BrowserCookieWri
     return `Could not write imported cookie ${this.cookieName} for ${this.url}.`;
   }
 }
-
-export class BrowserImport extends Context.Service<
-  BrowserImport,
-  {
-    readonly listSources: Effect.Effect<ReadonlyArray<BrowserImportSource>>;
-    readonly importCookies: (input: {
-      readonly input: BrowserImportInput;
-      readonly scope: string;
-      readonly persistent: boolean;
-      readonly namespace?: BrowserSession.BrowserSessionPartitionNamespace;
-    }) => Effect.Effect<BrowserImportResult, BrowserImportFailedError | BrowserImportPolicyError>;
-  }
->()("@cheche/desktop/preview/BrowserImport/BrowserImport") {}
 
 const unavailableReason = Effect.fn("BrowserImport.unavailableReason")(function* (
   definition: BrowserImportSourceDefinition,
