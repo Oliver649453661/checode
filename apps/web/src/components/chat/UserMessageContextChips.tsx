@@ -6,7 +6,7 @@ import { resolvePathLinkTarget } from "@cheche/shared/fileLinks";
 import { documentChipKindForFileName } from "~/pierre-icons";
 import { isSvgAttachment } from "@cheche/shared/image";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
-import { ReadOnlySourcePreview } from "../files/AttachmentFilePreview";
+import { ReadOnlySourcePreview } from "../files/LazyReadOnlySourcePreview";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { COMPOSER_CONTEXT_KINDS } from "@cheche/contracts";
 import { formatAttachmentSize } from "@cheche/client-runtime/state/attachments";

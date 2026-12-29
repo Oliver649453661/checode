@@ -19,7 +19,7 @@ export class DiffWorkerError extends Schema.TaggedError<DiffWorkerError>()("Diff
   }
 }
 
-const DIFF_WORKER_IDLE_TTL_MS = 30_000;
+const DIFF_WORKER_IDLE_TTL_MS = 300_000;
 function resolveDiffWorkerPoolSize() {
   const cores =
     typeof navigator === "undefined" ? 4 : Math.max(1, navigator.hardwareConcurrency || 4);
@@ -91,6 +91,24 @@ function acquireDiffWorkerPool(poolSize: number) {
   entry.idleTimer = undefined;
   entry.consumers += 1;
   return entry;
+}
+
+/** Pre-initializes the shared diff worker pool on hover/intent so first diff open avoids cold WASM init. */
+export function warmDiffWorkerPool(): void {
+  if (typeof window === "undefined") return;
+  const entry = (sharedWorkerPool ??= createDiffWorkerPool(resolveDiffWorkerPoolSize()));
+  if (!entry.pool.isInitialized() && entry.pool.isWorkingPool()) {
+    void entry.pool.initialize().catch(() => {});
+  }
+  if (entry.consumers === 0 && entry.idleTimer === undefined) {
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = undefined;
+      if (entry.consumers !== 0) return;
+      entry.unsubscribeTheme();
+      entry.pool.terminate();
+      if (sharedWorkerPool === entry) sharedWorkerPool = undefined;
+    }, DIFF_WORKER_IDLE_TTL_MS);
+  }
 }
 
 // Plain-text views do not queue a highlight task that could retry a blank first render.

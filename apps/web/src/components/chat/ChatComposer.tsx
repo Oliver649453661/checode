@@ -1,5 +1,4 @@
 import { copySnapshot } from "./copySnapshot";
-import { VoiceInputSetup } from "./VoiceInputSetup";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
 import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
 import type { ComposerAttachmentInsertion } from "../composerAttachmentInsertion";
@@ -272,6 +271,10 @@ import { ComposerPromptLengthValidation } from "./ComposerPromptLengthValidation
 import { pendingDraftWork } from "./pendingDraftWork";
 import { importComposerThreadAttachment } from "./composerThreadImport";
 import { observeResize } from "~/lib/observeResize";
+
+const VoiceInputSetup = lazy(() =>
+  import("./VoiceInputSetup").then((module) => ({ default: module.VoiceInputSetup })),
+);
 
 const isEnvironmentRequestInvalidError = Schema.is(EnvironmentRequestInvalidError);
 import { toastManager } from "../ui/toast";
@@ -4758,21 +4761,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         />
                       </>
                     ) : null}
-                    <VoiceInputSetup
-                      environmentId={speechInput.transcriptionEnvironmentId}
-                      open={speechInput.setup.open}
-                      step={speechInput.setup.step}
-                      status={speechInput.status}
-                      model={speechInput.setup.model}
-                      language={speechInput.setup.language}
-                      downloading={speechInput.setup.downloading}
-                      error={speechInput.setup.error}
-                      onOpenChange={speechInput.setup.setOpen}
-                      onRetryCatalog={speechInput.setup.retryCatalog}
-                      onDownload={() => void speechInput.setup.download()}
-                      onCancelDownload={() => void speechInput.setup.cancelDownload()}
-                      onStartRecording={() => void speechInput.setup.startRecording()}
-                    />
+                    {speechInput.setup.open ? (
+                      <Suspense fallback={null}>
+                        <VoiceInputSetup
+                          environmentId={speechInput.transcriptionEnvironmentId}
+                          open={speechInput.setup.open}
+                          step={speechInput.setup.step}
+                          status={speechInput.status}
+                          model={speechInput.setup.model}
+                          language={speechInput.setup.language}
+                          downloading={speechInput.setup.downloading}
+                          error={speechInput.setup.error}
+                          onOpenChange={speechInput.setup.setOpen}
+                          onRetryCatalog={speechInput.setup.retryCatalog}
+                          onDownload={() => void speechInput.setup.download()}
+                          onCancelDownload={() => void speechInput.setup.cancelDownload()}
+                          onStartRecording={() => void speechInput.setup.startRecording()}
+                        />
+                      </Suspense>
+                    ) : null}
                   </ComposerFooterPrimaryActions>
                   <SendInkBurst ref={sendInkBurstRef} />
                 </div>

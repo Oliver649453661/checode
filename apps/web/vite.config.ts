@@ -385,21 +385,63 @@ function fullXlsxWasmOnlyPlugin(): Plugin {
 
 // CheCode strictly uses the self-contained @pierre/highlights WASM tokenizer everywhere in
 // production (see PREFERRED_HIGHLIGHTER = "highlights"). Stubbing @pierre/diffs' unused Shiki
-// backend in production builds omits ~15 MB of dead TextMate grammars & duplicate Shiki WASM
-// while keeping dev/test runs untouched for backend-matrix tests.
+// backend, grammar registry, and TextMate theme loaders in production builds omits ~16 MB of dead
+// grammars/themes & duplicate Shiki WASM while keeping dev/test runs untouched.
 const DIFFS_SHIKI_BACKEND =
   /[/\\]@pierre[/\\]diffs[/\\]dist[/\\](?:highlighter[/\\]backends[/\\]shiki|worker[/\\]shiki-[^/\\]+)\.js$/;
+const DIFFS_RESOLVE_LANGUAGE =
+  /[/\\]@pierre[/\\]diffs[/\\]dist[/\\]highlighter[/\\]languages[/\\]resolveLanguage\.js$/;
+const VIRTUAL_SHIKI_LANGS_STUB = "\0checode:shiki-langs-stub";
+const VIRTUAL_SHIKI_CORE_STUB = "\0checode:shiki-core-stub";
+const VIRTUAL_PIERRE_THEMING_THEMES_STUB = "\0checode:pierre-theming-themes-stub";
+const LEAKED_SHIKI_MODULE =
+  /[/\\](?:@shikijs[/\\](?:langs|themes)|shiki[/\\]dist[/\\](?:langs|core)|@pierre[/\\]theming[/\\]dist[/\\]themes)/;
+
 function highlightsOnlyPlugin(): Plugin {
   return {
     name: "checode:highlights-only",
+    enforce: "pre",
     apply: "build",
+    resolveId(source) {
+      if (source === "shiki/langs") return VIRTUAL_SHIKI_LANGS_STUB;
+      if (source === "shiki/core") return VIRTUAL_SHIKI_CORE_STUB;
+      if (source === "@pierre/theming/themes") return VIRTUAL_PIERRE_THEMING_THEMES_STUB;
+      return;
+    },
     load(id) {
+      if (id === VIRTUAL_SHIKI_LANGS_STUB) {
+        return "export const bundledLanguages = {};";
+      }
+      if (id === VIRTUAL_SHIKI_CORE_STUB) {
+        return [
+          'export function normalizeTheme() { throw new Error("Shiki core is omitted; CheCode uses highlights."); }',
+          'export function createCssVariablesTheme() { throw new Error("Shiki core is omitted; CheCode uses highlights."); }',
+        ].join("\n");
+      }
+      if (id === VIRTUAL_PIERRE_THEMING_THEMES_STUB) {
+        return "export const themes = { getTheme() { return undefined; } };";
+      }
+      if (DIFFS_RESOLVE_LANGUAGE.test(id)) {
+        return 'export async function resolveLanguage(lang) { throw new Error(`Shiki language loader omitted for "${lang}"; CheCode uses highlights.`); }';
+      }
       if (!DIFFS_SHIKI_BACKEND.test(id)) return;
       return [
         "export class ShikiHighlighter {",
         '  static create() { throw new Error("Shiki backend is omitted; CheCode uses highlights."); }',
         "}",
       ].join("\n");
+    },
+    generateBundle(_options, bundle) {
+      for (const item of Object.values(bundle)) {
+        if (item.type !== "chunk") continue;
+        for (const moduleId of item.moduleIds) {
+          if (LEAKED_SHIKI_MODULE.test(moduleId)) {
+            this.error(
+              `highlightsOnlyPlugin invariant violated: dead Shiki/TextMate module leaked into ${item.fileName}: ${moduleId}`,
+            );
+          }
+        }
+      }
     },
   };
 }
