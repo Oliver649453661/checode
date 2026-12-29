@@ -14,7 +14,6 @@ import type {
 import { scopedThreadKey } from "@cheche/client-runtime/environment";
 import { lazy, Suspense } from "react";
 import SideThreadPane from "./SideThreadPane";
-import { ThreadSubagentsPanel } from "./ThreadSubagentsPanel";
 import type { ComposerImageAttachment, DraftId } from "../../composerDraftStore";
 import type { ShortcutMatchContext } from "../../keybindings";
 import { trackRequiredChunkLoad } from "../../lib/chunkReloadGuard";
@@ -33,6 +32,8 @@ import { pullRequestPanelContext } from "../pullRequest/pullRequestDetail.logic"
 import { PullRequestDetailGhost } from "../pullRequest/PullRequestGhosts";
 import { PullRequestsUnavailableState } from "../pullRequest/PullRequestsUnavailableState";
 import {
+  loadDiffPanel,
+  loadFilePreviewPanel,
   loadIssueDetailPanel,
   loadPullRequestDetailPanel,
   loadThreadPullRequestsPanel,
@@ -44,11 +45,14 @@ const LinkedThreadPane = lazy(() =>
 const PreviewPanel = lazy(() =>
   import("../preview/PreviewPanel").then((module) => ({ default: module.PreviewPanel })),
 );
-const DiffPanel = lazy(() => import("../DiffPanel"));
+const DiffPanel = lazy(loadDiffPanel);
 const DevicePanel = lazy(() =>
   import("../device/DevicePanel").then((module) => ({ default: module.DevicePanel })),
 );
-const FilePreviewPanel = lazy(() => import("../files/FilePreviewPanel"));
+const FilePreviewPanel = lazy(loadFilePreviewPanel);
+const ThreadSubagentsPanel = lazy(() =>
+  import("./ThreadSubagentsPanel").then((module) => ({ default: module.ThreadSubagentsPanel })),
+);
 const PullRequestDetailPanel = lazy(() => trackRequiredChunkLoad(loadPullRequestDetailPanel));
 const IssueDetailPanel = lazy(() => trackRequiredChunkLoad(loadIssueDetailPanel));
 const ThreadPullRequestsPanel = lazy(() => trackRequiredChunkLoad(loadThreadPullRequestsPanel));
@@ -266,7 +270,11 @@ export function RightPanelSurfaceContent(props: {
         </Suspense>
       );
     case "subagents":
-      return <ThreadSubagentsPanel key={scopedThreadKey(threadRef)} threadRef={threadRef} />;
+      return (
+        <Suspense fallback={null}>
+          <ThreadSubagentsPanel key={scopedThreadKey(threadRef)} threadRef={threadRef} />
+        </Suspense>
+      );
     case "thread":
       // Not lazy: revealing a suspended tiptap editor tears down its view and crashes the composer.
       return (

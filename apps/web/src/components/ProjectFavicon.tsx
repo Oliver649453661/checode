@@ -10,6 +10,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { projectFaviconUrlAtom, refreshProjectFaviconUrl } from "../state/assets";
 import { deriveProjectIdentity } from "../projectIdentity";
 import { projectIconColorClassName } from "../projectIconColors";
+import { isPopularProjectIconName, PopularProjectIcon } from "../lib/popularProjectIcons";
 import { ProjectMonogram } from "./ProjectMonogram";
 import { cn } from "~/lib/utils";
 
@@ -69,12 +70,19 @@ export function ProjectFavicon(input: {
     );
     return (
       <span aria-hidden="true" className={iconClassName}>
-        <Suspense fallback={<DynamicProjectIconFallback />}>
-          <LucideProjectIcon
+        {isPopularProjectIconName(project.projectIcon.name) ? (
+          <PopularProjectIcon
             name={project.projectIcon.name}
             className={cn("size-full", colorClassName)}
           />
-        </Suspense>
+        ) : (
+          <Suspense fallback={<DynamicProjectIconFallback />}>
+            <LucideProjectIcon
+              name={project.projectIcon.name}
+              className={cn("size-full", colorClassName)}
+            />
+          </Suspense>
+        )}
       </span>
     );
   }
