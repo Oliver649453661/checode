@@ -28,6 +28,7 @@ export class DesktopAppIdentity extends Context.Service<
       DesktopUserData.DesktopUserDataInitializationError
     >;
     readonly configure: Effect.Effect<void>;
+    readonly configureAboutPanel: Effect.Effect<void>;
   }
 >()("@cheche/desktop/app/DesktopAppIdentity") {}
 
@@ -92,16 +93,10 @@ export const make = Effect.gen(function* () {
   );
 
   const configure = Effect.gen(function* () {
-    const commitHash = yield* resolveAboutCommitHash;
     // Electron strips spaces but keeps parentheses in its User-Agent token, breaking Turnstile in preview sessions.
     yield* electronApp.setName(
       `${environment.branding.baseName} ${environment.branding.stageLabel}`,
     );
-    yield* electronApp.setAboutPanelOptions({
-      applicationName: environment.displayName,
-      applicationVersion: environment.appVersion,
-      version: Option.getOrElse(commitHash, () => "unknown"),
-    });
 
     if (environment.platform === "win32") {
       yield* electronApp.setAppUserModelId(environment.appUserModelId);
@@ -117,9 +112,21 @@ export const make = Effect.gen(function* () {
     }
   }).pipe(Effect.withSpan("desktop.appIdentity.configure"));
 
+  // Defer reading package.json for About metadata until after reveal; Windows has no About panel.
+  const configureAboutPanel = Effect.gen(function* () {
+    if (environment.platform === "win32") return;
+    const commitHash = yield* resolveAboutCommitHash;
+    yield* electronApp.setAboutPanelOptions({
+      applicationName: environment.displayName,
+      applicationVersion: environment.appVersion,
+      version: Option.getOrElse(commitHash, () => "unknown"),
+    });
+  }).pipe(Effect.withSpan("desktop.appIdentity.configureAboutPanel"));
+
   return DesktopAppIdentity.of({
     resolveUserDataPath: userDataPath,
     configure,
+    configureAboutPanel,
   });
 });
 

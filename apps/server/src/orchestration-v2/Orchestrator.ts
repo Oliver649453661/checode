@@ -628,6 +628,54 @@ export interface OrchestratorV2Shape {
     readonly eventType?: OrchestrationV2DomainEvent["type"];
   }) => Stream.Stream<OrchestrationV2StoredEvent, OrchestratorV2Error>;
   readonly streamDomainEvents: Stream.Stream<OrchestrationV2DomainEvent, OrchestratorV2Error>;
+  readonly streamDomainEventsFor?:
+    | (<const T extends ReadonlyArray<OrchestrationV2DomainEvent["type"]>>(
+        eventTypes: T,
+        options?: {
+          readonly filter?: (event: DomainEventOfType<T[number]>) => boolean;
+        },
+      ) => Stream.Stream<DomainEventOfType<T[number]>, OrchestratorV2Error>)
+    | undefined;
+}
+
+/** Narrows OrchestrationV2DomainEvent to the exact subset matching `T`, even across Schema.Literals branches. */
+export type DomainEventOfType<T extends OrchestrationV2DomainEvent["type"]> =
+  OrchestrationV2DomainEvent extends infer E
+    ? E extends { readonly type: infer K }
+      ? Extract<K, T> extends never
+        ? never
+        : Omit<E, "type"> & { readonly type: Extract<K, T> }
+      : never
+    : never;
+
+/** Subscribes via EventSink's typed routing when available, falling back for mocked streams. */
+export function streamDomainEventsFor<
+  const T extends ReadonlyArray<OrchestrationV2DomainEvent["type"]>,
+>(
+  source: {
+    readonly streamDomainEvents: OrchestratorV2Shape["streamDomainEvents"];
+    readonly streamDomainEventsFor?: OrchestratorV2Shape["streamDomainEventsFor"] | undefined;
+  },
+  eventTypes: T,
+  options?: {
+    readonly filter?: (event: DomainEventOfType<T[number]>) => boolean;
+  },
+): Stream.Stream<DomainEventOfType<T[number]>, OrchestratorV2Error> {
+  // Object.hasOwn guards against Layer.mock Proxies whose `get` trap synthesizes unimplemented stubs.
+  if (
+    Object.hasOwn(source, "streamDomainEventsFor") &&
+    source.streamDomainEventsFor !== undefined
+  ) {
+    return source.streamDomainEventsFor(eventTypes, options);
+  }
+  const allowed = new Set<string>(eventTypes);
+  return source.streamDomainEvents.pipe(
+    Stream.filter(
+      (event): event is DomainEventOfType<T[number]> =>
+        allowed.has(event.type) &&
+        (options?.filter === undefined || options.filter(event as DomainEventOfType<T[number]>)),
+    ),
+  );
 }
 
 export class OrchestratorV2 extends Context.Service<OrchestratorV2, OrchestratorV2Shape>()(
@@ -19370,6 +19418,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }),
       ),
     ),
+    streamDomainEventsFor: <const T extends ReadonlyArray<OrchestrationV2DomainEvent["type"]>>(
+      eventTypes: T,
+      options?: {
+        readonly filter?: (event: DomainEventOfType<T[number]>) => boolean;
+      },
+    ) =>
+      Stream.unwrap(
+        eventSink.latestSequence().pipe(
+          Effect.map((latest) =>
+            eventSink.stream({
+              afterSequence: latest,
+              eventTypes,
+              ...(options?.filter === undefined
+                ? {}
+                : {
+                    filter: (event) => options.filter!(event as DomainEventOfType<T[number]>),
+                  }),
+            }),
+          ),
+        ),
+      ).pipe(
+        Stream.map((stored) => stored.event as DomainEventOfType<T[number]>),
+        Stream.mapError(
+          (cause) =>
+            new OrchestratorDomainEventStreamError({
+              cause,
+            }),
+        ),
+      ),
   });
 });
 

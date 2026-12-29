@@ -2,6 +2,7 @@ import {
   EnvironmentId,
   EventId,
   ORCHESTRATION_V2_WS_METHODS,
+  ThreadId,
   TurnItemId,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadProjection,
@@ -36,6 +37,7 @@ import { createEnvironmentThreadDetailAtoms } from "./threadDetail.ts";
 import { v2Projection, v2ThreadId } from "./orchestrationV2TestFixtures.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
 import { createEnvironmentThreadStateAtoms, type EnvironmentThreadState } from "./threads.ts";
+import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
 import * as ThreadSnapshotLoader from "./threadSnapshotHttp.ts";
 
 const TARGET = new PrimaryConnectionTarget({
@@ -238,6 +240,15 @@ const makeHarness = Effect.fn("TestThreadAtoms.makeHarness")(function* (options?
     olderLoads,
     replaceSession: SubscriptionRef.set(supervisor.session, Option.some({ ...session })),
     entries: environmentRegistry.entries,
+    setRegistered: (registered: boolean) =>
+      SubscriptionRef.set(
+        environmentRegistry.entries,
+        registered
+          ? new Map([
+              [TARGET.environmentId, { target: TARGET, profile: Option.none(), enabled: true }],
+            ])
+          : new Map(),
+      ),
     loadEarlier: () => historyController.loadEarlier(TARGET.environmentId, THREAD_ID),
     counts: () => ({ httpLoads, diskLoads, opened, active }),
   };
@@ -453,6 +464,132 @@ it.effect("keeps snapshot boundaries and completion markers ordered inside a rep
     const remount = h.registry.mount(h.stateAtom);
     const next = yield* Queue.take(h.subscriptions);
     expect(next.afterSequence).toBe(21);
+    remount();
+    yield* Deferred.await(next.closed);
+  }),
+);
+
+it.effect(
+  "purges resume snapshots and recentResumes when an environment is removed so deleted data never re-emits",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      yield* h.setRegistered(true);
+      const idA = ThreadId.make("thread-env-a");
+      const idB = ThreadId.make("thread-env-b");
+      const atomA = h.rawAtoms.stateAtom(TARGET.environmentId, idA);
+      const atomB = h.rawAtoms.stateAtom(TARGET.environmentId, idB);
+      const detailA = h.details.stateAtom({ environmentId: TARGET.environmentId, threadId: idA });
+      const detailB = h.details.stateAtom({ environmentId: TARGET.environmentId, threadId: idB });
+
+      // Mount both threads and bring them live.
+      const unmountA = h.registry.mount(atomA);
+      const subA = yield* Queue.take(h.subscriptions);
+      yield* Queue.offerAll(subA.events, [
+        {
+          kind: "snapshot",
+          snapshotSequence: 40,
+          projection: { ...THREAD, thread: { ...THREAD.thread, id: idA, title: "Live A" } },
+        },
+        { kind: "synchronized" },
+      ]);
+      yield* observeState(h.registry, detailA, (value) => value.status === "live");
+
+      const unmountB = h.registry.mount(atomB);
+      const subB = yield* Queue.take(h.subscriptions);
+      yield* Queue.offerAll(subB.events, [
+        {
+          kind: "snapshot",
+          snapshotSequence: 41,
+          projection: { ...THREAD, thread: { ...THREAD.thread, id: idB, title: "Warm B" } },
+        },
+        { kind: "synchronized" },
+      ]);
+      yield* observeState(h.registry, detailB, (value) => value.status === "live");
+
+      // Unmount B so it stays warm in recentResumes while A remains mounted.
+      unmountB();
+      yield* Deferred.await(subB.closed);
+
+      // Remove the environment: A clears to empty AND both A and B's cached resumes are purged.
+      yield* h.setRegistered(false);
+      yield* observeState(
+        h.registry,
+        detailA,
+        (value) => value.status === "empty" && Option.isNone(value.data),
+      );
+      unmountA();
+      yield* Deferred.await(subA.closed);
+
+      // Re-mounting either A or B after environment removal must never re-emit stale cached data.
+      const observedA: Array<EnvironmentThreadState> = [];
+      const observedB: Array<EnvironmentThreadState> = [];
+      const unsubA = h.registry.subscribe(detailA, (s) => observedA.push(s), { immediate: true });
+      const unsubB = h.registry.subscribe(detailB, (s) => observedB.push(s), { immediate: true });
+      const reSubA = yield* Queue.take(h.subscriptions);
+      const reSubB = yield* Queue.take(h.subscriptions);
+      expect(reSubA.afterSequence).toBeUndefined();
+      expect(reSubB.afterSequence).toBeUndefined();
+      expect(observedA.some((s) => s.status === "cached")).toBe(false);
+      expect(observedB.some((s) => s.status === "cached")).toBe(false);
+      unsubA();
+      unsubB();
+      yield* Deferred.await(reSubA.closed);
+      yield* Deferred.await(reSubB.closed);
+    }),
+);
+
+it.effect("clears resume snapshot and recentResumes entry when resumeFamily idle TTL expires", () =>
+  Effect.gen(function* () {
+    const h = yield* makeHarness();
+    const id = ThreadId.make("thread-ttl-evict");
+    const atom = h.rawAtoms.stateAtom(TARGET.environmentId, id);
+    const detail = h.details.stateAtom({ environmentId: TARGET.environmentId, threadId: id });
+    const unmount = h.registry.mount(atom);
+    const sub = yield* Queue.take(h.subscriptions);
+    yield* Queue.offerAll(sub.events, [
+      {
+        kind: "snapshot",
+        snapshotSequence: 55,
+        projection: { ...THREAD, thread: { ...THREAD.thread, id, title: "TTL thread" } },
+      },
+      { kind: "synchronized" },
+    ]);
+    yield* observeState(h.registry, detail, (value) => value.status === "live");
+
+    // Capture the idle TTL timer registered by AtomRegistry when the resume node becomes idle.
+    let resolveResumeTtl!: (fire: () => void) => void;
+    const resumeTtlScheduled = new Promise<() => void>((resolve) => {
+      resolveResumeTtl = resolve;
+    });
+    const originalSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = ((
+      fn: (...args: unknown[]) => void,
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      if (typeof delay === "number" && delay >= THREAD_SNAPSHOT_IDLE_TTL_MS - 5_000) {
+        resolveResumeTtl(() => fn(...args));
+        return 0 as unknown as ReturnType<typeof setTimeout>;
+      }
+      // @effect-diagnostics-next-line globalTimers:off - Delegates non-TTL timers while capturing AtomRegistry's idle TTL bucket.
+      return originalSetTimeout(fn, delay, ...args);
+    }) as typeof setTimeout;
+    let fireResumeTtl: () => void;
+    try {
+      unmount();
+      yield* Deferred.await(sub.closed);
+      fireResumeTtl = yield* Effect.promise(() => resumeTtlScheduled);
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+    }
+
+    fireResumeTtl();
+
+    // After TTL expiration + finalizer, remounting must not resume from the swept snapshot.
+    const remount = h.registry.mount(atom);
+    const next = yield* Queue.take(h.subscriptions);
+    expect(next.afterSequence).toBeUndefined();
     remount();
     yield* Deferred.await(next.closed);
   }),

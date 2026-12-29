@@ -4,12 +4,15 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { makeRotatingLogFileWriter } from "../app/DesktopObservability.ts";
+
+const RECORD_WRITE_BATCH_SIZE = 64;
 
 export interface RendererIdentity {
   readonly surface: "main" | "preview" | "splash" | "picture-in-picture" | "devtools";
@@ -74,6 +77,7 @@ const nonnegative = (value: number): number | null =>
 
 const make = Effect.fn("DesktopRendererHistory.make")(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const clock = yield* Clock.Clock;
   const context = yield* Effect.context<never>();
@@ -82,23 +86,36 @@ const make = Effect.fn("DesktopRendererHistory.make")(function* () {
   const records = yield* Queue.sliding<RendererRecord>(256);
   const active = new Map<number, TrackedRenderer>();
   let accepting = true;
-  const writer = yield* makeRotatingLogFileWriter({
-    filePath: path.join(environment.logDir, "renderer-history.ndjson"),
-    maxBytes: 256 * 1024,
-    maxFiles: 2,
-  }).pipe(
-    Effect.catch(() =>
-      Effect.logWarning("Renderer incident history could not be opened.").pipe(
-        Effect.as({ writeText: (_chunk: string) => Effect.void }),
+  // Open the rotating log writer lazily on first write so cold boot avoids eager mkdir/stat/readdir.
+  const ensureWriter = yield* Effect.cached(
+    makeRotatingLogFileWriter({
+      filePath: path.join(environment.logDir, "renderer-history.ndjson"),
+      maxBytes: 256 * 1024,
+      maxFiles: 2,
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.catch(() =>
+        Effect.logWarning("Renderer incident history could not be opened.").pipe(
+          Effect.as({ writeText: (_chunk: string) => Effect.void }),
+        ),
       ),
     ),
   );
 
-  const writeRecord = (record: RendererRecord) =>
-    writer.writeText(`${JSON.stringify(record)}\n`).pipe(Effect.ignore);
+  const writeBatch = (batch: ReadonlyArray<RendererRecord>) => {
+    if (batch.length === 0) return Effect.void;
+    const payload = `${batch.map((record) => JSON.stringify(record)).join("\n")}\n`;
+    return ensureWriter.pipe(
+      Effect.flatMap((writer) => writer.writeText(payload)),
+      Effect.ignore,
+    );
+  };
   const writerFiber = yield* Effect.forever(
     Effect.uninterruptibleMask((restore) =>
-      restore(Queue.take(records)).pipe(Effect.flatMap(writeRecord)),
+      restore(Queue.takeBetween(records, 1, RECORD_WRITE_BATCH_SIZE)).pipe(
+        Effect.flatMap(writeBatch),
+      ),
     ).pipe(
       Effect.catchCauseIf(
         (cause) => !Cause.hasInterrupts(cause),
@@ -110,7 +127,7 @@ const make = Effect.fn("DesktopRendererHistory.make")(function* () {
       Effect.gen(function* () {
         while (Queue.sizeUnsafe(records) > 0) {
           const pending = yield* Queue.takeAll(records);
-          yield* Effect.forEach(pending, writeRecord, { discard: true });
+          yield* writeBatch(pending);
         }
       }),
     ),

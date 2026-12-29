@@ -72,6 +72,37 @@ jobs:
           cache: false
           run-install: false
 
+      - name: Resolve cache paths
+        id: cache-paths
+        shell: pwsh
+        run: |
+          $pnpmStore = (vp pm cache dir).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($pnpmStore)) {
+            throw 'Failed to resolve pnpm store path'
+          }
+          "pnpm_store=$pnpmStore" >> $env:GITHUB_OUTPUT
+          $electronCache = Join-Path $env:RUNNER_TEMP 'electron-cache'
+          "electron_cache=$electronCache" >> $env:GITHUB_OUTPUT
+          "ELECTRON_CACHE=$electronCache" >> $env:GITHUB_ENV
+          "electron_config_cache=$electronCache" >> $env:GITHUB_ENV
+          $electronVersion = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).dependencies.electron
+          "electron_version=$electronVersion" >> $env:GITHUB_OUTPUT
+
+      - name: Cache pnpm store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.cache-paths.outputs.pnpm_store }}
+          key: pnpm-store-windows-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-windows-${{ runner.arch }}-
+
+      - name: Cache Electron download
+        if: github.event_name != 'workflow_dispatch' || inputs.package == '' || inputs.package == 'apps/desktop'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.cache-paths.outputs.electron_cache }}
+          key: electron-windows-${{ runner.arch }}-${{ steps.cache-paths.outputs.electron_version }}
+
       # The default gate needs only these workspaces and their dependency trees.
       # A manual package can rely on test helpers outside its declared workspace dependencies.
       - name: Install
@@ -82,7 +113,7 @@ jobs:
           if ($env:TEST_PACKAGE) {
             vp install --frozen-lockfile
           } else {
-            vp install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/scripts..." --filter "@cheche/desktop..." --filter "@cheche/shared..." --filter "@cheche/provider-setup..." --filter "che..."
+            vp install --frozen-lockfile --filter "@cheche/monorepo" --filter "@cheche/scripts..." --filter "@cheche/desktop..." --filter "@cheche/shared..." --filter "@cheche/provider-setup..." --filter "che..." --filter "!@cheche/web"
           }
 
       - name: Check independence & NSIS package invariants on Windows
@@ -136,17 +167,19 @@ jobs:
             } finally {
               Pop-Location
             }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } elseif ($files -eq '') {
             vp run --filter "./$package" test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             $scriptsDir = Join-Path $PWD.Path 'scripts'
             Set-Location -LiteralPath $package -ErrorAction Stop
+            if ([string]::IsNullOrWhiteSpace($files)) { throw 'Expected test files' }
             if ($PWD.Path -eq $scriptsDir) {
               # Match scripts/package.json so explicit files use the same setup and test budget.
-              if ([string]::IsNullOrWhiteSpace($files)) { throw 'Expected test files' }
               vp test run --config ../vite.config.ts --dir . ($files.Trim() -split '\s+')
             } else {
-              vp test run $files.Split(' ')
+              vp test run ($files.Trim() -split '\s+')
             }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

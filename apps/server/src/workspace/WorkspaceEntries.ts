@@ -325,13 +325,21 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const resolvePathsIndexKey = Effect.fnUntraced(function* (normalizedCwd: string) {
+    const contentKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "content");
+    if (yield* RcMap.has(workspaceSearchIndexes.rcMap, contentKey)) {
+      return contentKey;
+    }
+    return WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "paths");
+  });
+
   const search: WorkspaceEntries["Service"]["search"] = Effect.fn("WorkspaceEntries.search")(
     function* (input) {
       const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
       const normalizedQuery = normalizeSearchQuery(input.query, {
         trimLeadingPattern: PATH_QUERY_PREFIX_PATTERN,
       });
-      const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "paths");
+      const indexKey = yield* resolvePathsIndexKey(normalizedCwd);
       markSearched(indexKey, yield* Clock.currentTimeMillis);
       const result = yield* Effect.gen(function* () {
         const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
@@ -477,10 +485,16 @@ export const make = Effect.gen(function* () {
     const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
     const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "content");
     markSearched(indexKey, yield* Clock.currentTimeMillis);
-    return yield* Effect.gen(function* () {
+    const result = yield* Effect.gen(function* () {
       const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
       return yield* searchIndex.searchContents(input);
     }).pipe(Effect.provide(workspaceSearchIndexes.get(indexKey)));
+    const pathsKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "paths");
+    if (yield* RcMap.has(workspaceSearchIndexes.rcMap, pathsKey)) {
+      lastSearchedAt.delete(pathsKey);
+      yield* workspaceSearchIndexes.invalidate(pathsKey);
+    }
+    return result;
   });
 
   const list: WorkspaceEntries["Service"]["list"] = Effect.fn("WorkspaceEntries.list")(
@@ -734,7 +748,7 @@ export const make = Effect.gen(function* () {
           truncated: false,
         };
       }
-      const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "paths");
+      const indexKey = yield* resolvePathsIndexKey(normalizedCwd);
       markSearched(indexKey, yield* Clock.currentTimeMillis);
       return yield* Effect.gen(function* () {
         const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;

@@ -256,6 +256,8 @@ public final class CheTerminalView: ExpoView, UITextFieldDelegate, UIEditMenuInt
     didSet {
       accessibilityIdentifier = "che-terminal-\(terminalKey)"
       if oldValue != terminalKey {
+        // Drop previous terminal's output so recreating the surface never replays stale bytes.
+        streamedOutput = nil
         resetSurface()
       }
     }

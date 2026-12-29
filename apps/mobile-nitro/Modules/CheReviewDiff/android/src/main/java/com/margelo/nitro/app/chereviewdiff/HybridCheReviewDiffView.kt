@@ -129,11 +129,12 @@ private constructor(
   override fun setTokensPatchJson(tokensPatchJson: String): Promise<Boolean> =
     Promise.async {
       suspendCancellableCoroutine { cont ->
-        mainHandler.post {
+        val posted = mainHandler.post {
           diffView.setTokensPatchJson(tokensPatchJson) { accepted ->
             if (cont.isActive) cont.resume(accepted)
           }
         }
+        if (!posted && cont.isActive) cont.resume(false)
       }
     }
 
@@ -191,6 +192,20 @@ private constructor(
     diffView.onDebug = listener?.let { cb ->
       { message, error -> cb.callAndForget(message, error) }
     }
+  }
+
+  override fun dispose() {
+    diffView.cleanup()
+    diffView.onVisibleFileChange = null
+    diffView.onToggleFile = null
+    diffView.onToggleViewedFile = null
+    diffView.onPressLine = null
+    diffView.onToggleComment = null
+    diffView.onPressNotice = null
+    diffView.onPullToRefresh = null
+    diffView.onVisibleRowRange = null
+    diffView.onDebug = null
+    super.dispose()
   }
 
   init {

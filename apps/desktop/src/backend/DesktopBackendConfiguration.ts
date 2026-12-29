@@ -27,6 +27,7 @@ import serverPackageJson from "../../../server/package.json" with { type: "json"
 import * as DesktopBackendManager from "./DesktopBackendManager.ts";
 import * as DesktopCliShim from "../app/DesktopCliShim.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopServerExposure from "./DesktopServerExposure.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
@@ -209,9 +210,23 @@ const resolveResourceMonitorPath = Effect.fn(
   return Option.none<string>();
 });
 
-const readPersistedBackendObservabilitySettings = Effect.gen(function* () {
+const readPersistedBackendObservabilitySettings = Effect.fnUntraced(function* (
+  observabilityCache: Option.Option<
+    DesktopObservability.PersistedObservabilitySettingsCache["Service"]
+  >,
+) {
   const fileSystem = yield* FileSystem.FileSystem;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  if (Option.isSome(observabilityCache)) {
+    const cached = yield* observabilityCache.value.consumeInitial(environment.serverSettingsPath);
+    if (Option.isSome(cached)) {
+      return {
+        otlpTracesUrl: Option.fromNullishOr(cached.value.otlpTracesUrl),
+        otlpMetricsUrl: Option.fromNullishOr(cached.value.otlpMetricsUrl),
+        otlpLogsUrl: Option.fromNullishOr(cached.value.otlpLogsUrl),
+      };
+    }
+  }
   const raw = yield* fileSystem.readFileString(environment.serverSettingsPath).pipe(
     Effect.asSome,
     Effect.catchTags({
@@ -235,9 +250,13 @@ const readPersistedBackendObservabilitySettings = Effect.gen(function* () {
   };
 });
 
-const readBackendObservabilitySettings = Effect.gen(function* () {
+const readBackendObservabilitySettings = Effect.fnUntraced(function* (
+  observabilityCache: Option.Option<
+    DesktopObservability.PersistedObservabilitySettingsCache["Service"]
+  >,
+) {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
-  const persisted = yield* readPersistedBackendObservabilitySettings;
+  const persisted = yield* readPersistedBackendObservabilitySettings(observabilityCache);
   return {
     otlpTracesUrl: Option.orElse(environment.otlpTracesUrl, () => persisted.otlpTracesUrl),
     otlpMetricsUrl: Option.orElse(environment.otlpMetricsUrl, () => persisted.otlpMetricsUrl),
@@ -791,6 +810,9 @@ export const make = Effect.gen(function* () {
   const wslServerTree = yield* DesktopWslServerTree.DesktopWslServerTree;
   const settings = yield* DesktopAppSettings.DesktopAppSettings;
   const desktopState = yield* DesktopState.DesktopState;
+  const observabilityCache = yield* Effect.serviceOption(
+    DesktopObservability.PersistedObservabilitySettingsCache,
+  );
   const mac = yield* Mac.Mac;
   const random = yield* SecureRandom.SecureRandom;
   // Random generation yields; serialize it so concurrent backends cannot capture distinct bootstrap secrets.
@@ -835,7 +857,7 @@ export const make = Effect.gen(function* () {
     const [bootstrapSecret, observabilitySettings, resolvedHostScope] = yield* Effect.all(
       [
         getOrCreateBootstrapSecret,
-        readBackendObservabilitySettings.pipe(
+        readBackendObservabilitySettings(observabilityCache).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
         ),
@@ -916,9 +938,12 @@ export const make = Effect.gen(function* () {
     const useWsl = wslRequested && (yield* wslEnvironment.isAvailable);
     return { useWsl, wslRequested, distro: persistedSettings.wslDistro };
   });
-  // The window bootstrap reads labels in synchronous IPC. Probe only when WSL is requested,
-  // and keep the label paired with the backend selected at startup or on the latest restart.
-  const primary = yield* Ref.make(yield* describePrimary);
+  // Avoid probing settings/WSL at layer construction; resolvePrimary populates this before start.
+  const primary = yield* Ref.make<{
+    readonly useWsl: boolean;
+    readonly wslRequested: boolean;
+    readonly distro: string | null;
+  }>({ useWsl: false, wslRequested: false, distro: null });
 
   const currentBootstrapToken = Effect.gen(function* () {
     const secret = yield* getOrCreateBootstrapSecret;

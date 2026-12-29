@@ -7,7 +7,6 @@ import { useSyncExternalStore } from "react";
 import { Platform } from "react-native";
 import { Effect } from "effect";
 import { Atom, AtomRegistry, AsyncResult } from "effect/reactivity";
-import { makeMutable } from "react-native-reanimated";
 
 import {
   type MicrophoneEntry,
@@ -24,8 +23,9 @@ import {
   type VoiceTranscriber,
 } from "@cheche/client-runtime/voice-input";
 import { createLazyVoiceRecorder } from "./lazyVoiceRecorder";
-import { VOICE_WAVEFORM_SAMPLE_COUNT } from "./voiceInputMetering";
-import { VoiceInputSession } from "./voiceInputSession";
+import { createVoiceAudioLevels, type VoiceAudioLevels } from "./voiceAudioLevels";
+import { VoiceInputSession, type VoiceInputSnapshot } from "./voiceInputSession";
+import { createVoiceOverlayStore } from "./voiceOverlayActivation";
 import { createVoiceRecordingPermission } from "./voiceRecordingPermission";
 import { voiceRouteAtom } from "./voiceDestination";
 import { makePermissionStatusAtom } from "../../lib/permissionStatusAtom";
@@ -73,6 +73,22 @@ const voiceInputAvailableAtom = Atom.make((get) => {
   return transcriber !== null && transcriber !== "checking";
 });
 
+type VoiceRuntime = {
+  readonly session: VoiceInputSession;
+  readonly audioLevels: VoiceAudioLevels;
+};
+
+const voiceOverlayStore = createVoiceOverlayStore<VoiceRuntime>();
+const IDLE_OVERLAY_SNAPSHOT: VoiceInputSnapshot = {
+  state: { phase: "idle", error: null, errorAction: null },
+  ownerKey: null,
+  label: null,
+  elapsedSeconds: 0,
+  focusedOwners: new Set(),
+};
+const noopSubscribe = () => () => {};
+const getIdleOverlaySnapshot = () => IDLE_OVERLAY_SNAPSHOT;
+
 /**
  * The app has one microphone and one dictation at a time, so the session
  * lives for the registry's lifetime rather than any screen's.
@@ -81,9 +97,7 @@ export const voiceInputAtom = Atom.make((get) => {
   const registry = get.registry;
   // Mounted so the recorder can read known microphones synchronously.
   get.mount(mobilePreferencesAtom);
-  const audioLevels = makeMutable<ReadonlyArray<number>>(
-    Array<number>(VOICE_WAVEFORM_SAMPLE_COUNT).fill(0),
-  );
+  const audioLevels = createVoiceAudioLevels();
   let keepAwakeSequence = 0;
   let audioToken: ReturnType<typeof acquireAudioSession> | null = null;
   let recordingMicrophoneOrder: ReadonlyArray<MicrophoneEntry> | null = null;
@@ -161,17 +175,32 @@ export const voiceInputAtom = Atom.make((get) => {
         ? { durationMillis: status.durationMillis, metering: status.metering }
         : null;
     },
-    publishAudioLevels: (levels) => audioLevels.set(levels),
+    publishAudioLevels: (levels) => audioLevels.setLevels(levels),
     keepAwake: () => keepScreenAwake(`voice-input:${++keepAwakeSequence}`),
   });
+  const runtime: VoiceRuntime = { session, audioLevels };
+  voiceOverlayStore.activate(runtime);
   get.subscribe(voiceRouteAtom, () => session.controller.cancel());
   get.addFinalizer(() => {
+    voiceOverlayStore.deactivate(runtime);
     permission.dispose();
     session.dispose();
     recorder.release();
   });
-  return { session, audioLevels };
+  return runtime;
 }).pipe(Atom.keepAlive, Atom.withLabel("mobile:voice-input"));
+
+/**
+ * Passive subscription for the root dictation overlay: avoids mounting `voiceInputAtom`
+ * or probing `localVoiceTranscriberAtom` on cold start before dictation UI mounts.
+ */
+export function usePassiveVoiceInputOverlay(): VoiceInputSnapshot {
+  const runtime = useSyncExternalStore(voiceOverlayStore.subscribe, voiceOverlayStore.getSession);
+  return useSyncExternalStore(
+    runtime ? runtime.session.subscribe : noopSubscribe,
+    runtime ? runtime.session.getSnapshot : getIdleOverlaySnapshot,
+  );
+}
 
 export function useGlobalVoiceInput() {
   const { session, audioLevels } = useAtomValue(voiceInputAtom);

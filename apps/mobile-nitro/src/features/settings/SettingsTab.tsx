@@ -6,42 +6,110 @@ import { Platform } from "nitro-ui-core";
 import { useMessages } from "../../i18n/messages.ts";
 import { createSheetSplitNavigator } from "../../navigation/createSheetSplitNavigator.tsx";
 import { detailScreens } from "../../navigation/detailScreens.tsx";
+import { lazyScreen } from "../../navigation/lazyScreen.tsx";
 import { routePresentation } from "../../navigation/routePresentations.ts";
 import { SplitEmptyDetail } from "../../navigation/SplitEmptyDetail.tsx";
 import type { DetailRoutes, SettingsRoutes, UsageRoutes } from "../../routes.ts";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
-import { HomeScreen } from "../home/HomeScreen.tsx";
-import { IssuesScreen } from "../issues/IssuesScreen.tsx";
-import { PullRequestsScreen } from "../pull-requests/PullRequestsScreen.tsx";
-import { UsageAccountScreen } from "../usage/UsageAccountScreen.tsx";
-import { UsageScreen } from "../usage/UsageScreen.tsx";
-import {
-  AboutScreen,
-  ClientStorageScreen,
-  DiagnosticsScreen,
-  LegalScreen,
-  LicenseDetailScreen,
-  LicensesScreen,
-} from "./AboutScreens.tsx";
-import { AddEnvironmentScreen } from "./AddEnvironmentScreen.tsx";
-import { AppearanceScreen } from "./AppearanceScreen.tsx";
-import { ArchiveScreen } from "./ArchiveScreen.tsx";
-import { ConnectOnboardingScreen } from "./ConnectOnboardingScreen.tsx";
-import { EnvironmentScreen } from "./EnvironmentScreen.tsx";
-import { EnvironmentsScreen } from "./EnvironmentsScreen.tsx";
-import { LabsScreen } from "./LabsScreen.tsx";
-import { NavigationTabsScreen } from "./NavigationTabsScreen.tsx";
-import { NotificationsScreen } from "./NotificationsScreen.tsx";
-import { ChatScreen, GeneralScreen, KeyboardScreen, LanguageScreen } from "./PreferencePages.tsx";
-import { ProjectScreen, ProjectsScreen } from "./ProjectsScreen.tsx";
-import { ProvidersScreen } from "./ProvidersScreen.tsx";
-import { ScheduledTaskBranchScreen, ScheduledTaskThreadScreen } from "./ScheduledTaskPickers.tsx";
-import { ScheduledTaskScreen, ScheduledTasksScreen } from "./ScheduledTasksScreen.tsx";
-import { SERVER_SETTINGS_TITLES, ServerSettingsScreen } from "./ServerSettingsScreen.tsx";
-import { SettingsScreen } from "./SettingsScreen.tsx";
-import { IssueTrackerScreen, SourceControlProviderScreen } from "./SourceControlScreens.tsx";
-import { ThreadRowsScreen } from "./ThreadRowsScreen.tsx";
-import { CloudVoiceScreen, VoiceModelsScreen, VoiceScreen } from "./VoiceScreens.tsx";
+import { SERVER_SETTINGS_TITLES } from "./settingsTitles.ts";
+
+const HomeScreen = lazyScreen(() => import("../home/HomeScreen.tsx").then((m) => m.HomeScreen));
+const IssuesScreen = lazyScreen(() =>
+  import("../issues/IssuesScreen.tsx").then((m) => m.IssuesScreen),
+);
+const PullRequestsScreen = lazyScreen(() =>
+  import("../pull-requests/PullRequestsScreen.tsx").then((m) => m.PullRequestsScreen),
+);
+const UsageAccountScreen = lazyScreen(() =>
+  import("../usage/UsageAccountScreen.tsx").then((m) => m.UsageAccountScreen),
+);
+const UsageScreen = lazyScreen(() => import("../usage/UsageScreen.tsx").then((m) => m.UsageScreen));
+const AboutScreen = lazyScreen(() => import("./AboutScreens.tsx").then((m) => m.AboutScreen));
+const ClientStorageScreen = lazyScreen(() =>
+  import("./AboutScreens.tsx").then((m) => m.ClientStorageScreen),
+);
+const DiagnosticsScreen = lazyScreen(() =>
+  import("./AboutScreens.tsx").then((m) => m.DiagnosticsScreen),
+);
+const LegalScreen = lazyScreen(() => import("./AboutScreens.tsx").then((m) => m.LegalScreen));
+const LicenseDetailScreen = lazyScreen(() =>
+  import("./AboutScreens.tsx").then((m) => m.LicenseDetailScreen),
+);
+const LicensesScreen = lazyScreen(() => import("./AboutScreens.tsx").then((m) => m.LicensesScreen));
+const AddEnvironmentScreen = lazyScreen(() =>
+  import("./AddEnvironmentScreen.tsx").then((m) => m.AddEnvironmentScreen),
+);
+const AppearanceScreen = lazyScreen(() =>
+  import("./AppearanceScreen.tsx").then((m) => m.AppearanceScreen),
+);
+const ArchiveScreen = lazyScreen(() => import("./ArchiveScreen.tsx").then((m) => m.ArchiveScreen));
+const ConnectOnboardingScreen = lazyScreen(() =>
+  import("./ConnectOnboardingScreen.tsx").then((m) => m.ConnectOnboardingScreen),
+);
+const EnvironmentScreen = lazyScreen(() =>
+  import("./EnvironmentScreen.tsx").then((m) => m.EnvironmentScreen),
+);
+const EnvironmentsScreen = lazyScreen(() =>
+  import("./EnvironmentsScreen.tsx").then((m) => m.EnvironmentsScreen),
+);
+const LabsScreen = lazyScreen(() => import("./LabsScreen.tsx").then((m) => m.LabsScreen));
+const NavigationTabsScreen = lazyScreen(() =>
+  import("./NavigationTabsScreen.tsx").then((m) => m.NavigationTabsScreen),
+);
+const NotificationsScreen = lazyScreen(() =>
+  import("./NotificationsScreen.tsx").then((m) => m.NotificationsScreen),
+);
+const ChatScreen = lazyScreen(() => import("./PreferencePages.tsx").then((m) => m.ChatScreen));
+const GeneralScreen = lazyScreen(() =>
+  import("./PreferencePages.tsx").then((m) => m.GeneralScreen),
+);
+const KeyboardScreen = lazyScreen(() =>
+  import("./PreferencePages.tsx").then((m) => m.KeyboardScreen),
+);
+const LanguageScreen = lazyScreen(() =>
+  import("./PreferencePages.tsx").then((m) => m.LanguageScreen),
+);
+const ProjectScreen = lazyScreen(() => import("./ProjectsScreen.tsx").then((m) => m.ProjectScreen));
+const ProjectsScreen = lazyScreen(() =>
+  import("./ProjectsScreen.tsx").then((m) => m.ProjectsScreen),
+);
+const ProvidersScreen = lazyScreen(() =>
+  import("./ProvidersScreen.tsx").then((m) => m.ProvidersScreen),
+);
+const ScheduledTaskBranchScreen = lazyScreen(() =>
+  import("./ScheduledTaskPickers.tsx").then((m) => m.ScheduledTaskBranchScreen),
+);
+const ScheduledTaskThreadScreen = lazyScreen(() =>
+  import("./ScheduledTaskPickers.tsx").then((m) => m.ScheduledTaskThreadScreen),
+);
+const ScheduledTaskScreen = lazyScreen(() =>
+  import("./ScheduledTasksScreen.tsx").then((m) => m.ScheduledTaskScreen),
+);
+const ScheduledTasksScreen = lazyScreen(() =>
+  import("./ScheduledTasksScreen.tsx").then((m) => m.ScheduledTasksScreen),
+);
+const ServerSettingsScreen = lazyScreen(() =>
+  import("./ServerSettingsScreen.tsx").then((m) => m.ServerSettingsScreen),
+);
+const SettingsScreen = lazyScreen(() =>
+  import("./SettingsScreen.tsx").then((m) => m.SettingsScreen),
+);
+const IssueTrackerScreen = lazyScreen(() =>
+  import("./SourceControlScreens.tsx").then((m) => m.IssueTrackerScreen),
+);
+const SourceControlProviderScreen = lazyScreen(() =>
+  import("./SourceControlScreens.tsx").then((m) => m.SourceControlProviderScreen),
+);
+const ThreadRowsScreen = lazyScreen(() =>
+  import("./ThreadRowsScreen.tsx").then((m) => m.ThreadRowsScreen),
+);
+const CloudVoiceScreen = lazyScreen(() =>
+  import("./VoiceScreens.tsx").then((m) => m.CloudVoiceScreen),
+);
+const VoiceModelsScreen = lazyScreen(() =>
+  import("./VoiceScreens.tsx").then((m) => m.VoiceModelsScreen),
+);
+const VoiceScreen = lazyScreen(() => import("./VoiceScreens.tsx").then((m) => m.VoiceScreen));
 
 const SettingsStack = createSheetSplitNavigator<
   SettingsRoutes & DetailRoutes & Pick<UsageRoutes, "UsageAccount">

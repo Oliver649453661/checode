@@ -14,10 +14,12 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
+import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { installDesktopIpcHandlers } from "../ipc/DesktopIpcHandlers.ts";
 import { watchLocalEnvironmentBootstraps } from "../ipc/methods/window.ts";
 import * as DesktopAppActivation from "./DesktopAppActivation.ts";
 import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
+import * as DesktopAssets from "./DesktopAssets.ts";
 import * as DesktopClerk from "./DesktopClerk.ts";
 import * as DesktopCliShim from "./DesktopCliShim.ts";
 import * as DesktopCliCommand from "./DesktopCliCommand.ts";
@@ -31,12 +33,14 @@ import * as DesktopLocalEnvironmentAuth from "../backend/DesktopLocalEnvironment
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopLegacyLocalStorage from "./DesktopLegacyLocalStorage.ts";
 import * as DesktopLifecycle from "./DesktopLifecycle.ts";
-import * as DesktopLinuxUrlHandler from "./DesktopLinuxUrlHandler.ts";
+import * as DesktopLinuxUrlHandler from "./DesktopLinuxUrlHandlerEntry.ts";
+import * as DesktopManagedPolicy from "./DesktopManagedPolicy.ts";
 import * as DesktopObservability from "./DesktopObservability.ts";
 import * as DesktopPreReadyPlatform from "./DesktopPreReadyPlatform.ts";
 import * as DesktopShutdown from "./DesktopShutdown.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
+import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopStartupRecovery from "./DesktopStartupRecovery.ts";
 import * as DesktopState from "./DesktopState.ts";
@@ -149,6 +153,7 @@ const handleFatalStartupError = Effect.fn("desktop.startup.handleFatalStartupErr
     ...(detail.length > 0 ? { detail } : {}),
   });
   const wasQuitting = yield* Ref.getAndSet(state.quitting, true);
+  yield* state.startupRevealGate.open;
   if (!wasQuitting) {
     yield* electronDialog.showErrorBox(
       m(msg("CheCode failed to start")),
@@ -200,11 +205,85 @@ const restartOnFeatureFlagChange = Effect.fn("desktop.restartOnFeatureFlagChange
   );
 });
 
-const startLocalBackend = Effect.gen(function* () {
+export const prefetchPreReadyDiskReads = Effect.fn("desktop.prefetchPreReadyDiskReads")(function* (
+  userDataPath: string,
+) {
+  const assets = yield* DesktopAssets.DesktopAssets;
+  const clientSettings = yield* DesktopClientSettings.DesktopClientSettings;
+  const legacyLocalStorage = yield* DesktopLegacyLocalStorage.DesktopLegacyLocalStorage;
+  const managedPolicy = yield* DesktopManagedPolicy.DesktopManagedPolicy;
+  // Overlap independent disk/registry reads with Chromium startup so ready-time caches are warm.
+  const legacyLocalStorageFiber = yield* Effect.forkScoped(legacyLocalStorage.load(userDataPath), {
+    startImmediately: true,
+  });
+  yield* Effect.forkScoped(clientSettings.get.pipe(Effect.ignore), { startImmediately: true });
+  yield* Effect.forkScoped((assets.resolveTrayIconPath ?? Effect.void).pipe(Effect.asVoid), {
+    startImmediately: true,
+  });
+  yield* Effect.forkScoped(managedPolicy.read.pipe(Effect.ignore), { startImmediately: true });
+  return legacyLocalStorageFiber;
+});
+
+export interface DesktopBackendPortSelection {
+  readonly port: number;
+  readonly selectedByScan: boolean;
+}
+
+export const orchestrateWindowAndOwnershipStartup = Effect.fn(
+  "desktop.orchestrateWindowAndOwnershipStartup",
+)(function* <A0, E0, E1, E3, E4, E5, R1, R2, R4, R5, R6>(options: {
+  readonly precreateMainWindow: boolean;
+  readonly ensureMain: Effect.Effect<A0, E0, R1>;
+  readonly configureUpdates: Effect.Effect<void, E1, R2>;
+  readonly checkOwnership: Effect.Effect<boolean, E3, R4>;
+  readonly resolvePort: Effect.Effect<DesktopBackendPortSelection, E4, R5>;
+  readonly onOwnershipConflict: Effect.Effect<void, E5, R6>;
+}) {
+  const state = yield* DesktopState.DesktopState;
+  const electronWindow = yield* ElectronWindow.ElectronWindow;
+
+  // Pre-create the hidden main window in parallel with updater, home ownership, and port probes;
+  // startupRevealGate keeps show: false until home ownership succeeds and !quitting holds.
+  if (options.precreateMainWindow) {
+    yield* state.startupRevealGate.close;
+    yield* options.ensureMain.pipe(
+      Effect.catchCause((cause) =>
+        logStartupError("early main window creation failed", { cause: Cause.pretty(cause) }),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    );
+  }
+
+  // Probe the port while the updater and home ownership checks run.
+  const [, ownershipAvailable, backendPortSelection] = yield* Effect.all(
+    [options.configureUpdates, options.checkOwnership, options.resolvePort],
+    { concurrency: "unbounded" },
+  );
+
+  // A backend started while another server holds this home's lock can only exit with code 78.
+  if (!ownershipAvailable) {
+    yield* Ref.set(state.quitting, true);
+    yield* state.startupRevealGate.open;
+    yield* electronWindow.destroyAll.pipe(Effect.ignore);
+    yield* options.onOwnershipConflict;
+    return Option.none<DesktopBackendPortSelection>();
+  }
+
+  yield* state.startupRevealGate.open;
+  return Option.some(backendPortSelection);
+});
+
+const startLocalBackend = Effect.fn("desktop.startLocalBackend")(function* (
+  legacyLocalStorageFiber: Fiber.Fiber<void, never>,
+) {
   const state = yield* DesktopState.DesktopState;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
   const desktopWindow = yield* DesktopWindow.DesktopWindow;
+  const updates = yield* DesktopUpdates.DesktopUpdates;
+  const previewPasskeys = yield* PreviewPasskeys.PreviewPasskeys;
+  const applicationMenu = yield* DesktopApplicationMenu.DesktopApplicationMenu;
+  const linuxUrlHandler = yield* DesktopLinuxUrlHandler.DesktopLinuxUrlHandler;
   yield* logBootstrapInfo("bootstrap start");
 
   const settings = yield* desktopSettings.get;
@@ -218,12 +297,24 @@ const startLocalBackend = Effect.gen(function* () {
   });
   yield* installDesktopIpcHandlers();
   yield* logBootstrapInfo("bootstrap ipc handlers registered");
-  const legacyLocalStorage = yield* DesktopLegacyLocalStorage.DesktopLegacyLocalStorage;
-  const userDataPath = yield* (yield* DesktopAppIdentity.DesktopAppIdentity).resolveUserDataPath;
+  yield* watchLocalEnvironmentBootstraps().pipe(Effect.forkScoped);
+  yield* previewPasskeys.configure;
+  // Build native application menu concurrently so it does not gate main window creation / first paint.
+  yield* applicationMenu.configure.pipe(Effect.forkScoped);
+  // Portal identity is prepared pre-ready; MIME helpers must not gate the backend or window.
+  if (environment.platform === "linux") {
+    yield* linuxUrlHandler.register.pipe(Effect.forkScoped);
+  }
+  // Preload merges legacy items synchronously on window creation; join the pre-ready load before opening.
+  yield* Fiber.join(legacyLocalStorageFiber);
+
+  const configureUpdates = updates.configure.pipe(
+    Effect.andThen(DesktopRemoteUpdates.listen),
+    Effect.andThen(DesktopStartupRecovery.listen),
+  );
 
   if (!settings.localEnvironmentEnabled) {
-    // Before any window: the preload merges these items before the app reads storage.
-    yield* legacyLocalStorage.load(userDataPath);
+    yield* configureUpdates;
     yield* logBootstrapInfo("bootstrap skipping local environment (disabled in settings)");
     return false;
   }
@@ -235,36 +326,33 @@ const startLocalBackend = Effect.gen(function* () {
     return yield* new DesktopDevelopmentBackendPortRequiredError();
   }
 
-  // Overlap legacy local-storage read, backend recovery/ownership check, and backend port scan.
-  const [, ownershipAvailable, backendPortSelection] = yield* Effect.all(
-    [
-      legacyLocalStorage.load(userDataPath),
-      DesktopBackendPool.recoverLocalBackend.pipe(
-        Effect.andThen(
-          settings.wslOnly && settings.wslBackendEnabled
-            ? Effect.succeed(true)
-            : DesktopHomeOwner.awaitHomeOwnershipRelease(),
-        ),
+  const wslOnlyStartup = settings.wslOnly === true && settings.wslBackendEnabled === true;
+  const maybePortSelection = yield* orchestrateWindowAndOwnershipStartup({
+    precreateMainWindow: !environment.isDevelopment && !wslOnlyStartup,
+    ensureMain: desktopWindow.ensureMain,
+    configureUpdates,
+    checkOwnership: DesktopBackendPool.recoverLocalBackend.pipe(
+      Effect.andThen(
+        wslOnlyStartup ? Effect.succeed(true) : DesktopHomeOwner.awaitHomeOwnershipRelease(),
       ),
-      resolveDesktopBackendPort(environment.configuredBackendPort),
-    ],
-    { concurrency: "unbounded" },
-  );
-
-  // A backend started while another server holds this home's lock can only exit with code 78.
-  if (!ownershipAvailable) {
-    const owner = yield* DesktopHomeOwner.readLiveHomeOwner();
-    yield* logBootstrapWarning("bootstrap found another server owning the Che home", {
-      owner: Option.getOrNull(owner),
-    });
-    yield* (yield* ElectronDialog.ElectronDialog).showErrorBox(
-      m(msg("This Che home is unavailable")),
-      DesktopHomeOwner.homeOwnedMessage(owner),
-    );
-    yield* (yield* ElectronApp.ElectronApp).quit;
+    ),
+    resolvePort: resolveDesktopBackendPort(environment.configuredBackendPort),
+    onOwnershipConflict: Effect.gen(function* () {
+      const owner = yield* DesktopHomeOwner.readLiveHomeOwner();
+      yield* logBootstrapWarning("bootstrap found another server owning the Che home", {
+        owner: Option.getOrNull(owner),
+      });
+      yield* (yield* ElectronDialog.ElectronDialog).showErrorBox(
+        m(msg("This Che home is unavailable")),
+        DesktopHomeOwner.homeOwnedMessage(owner),
+      );
+      yield* (yield* ElectronApp.ElectronApp).quit;
+    }),
+  });
+  if (Option.isNone(maybePortSelection)) {
     return false;
   }
-
+  const backendPortSelection = maybePortSelection.value;
   const backendPort = backendPortSelection.port;
   yield* logBootstrapInfo(
     backendPortSelection.selectedByScan
@@ -302,7 +390,7 @@ const startLocalBackend = Effect.gen(function* () {
   if (yield* Ref.get(state.quitting)) {
     return false;
   }
-  if (settings.wslOnly === true && settings.wslBackendEnabled === true) {
+  if (wslOnlyStartup) {
     yield* desktopWindow.showConnectingSplash;
   }
   yield* primaryBackend.start;
@@ -315,7 +403,7 @@ const startLocalBackend = Effect.gen(function* () {
     ),
   );
   return true;
-}).pipe(Effect.withSpan("desktop.startLocalBackend"));
+});
 
 const bootstrap = Effect.fn("desktop.bootstrap")(function* (backendStarted: boolean) {
   const state = yield* DesktopState.DesktopState;
@@ -378,18 +466,14 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (backendStarted: bool
 const startup = Effect.gen(function* () {
   const appIdentity = yield* DesktopAppIdentity.DesktopAppIdentity;
   const fileSystem = yield* FileSystem.FileSystem;
-  const applicationMenu = yield* DesktopApplicationMenu.DesktopApplicationMenu;
   const electronApp = yield* ElectronApp.ElectronApp;
   const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
-  const linuxUrlHandler = yield* DesktopLinuxUrlHandler.DesktopLinuxUrlHandler;
   const clerk = yield* DesktopClerk.DesktopClerk;
   const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
   const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
   const preReadyElectronOptions = yield* DesktopPreReadyPlatform.DesktopPreReadyElectronOptions;
   const safeStorage = yield* ElectronSafeStorage.ElectronSafeStorage;
-  const updates = yield* DesktopUpdates.DesktopUpdates;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
-  const previewPasskeys = yield* PreviewPasskeys.PreviewPasskeys;
 
   yield* shellEnvironment.installIntoProcess;
   const hasCommandLinePasswordStore =
@@ -450,6 +534,8 @@ const startup = Effect.gen(function* () {
   yield* lifecycle.register;
   yield* clerk.configure;
 
+  const legacyLocalStorageFiber = yield* prefetchPreReadyDiskReads(userDataPath);
+
   yield* electronApp.whenReady.pipe(
     Effect.withSpan("desktop.electron.whenReady"),
     Effect.catchCause((cause) => fatalStartupCause("whenReady", cause)),
@@ -462,22 +548,16 @@ const startup = Effect.gen(function* () {
     });
   }
   yield* appIdentity.configure;
-  // Sets canInstallUpdates, which the backend bootstrap payload reads.
-  yield* updates.configure;
-  yield* DesktopRemoteUpdates.listen;
-  yield* DesktopStartupRecovery.listen;
-  const backendStarted = yield* startLocalBackend.pipe(
+  const state = yield* DesktopState.DesktopState;
+  const backendStarted = yield* startLocalBackend(legacyLocalStorageFiber).pipe(
     Effect.catchCause((cause) => fatalStartupCause("bootstrap", cause)),
+    Effect.ensuring(state.startupRevealGate.open),
   );
-  yield* watchLocalEnvironmentBootstraps().pipe(Effect.forkScoped);
-  yield* previewPasskeys.configure;
-  // Build native application menu concurrently so it does not gate main window creation / first paint.
-  yield* applicationMenu.configure.pipe(Effect.forkScoped);
-  // Portal identity is prepared pre-ready; MIME helpers must not gate the backend or window.
-  yield* linuxUrlHandler.register.pipe(Effect.forkScoped);
+  if (yield* Ref.get(state.quitting)) return;
   yield* bootstrap(backendStarted).pipe(
     Effect.catchCause((cause) => fatalStartupCause("bootstrap", cause)),
   );
+  yield* appIdentity.configureAboutPanel.pipe(Effect.forkScoped);
 }).pipe(Effect.withSpan("desktop.startup"));
 
 const scopedProgram = Effect.scoped(

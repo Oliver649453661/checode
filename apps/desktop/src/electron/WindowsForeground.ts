@@ -67,149 +67,126 @@ let windowsForegroundApiPromise: Promise<WindowsForegroundApi> | undefined;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
 export function loadWindowsForegroundApi(): Promise<WindowsForegroundApi> {
-  windowsForegroundApiPromise ??= import("ffi-rs").then(({ DataType, load, open }) => {
-    const kernel32 = "che-kernel32";
-    const user32 = "che-user32";
-    open({ library: kernel32, path: "kernel32.dll" });
-    open({ library: user32, path: "user32.dll" });
+  if (windowsForegroundApiPromise) return windowsForegroundApiPromise;
+  const promise = import("koffi").then((koffi) => {
+    const kernel32 = koffi.load("kernel32.dll");
+    const user32 = koffi.load("user32.dll");
+
+    const getCurrentThreadId = kernel32.func("__stdcall", "GetCurrentThreadId", "uint32", []);
+    const getForegroundWindow = user32.func("__stdcall", "GetForegroundWindow", "uintptr_t", []);
+    const getClassNameW = user32.func("__stdcall", "GetClassNameW", "int32", [
+      "uintptr_t",
+      "void *",
+      "int32",
+    ]);
+    const getWindowThreadProcessId = user32.func(
+      "__stdcall",
+      "GetWindowThreadProcessId",
+      "uint32",
+      ["uintptr_t", "void *"],
+    );
+    const getWindowTextW = user32.func("__stdcall", "GetWindowTextW", "int32", [
+      "uintptr_t",
+      "void *",
+      "int32",
+    ]);
+    const getWindowRect = user32.func("__stdcall", "GetWindowRect", "int32", [
+      "uintptr_t",
+      "void *",
+    ]);
+    const openProcess = kernel32.func("__stdcall", "OpenProcess", "uintptr_t", [
+      "uint32",
+      "int32",
+      "uint32",
+    ]);
+    const queryFullProcessImageNameW = kernel32.func(
+      "__stdcall",
+      "QueryFullProcessImageNameW",
+      "int32",
+      ["uintptr_t", "uint32", "void *", "void *"],
+    );
+    const closeHandle = kernel32.func("__stdcall", "CloseHandle", "int32", ["uintptr_t"]);
+    const getAsyncKeyState = user32.func("__stdcall", "GetAsyncKeyState", "int16", ["int32"]);
+    const attachThreadInput = user32.func("__stdcall", "AttachThreadInput", "int32", [
+      "uint32",
+      "uint32",
+      "int32",
+    ]);
+    const setForegroundWindow = user32.func("__stdcall", "SetForegroundWindow", "int32", [
+      "uintptr_t",
+    ]);
+
+    // Reuse scratch buffers across synchronous Win32 queries to avoid 64 KB per-call allocations.
+    const classNameBuffer = Buffer.alloc(512);
+    const pidBuffer = Buffer.alloc(4);
+    const windowTextBuffer = Buffer.alloc(2 * 1024);
+    const windowRectBuffer = Buffer.alloc(16);
+    const processImagePathBuffer = Buffer.alloc(2 * 32_768);
+    const processImagePathSize = Buffer.alloc(4);
 
     return {
-      getCurrentThreadId: () =>
-        load({
-          library: kernel32,
-          funcName: "GetCurrentThreadId",
-          retType: DataType.U32,
-          paramsType: [],
-          paramsValue: [],
-        }),
-      getForegroundWindow: () =>
-        load({
-          library: user32,
-          funcName: "GetForegroundWindow",
-          retType: DataType.BigInt,
-          paramsType: [],
-          paramsValue: [],
-        }) as bigint,
+      getCurrentThreadId: () => Number(getCurrentThreadId()),
+      getForegroundWindow: () => BigInt(getForegroundWindow()),
       getWindowClassName: (windowHandle) => {
-        const buffer = Buffer.alloc(512);
-        const length = load({
-          library: user32,
-          funcName: "GetClassNameW",
-          retType: DataType.I32,
-          paramsType: [DataType.BigInt, DataType.U8Array, DataType.I32],
-          paramsValue: [windowHandle, buffer, buffer.byteLength / 2],
-        });
-        return length > 0 ? buffer.subarray(0, length * 2).toString("utf16le") : "";
+        const length = Number(
+          getClassNameW(windowHandle, classNameBuffer, classNameBuffer.byteLength / 2),
+        );
+        return length > 0 ? classNameBuffer.subarray(0, length * 2).toString("utf16le") : "";
       },
-      getWindowThreadId: (windowHandle) =>
-        load({
-          library: user32,
-          funcName: "GetWindowThreadProcessId",
-          retType: DataType.U32,
-          paramsType: [DataType.BigInt, DataType.BigInt],
-          paramsValue: [windowHandle, 0n],
-        }),
+      getWindowThreadId: (windowHandle) => Number(getWindowThreadProcessId(windowHandle, null)),
       getWindowThreadAndProcessId: (windowHandle) => {
-        const out = Buffer.alloc(4);
-        const threadId = load({
-          library: user32,
-          funcName: "GetWindowThreadProcessId",
-          retType: DataType.U32,
-          paramsType: [DataType.BigInt, DataType.U8Array],
-          paramsValue: [windowHandle, out],
-        });
-        return { threadId, processId: out.readUInt32LE(0) };
+        pidBuffer.writeUInt32LE(0, 0);
+        const threadId = Number(getWindowThreadProcessId(windowHandle, pidBuffer));
+        return { threadId, processId: pidBuffer.readUInt32LE(0) };
       },
       getWindowText: (windowHandle) => {
-        const buffer = Buffer.alloc(2 * 1024);
-        const length = load({
-          library: user32,
-          funcName: "GetWindowTextW",
-          retType: DataType.I32,
-          paramsType: [DataType.BigInt, DataType.U8Array, DataType.I32],
-          paramsValue: [windowHandle, buffer, buffer.byteLength / 2],
-        });
-        return length > 0 ? buffer.subarray(0, length * 2).toString("utf16le") : "";
+        const length = Number(
+          getWindowTextW(windowHandle, windowTextBuffer, windowTextBuffer.byteLength / 2),
+        );
+        return length > 0 ? windowTextBuffer.subarray(0, length * 2).toString("utf16le") : "";
       },
       getWindowRect: (windowHandle) => {
-        const rect = Buffer.alloc(16);
-        const ok = load({
-          library: user32,
-          funcName: "GetWindowRect",
-          retType: DataType.Boolean,
-          paramsType: [DataType.BigInt, DataType.U8Array],
-          paramsValue: [windowHandle, rect],
-        });
+        const ok = Number(getWindowRect(windowHandle, windowRectBuffer)) !== 0;
         if (!ok) return undefined;
-        const left = rect.readInt32LE(0);
-        const top = rect.readInt32LE(4);
+        const left = windowRectBuffer.readInt32LE(0);
+        const top = windowRectBuffer.readInt32LE(4);
         return {
           x: left,
           y: top,
-          width: Math.max(0, rect.readInt32LE(8) - left),
-          height: Math.max(0, rect.readInt32LE(12) - top),
+          width: Math.max(0, windowRectBuffer.readInt32LE(8) - left),
+          height: Math.max(0, windowRectBuffer.readInt32LE(12) - top),
         };
       },
       getProcessImagePath: (processId) => {
-        const handle = load({
-          library: kernel32,
-          funcName: "OpenProcess",
-          retType: DataType.BigInt,
-          paramsType: [DataType.U32, DataType.Boolean, DataType.U32],
-          paramsValue: [PROCESS_QUERY_LIMITED_INFORMATION, false, processId],
-        }) as bigint;
+        const handle = BigInt(openProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, processId));
         if (handle === 0n) return "";
         try {
-          const buffer = Buffer.alloc(2 * 32_768);
-          const size = Buffer.alloc(4);
-          size.writeUInt32LE(buffer.byteLength / 2, 0);
-          const ok = load({
-            library: kernel32,
-            funcName: "QueryFullProcessImageNameW",
-            retType: DataType.Boolean,
-            paramsType: [DataType.BigInt, DataType.U32, DataType.U8Array, DataType.U8Array],
-            paramsValue: [handle, 0, buffer, size],
-          });
-          return ok ? buffer.subarray(0, size.readUInt32LE(0) * 2).toString("utf16le") : "";
+          processImagePathSize.writeUInt32LE(processImagePathBuffer.byteLength / 2, 0);
+          const ok =
+            Number(
+              queryFullProcessImageNameW(handle, 0, processImagePathBuffer, processImagePathSize),
+            ) !== 0;
+          return ok
+            ? processImagePathBuffer
+                .subarray(0, processImagePathSize.readUInt32LE(0) * 2)
+                .toString("utf16le")
+            : "";
         } finally {
-          load({
-            library: kernel32,
-            funcName: "CloseHandle",
-            retType: DataType.Boolean,
-            paramsType: [DataType.BigInt],
-            paramsValue: [handle],
-          });
+          closeHandle(handle);
         }
       },
-      isKeyDown: (virtualKey) =>
-        (load({
-          library: user32,
-          funcName: "GetAsyncKeyState",
-          retType: DataType.I16,
-          paramsType: [DataType.I32],
-          paramsValue: [virtualKey],
-        }) &
-          0x8000) !==
-        0,
+      isKeyDown: (virtualKey) => (Number(getAsyncKeyState(virtualKey)) & 0x8000) !== 0,
       attachThreadInput: (sourceThreadId, targetThreadId, attach) =>
-        load({
-          library: user32,
-          funcName: "AttachThreadInput",
-          retType: DataType.Boolean,
-          paramsType: [DataType.U32, DataType.U32, DataType.Boolean],
-          paramsValue: [sourceThreadId, targetThreadId, attach],
-        }),
-      setForegroundWindow: (windowHandle) =>
-        load({
-          library: user32,
-          funcName: "SetForegroundWindow",
-          retType: DataType.Boolean,
-          paramsType: [DataType.BigInt],
-          paramsValue: [windowHandle],
-        }),
+        Number(attachThreadInput(sourceThreadId, targetThreadId, attach ? 1 : 0)) !== 0,
+      setForegroundWindow: (windowHandle) => Number(setForegroundWindow(windowHandle)) !== 0,
     } satisfies WindowsForegroundApi;
   });
-  return windowsForegroundApiPromise;
+  const cached = promise.catch((error: unknown) => {
+    if (windowsForegroundApiPromise === cached) windowsForegroundApiPromise = undefined;
+    throw error;
+  });
+  windowsForegroundApiPromise = cached;
+  return cached;
 }
 
 export async function activateWindowsForeground(handleBuffer: Buffer): Promise<void> {

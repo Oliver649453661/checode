@@ -45,13 +45,16 @@ const getSchemaCompilerMethod = (
     return Option.none();
   }
 
+  const method = getPropertyName(expression.value.property);
+  if (Option.isNone(method) || !COMPILER_METHODS.has(method.value as keyof typeof Schema)) {
+    return Option.none();
+  }
+
   const object = unwrapExpression(expression.value.object);
   if (Option.isNone(object) || object.value.type !== "Identifier") return Option.none();
   if (!isSchemaNamespace(object.value)) return Option.none();
 
-  return Option.filter(getPropertyName(expression.value.property), (method) =>
-    COMPILER_METHODS.has(method as keyof typeof Schema),
-  );
+  return method;
 };
 
 const isStaticSchemaReference = (node: unknown): boolean => {
@@ -119,13 +122,16 @@ export default defineRule({
   },
   createOnce(context) {
     let functionDepth = 0;
+    const schemaNamespaces = new Set<string>();
 
-    const resetFunctionDepth = () => {
+    const resetFileState = () => {
       functionDepth = 0;
+      schemaNamespaces.clear();
     };
 
     const isSchemaNamespace: IsSchemaNamespace = (identifier) => {
       if (identifier.name === "Schema") return true;
+      if (!schemaNamespaces.has(identifier.name)) return false;
       let scope = context.sourceCode.getScope(identifier);
       while (true) {
         const variable = scope.set.get(identifier.name);
@@ -152,7 +158,18 @@ export default defineRule({
     };
 
     return {
-      before: resetFunctionDepth,
+      before: resetFileState,
+      Program(node) {
+        for (const statement of node.body) {
+          if (statement.type !== "ImportDeclaration") continue;
+          if (statement.source.value !== "effect/Schema") continue;
+          for (const specifier of statement.specifiers) {
+            if (specifier.type === "ImportNamespaceSpecifier") {
+              schemaNamespaces.add(specifier.local.name);
+            }
+          }
+        }
+      },
       FunctionDeclaration: enterFunction,
       "FunctionDeclaration:exit": exitFunction,
       FunctionExpression: enterFunction,
@@ -161,10 +178,10 @@ export default defineRule({
       "ArrowFunctionExpression:exit": exitFunction,
       CallExpression(node) {
         if (functionDepth === 0) return;
+        if (!isImmediatelyInvoked(node)) return;
 
         const method = getSchemaCompilerMethod(node.callee, isSchemaNamespace);
         if (Option.isNone(method)) return;
-        if (!isImmediatelyInvoked(node)) return;
 
         const firstArg = node.arguments[0];
         const high = firstArg && isNestedStaticSchemaCall(firstArg, isSchemaNamespace);

@@ -145,16 +145,32 @@ const isSettled = (result: AsyncResult.AsyncResult<unknown, unknown>) =>
   !AsyncResult.isInitial(result) && !result.waiting;
 
 const KEEP_URL_MIN_LIFE_MS = 5 * 60_000;
+const REVISIONED_ASSET_CACHE_MAX_ENTRIES = 512;
+const REVISIONED_ASSET_SWEEP_INTERVAL_MS = 60_000;
+
+type AssetUrlResult = AsyncResult.AsyncResult<AssetCreateUrlResult, unknown>;
+
+const isEnvironmentNotRegisteredFailure = (result: AssetUrlResult) => {
+  if (result._tag !== "Failure") return false;
+  const tag = (Cause.squash(result.cause) as { readonly _tag?: unknown } | null)?._tag;
+  return tag === "EnvironmentNotRegisteredError";
+};
+
+interface RevisionedAssetUrlOptions {
+  readonly now?: () => number;
+  readonly maxEntries?: number;
+}
+
+interface RevisionedMintRecord {
+  readonly revision: string | null;
+  updatedAt: number;
+}
 
 /**
  * A re-mint signs a new URL even when the file is unchanged, and a new URL reloads the image.
  * Keep the shown URL while the server reports the same file revision and it has time left.
  */
-function keepUnchangedFile(
-  shown: AsyncResult.AsyncResult<AssetCreateUrlResult, unknown>,
-  next: AsyncResult.AsyncResult<AssetCreateUrlResult, unknown>,
-  now: number,
-) {
+function keepUnchangedFile(shown: AssetUrlResult, next: AssetUrlResult, now: number) {
   if (
     shown._tag !== "Success" ||
     next._tag !== "Success" ||
@@ -178,18 +194,75 @@ export function makeRevisionedAssetUrlFamily(
   createUrl: (
     target: AssetUrlTarget,
   ) => Atom.Atom<AsyncResult.AsyncResult<AssetCreateUrlResult, unknown>>,
-  now: () => number = Date.now,
+  nowOrOptions: (() => number) | RevisionedAssetUrlOptions = Date.now,
 ) {
-  // Outside the nodes: a node is dropped once unmounted, and the next read of
-  // its revision must still see the revisions minted since. Never pruned on
-  // purpose: pruning would forget the revision and re-mint on the next mount.
-  // It holds one short entry per file shown, and goes with the registry.
-  const mintedUnder = new WeakMap<AtomRegistry.AtomRegistry, Map<string, string | null>>();
+  const opts = typeof nowOrOptions === "function" ? { now: nowOrOptions } : nowOrOptions;
+  const now = opts.now ?? Date.now;
+  const maxEntries = opts.maxEntries ?? REVISIONED_ASSET_CACHE_MAX_ENTRIES;
+
+  // Per-registry records survive unmounted nodes so remounts and rapid revision ticks
+  // compare against the last minted revision, bounded by LRU + expiry + env pruning.
+  const mintedUnder = new WeakMap<AtomRegistry.AtomRegistry, Map<string, RevisionedMintRecord>>();
   // Also per resource: a new revision builds a new node, which must keep the URL on screen.
-  const shownUnder = new WeakMap<
-    AtomRegistry.AtomRegistry,
-    Map<string, AsyncResult.AsyncResult<AssetCreateUrlResult, unknown>>
-  >();
+  const shownUnder = new WeakMap<AtomRegistry.AtomRegistry, Map<string, AssetUrlResult>>();
+  const lastSweepUnder = new WeakMap<AtomRegistry.AtomRegistry, number>();
+
+  const pruneEnvironmentFromMap = <V>(
+    map: Map<string, V> | undefined,
+    environmentId: EnvironmentId,
+  ) => {
+    if (map === undefined || map.size === 0) return;
+    const prefix = `[${JSON.stringify(environmentId)},`;
+    for (const key of map.keys()) {
+      if (key.startsWith(prefix)) map.delete(key);
+    }
+  };
+
+  const pruneEnvironment = (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) => {
+    pruneEnvironmentFromMap(mintedUnder.get(registry), environmentId);
+    pruneEnvironmentFromMap(shownUnder.get(registry), environmentId);
+  };
+
+  const touchBounded = <V>(map: Map<string, V>, key: string, value: V) => {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
+
+  const maybeSweepExpired = (
+    registry: AtomRegistry.AtomRegistry,
+    minted: Map<string, RevisionedMintRecord>,
+    shown: Map<string, AssetUrlResult>,
+    at: number,
+  ) => {
+    const lastSweep = lastSweepUnder.get(registry);
+    if (
+      lastSweep !== undefined &&
+      at - lastSweep < REVISIONED_ASSET_SWEEP_INTERVAL_MS &&
+      minted.size < maxEntries &&
+      shown.size < maxEntries
+    ) {
+      return;
+    }
+    lastSweepUnder.set(registry, at);
+    for (const [entryKey, result] of shown) {
+      if (result._tag === "Success" && result.value.expiresAt <= at) {
+        shown.delete(entryKey);
+        minted.delete(entryKey);
+      }
+    }
+    for (const [entryKey, record] of minted) {
+      if (at - record.updatedAt >= ASSET_URL_IDLE_TTL_MS) {
+        minted.delete(entryKey);
+        shown.delete(entryKey);
+      }
+    }
+  };
+
   const family = Atom.family((key: string) => {
     const [environmentId, resource, revision] = decodeRevisionedAssetUrlKey(JSON.parse(key));
     const resourceKey = JSON.stringify([environmentId, resource]);
@@ -202,41 +275,65 @@ export function makeRevisionedAssetUrlFamily(
           minted = new Map();
           mintedUnder.set(get.registry, minted);
         }
-        const firstRead = !minted.has(resourceKey);
-        let pending = minted.get(resourceKey) !== revision;
-        const current = get.once(query);
-        if (pending && (firstRead || isSettled(current))) {
-          pending = false;
-          minted.set(resourceKey, revision);
-          if (isSettled(current)) get.refresh(query);
-        }
         let shownByResource = shownUnder.get(get.registry);
         if (shownByResource === undefined) {
           shownByResource = new Map();
           shownUnder.set(get.registry, shownByResource);
         }
-        const show = (value: AsyncResult.AsyncResult<AssetCreateUrlResult, unknown>) => {
+        const initialTime = now();
+        maybeSweepExpired(get.registry, minted, shownByResource, initialTime);
+        const existing = minted.get(resourceKey);
+        if (existing !== undefined) touchBounded(minted, resourceKey, existing);
+        const firstRead = existing === undefined;
+        let pending = firstRead || existing.revision !== revision;
+        const current = get.once(query);
+        if (isEnvironmentNotRegisteredFailure(current)) {
+          pending = false;
+          pruneEnvironment(get.registry, environmentId);
+        } else if (pending && (firstRead || isSettled(current))) {
+          pending = false;
+          touchBounded(minted, resourceKey, { revision, updatedAt: initialTime });
+          if (isSettled(current)) get.refresh(query);
+        }
+        const show = (value: AssetUrlResult, at?: number) => {
+          const timestamp = at ?? now();
+          if (isEnvironmentNotRegisteredFailure(value)) {
+            pruneEnvironment(get.registry, environmentId);
+            return value;
+          }
+          maybeSweepExpired(get.registry, minted, shownByResource, timestamp);
           const previous = shownByResource.get(resourceKey);
-          const shown = previous === undefined ? value : keepUnchangedFile(previous, value, now());
-          shownByResource.set(resourceKey, shown);
+          const shown =
+            previous === undefined ? value : keepUnchangedFile(previous, value, timestamp);
+          touchBounded(shownByResource, resourceKey, shown);
           return shown;
         };
         get.subscribe(query, (value) => {
-          get.setSelf(show(value));
-          if (!pending || !isSettled(value)) return;
+          const at = now();
+          get.setSelf(show(value, at));
+          if (!isSettled(value) || isEnvironmentNotRegisteredFailure(value)) return;
+          const record = minted.get(resourceKey);
+          if (record !== undefined) {
+            record.updatedAt = at;
+            touchBounded(minted, resourceKey, record);
+          }
+          if (!pending) return;
           pending = false;
-          minted.set(resourceKey, revision);
+          touchBounded(minted, resourceKey, { revision, updatedAt: at });
           get.refresh(query);
         });
-        return show(get.once(query));
+        return show(get.once(query), initialTime);
       },
       { initialValueTarget: query },
       // No idle TTL: each mount rebuilds the node, so a revision read again after
       // another one is compared against the record instead of a cached node.
     ).pipe(Atom.setIdleTTL(0));
   });
-  return (target: AssetUrlTarget & { readonly revision: string | null }) =>
-    family(JSON.stringify([target.environmentId, target.input.resource, target.revision]));
+  return Object.assign(
+    (target: AssetUrlTarget & { readonly revision: string | null }) =>
+      family(JSON.stringify([target.environmentId, target.input.resource, target.revision])),
+    { pruneEnvironment },
+  );
 }
 
 export function createAssetEnvironmentAtoms<R, E>(

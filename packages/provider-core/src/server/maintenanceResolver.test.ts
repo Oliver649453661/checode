@@ -14,6 +14,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -1327,6 +1328,170 @@ it.layer(
       expect(yield* resolve()).toEqual(manualPackageTool);
       expect(resolutions).toBe(2);
     }),
+  );
+
+  it.effect(
+    "bounds hung npm view probes with timeout+fetch flags, coalesces concurrent lookups, and caches vp env current",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* makeTempDir("che-opt-maint");
+        const npmBin = NodePath.join(dir, "npm-bin");
+        const npmExe = NodePath.join(npmBin, windowsHost ? "npm.cmd" : "npm");
+        const vpBin = NodePath.join(dir, ".vite-plus", "bin");
+        const vpExe = NodePath.join(vpBin, windowsHost ? "vp.cmd" : "vp");
+        const toolPath = NodePath.join(vpBin, windowsHost ? "package-tool.cmd" : "package-tool");
+        const nativeBin = NodePath.join(
+          dir,
+          ".local",
+          "bin",
+          windowsHost ? "native-package-tool.exe" : "native-package-tool",
+        );
+        const managedNodeBin = NodePath.join(dir, "vp-node", windowsHost ? "node.exe" : "node");
+        for (const file of [npmExe, vpExe, toolPath, nativeBin, managedNodeBin]) {
+          NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
+          NodeFS.writeFileSync(file, windowsHost ? "@echo off\r\n" : "#!/bin/sh\n");
+          if (!windowsHost) NodeFS.chmodSync(file, 0o755);
+        }
+
+        // 1. Bounded npm view timeout (30s) + fetch-timeout/fetch-retries flags
+        const seenCommands: Array<string> = [];
+        const started = yield* Deferred.make<void>();
+        const hangingSpawner = ChildProcessSpawner.make((c) => {
+          const { command, args } = c as unknown as {
+            readonly command: string;
+            readonly args: ReadonlyArray<string>;
+          };
+          seenCommands.push([command, ...args].join(" "));
+          return Deferred.succeed(started, undefined).pipe(
+            Effect.as(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.never,
+                exitStatus: Effect.never,
+                isRunning: Effect.succeed(true),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.empty,
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              }),
+            ),
+          );
+        });
+        const hungCaps = yield* resolveProviderMaintenanceCapabilitiesEffect(
+          nativePackageToolUpdate,
+          {
+            binaryPath: nativeBin,
+            env: { PATH: "" },
+          },
+        ).pipe(
+          Effect.provideService(HostProcess.Environment, { PATH: npmBin }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, hangingSpawner),
+        );
+        const hungFiber = yield* Effect.forkChild(hungCaps.lookupLatestVersion!, {
+          startImmediately: true,
+        });
+        yield* Deferred.await(started);
+        yield* TestClock.adjust("31 seconds");
+        expect(yield* Fiber.join(hungFiber)).toBeNull();
+        expect(seenCommands[0]).toContain("--fetch-timeout=10000");
+        expect(seenCommands[0]).toContain("--fetch-retries=1");
+
+        // 2. Coalesce concurrent withConfiguredNpmVersionLookup sharing (npmPath, envHash, packageName)
+        let npmViewSpawns = 0;
+        const npmStarted = yield* Deferred.make<void>();
+        const npmRelease = yield* Deferred.make<void>();
+        const coalescingSpawner = ChildProcessSpawner.make(() => {
+          npmViewSpawns += 1;
+          return Deferred.succeed(npmStarted, undefined).pipe(
+            Effect.as(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(2),
+                exitCode: Deferred.await(npmRelease).pipe(
+                  Effect.as(ChildProcessSpawner.ExitCode(0)),
+                ),
+                exitStatus: Deferred.await(npmRelease).pipe(
+                  Effect.as({ _tag: "Exited" as const, code: ChildProcessSpawner.ExitCode(0) }),
+                ),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.unwrap(
+                  Deferred.await(npmRelease).pipe(
+                    Effect.as(Stream.encodeText(Stream.make('"2.3.4"'))),
+                  ),
+                ),
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              }),
+            ),
+          );
+        });
+        const [capsA, capsB] = yield* Effect.all([
+          resolveProviderMaintenanceCapabilitiesEffect(nativePackageToolUpdate, {
+            binaryPath: nativeBin,
+            env: { PATH: "" },
+          }),
+          resolveProviderMaintenanceCapabilitiesEffect(nativePackageToolUpdate, {
+            binaryPath: nativeBin,
+            env: { PATH: "" },
+          }),
+        ]).pipe(
+          Effect.provideService(HostProcess.Environment, { PATH: npmBin }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, coalescingSpawner),
+        );
+        const fA = yield* Effect.forkChild(capsA.lookupLatestVersion!, { startImmediately: true });
+        const fB = yield* Effect.forkChild(capsB.lookupLatestVersion!, { startImmediately: true });
+        yield* Deferred.await(npmStarted);
+        yield* Deferred.succeed(npmRelease, undefined);
+        expect(yield* Effect.all([Fiber.join(fA), Fiber.join(fB)])).toEqual(["2.3.4", "2.3.4"]);
+        expect(npmViewSpawns).toBe(1);
+
+        // 3. Cache `vp env current --json` across multiple Vite+-installed packages
+        let vpCurrentSpawns = 0;
+        let npmPackSpawns = 0;
+        const vpSpawner = stdoutSpawner((cmd, args) => {
+          const full = [cmd, ...args].join(" ");
+          if (full.includes("current") && full.includes("--json")) {
+            vpCurrentSpawns += 1;
+            return JSON.stringify({
+              node: { source: "vite-plus", bin_path: managedNodeBin, installed: true },
+            });
+          }
+          npmPackSpawns += 1;
+          const match = /(@example\/[^\s"']+)@latest/.exec(full);
+          const pkg = (match?.[1] ?? "pkg").replace(/^@/, "").replace("/", "-");
+          return `${pkg}-3.4.5.tgz\n`;
+        });
+        const secondVpResolver = makePackageManagedProviderMaintenanceResolver({
+          provider: driver("secondVpTool"),
+          npmPackageName: "@example/second-vp-tool",
+          nativeUpdate: null,
+        });
+        const [vpCaps1, vpCaps2] = yield* Effect.all([
+          resolveProviderMaintenanceCapabilitiesEffect(packageToolUpdate, {
+            binaryPath: toolPath,
+            env: { PATH: vpBin },
+          }),
+          resolveProviderMaintenanceCapabilitiesEffect(secondVpResolver, {
+            binaryPath: toolPath,
+            env: { PATH: vpBin },
+          }),
+        ]).pipe(
+          Effect.provideService(HostProcess.Environment, { PATH: vpBin }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, vpSpawner),
+        );
+        expect(yield* vpCaps1.lookupLatestVersion!).toBe("3.4.5");
+        expect(yield* vpCaps2.lookupLatestVersion!).toBe("3.4.5");
+        expect(vpCurrentSpawns).toBe(1);
+        expect(npmPackSpawns).toBe(2);
+      }),
   );
 });
 

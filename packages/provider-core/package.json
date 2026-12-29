@@ -61,6 +61,10 @@
       "types": "./src/server/instanceIdentity.ts",
       "import": "./src/server/instanceIdentity.ts"
     },
+    "./server/localBinaryProbe": {
+      "types": "./src/server/localBinaryProbe.ts",
+      "import": "./src/server/localBinaryProbe.ts"
+    },
     "./server/maintenance": {
       "types": "./src/server/maintenance.ts",
       "import": "./src/server/maintenance.ts"
@@ -144,6 +148,10 @@
     "./server/selectionTransition": {
       "types": "./src/server/selectionTransition.ts",
       "import": "./src/server/selectionTransition.ts"
+    },
+    "./server/skillScanner": {
+      "types": "./src/server/skillScanner.ts",
+      "import": "./src/server/skillScanner.ts"
     },
     "./server/snapshot": {
       "types": "./src/server/snapshot.ts",

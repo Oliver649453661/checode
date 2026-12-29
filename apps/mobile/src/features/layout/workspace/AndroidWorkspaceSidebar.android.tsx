@@ -9,9 +9,8 @@ import { useAndroidControlSizing } from "../../../components/ui/useAndroidContro
 import { FLOATING_TABS } from "./floating-workspace-tabs";
 import { View } from "react-native";
 import { ScreenContent } from "../../../components/ui/ScreenContent";
-import { PullRequestsScreen } from "../../pull-requests/PullRequestsScreen";
+import { PullRequestsScreen, IssuesScreen } from "./LazyWorkspaceScreens";
 import { ListSearchToolbar } from "./ListSearchToolbar.android";
-import { IssuesScreen } from "../../issues/IssuesScreen";
 import { selectedIssueKey } from "../../issues/issueParams";
 import { selectedPullRequestKey } from "../../pull-requests/pullRequestSelection";
 import { AndroidHomeFabLayout } from "../../home/AndroidHomeFab";

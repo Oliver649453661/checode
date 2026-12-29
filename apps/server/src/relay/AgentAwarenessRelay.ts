@@ -1,3 +1,4 @@
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import type { AgentAwarenessThread } from "../orchestration-v2/ProjectionStore.ts";
 import {
   isListedThreadLineage,
@@ -80,6 +81,26 @@ function isTurnItemPayload(
     typeof payload === "object" && payload !== null && "type" in payload && "status" in payload
   );
 }
+
+const AGENT_AWARENESS_EVENT_TYPES = [
+  "thread.created",
+  "thread.archived",
+  "thread.unarchived",
+  "thread.deleted",
+  "thread.metadata-updated",
+  "thread.pull-request-link-updated",
+  "thread.pull-request-synced",
+  "thread.issue-synced",
+  "thread.settled",
+  "thread.model-selection-updated",
+  "thread.provider-switched",
+  "run.created",
+  "run.updated",
+  "runtime-request.updated",
+  "subagent.updated",
+  "provider-thread.updated",
+  "turn-item.updated",
+] as const satisfies ReadonlyArray<OrchestrationV2DomainEvent["type"]>;
 
 function shouldPublishAgentAwarenessEvent(
   event: Pick<OrchestrationV2DomainEvent, "type"> & { readonly payload?: unknown },
@@ -1040,16 +1061,18 @@ export const make = Effect.gen(function* () {
         ),
       );
       yield* forkParked(
-        Stream.runForEach(threads.streamDomainEvents, (event) => {
-          const threadId = eventThreadId(event);
-          if (!shouldPublishAgentAwarenessEvent(event)) {
-            return Effect.void;
-          }
-          return Effect.logDebug("agent activity publishing queued thread publish", {
-            eventType: event.type,
-            threadId,
-          }).pipe(Effect.andThen(enqueueThreadPublish(threadId)));
-        }),
+        Stream.runForEach(
+          Orchestrator.streamDomainEventsFor(threads, AGENT_AWARENESS_EVENT_TYPES, {
+            filter: shouldPublishAgentAwarenessEvent,
+          }),
+          (event) => {
+            const threadId = eventThreadId(event);
+            return Effect.logDebug("agent activity publishing queued thread publish", {
+              eventType: event.type,
+              threadId,
+            }).pipe(Effect.andThen(enqueueThreadPublish(threadId)));
+          },
+        ),
       );
     },
   );

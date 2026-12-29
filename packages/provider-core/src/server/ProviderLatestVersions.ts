@@ -16,6 +16,7 @@ interface Entry {
   readonly expiresAt: number;
   readonly version: string | null;
   readonly inFlight?: Deferred.Deferred<Option.Option<string | null>>;
+  interrupt?: Effect.Effect<void>;
 }
 
 export class ProviderLatestVersions extends Context.Service<
@@ -76,16 +77,42 @@ export const make = Effect.fn("ProviderLatestVersions.make")(function* (
     // Claiming the key and starting its lookup must be atomic with respect to interruption.
     const resolved = yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        const existing = yield* Ref.modify(state, (current) => {
+        const [existing, supersededInterrupt] = yield* Ref.modify(state, (current) => {
           const entry = current.entries.get(key);
-          return !options?.fresh && entry && (entry.expiresAt > now || entry.inFlight)
-            ? [entry, current]
-            : [undefined, { ...current, entries: new Map(current.entries).set(key, pending) }];
+          if (!options?.fresh && entry && (entry.expiresAt > now || entry.inFlight)) {
+            const result: readonly [Entry | undefined, Effect.Effect<void> | undefined] = [
+              entry,
+              undefined,
+            ];
+            return [result, current] as const;
+          }
+          const result: readonly [Entry | undefined, Effect.Effect<void> | undefined] = [
+            undefined,
+            entry?.interrupt,
+          ];
+          return [
+            result,
+            { ...current, entries: new Map(current.entries).set(key, pending) },
+          ] as const;
         });
+        if (supersededInterrupt !== undefined) {
+          yield* supersededInterrupt.pipe(Effect.forkIn(scope));
+        }
         if (!existing) {
-          // Interrupting a caller must not kill the lookup: a killed `npm view` leaves its
-          // partial download behind, and the next caller would start the download over.
+          // Interrupting a caller must not kill the lookup: waiters share it, and only
+          // explicit invalidation or a fresh replacement supersedes the background fiber.
           const fiber = yield* restore(lookup).pipe(Effect.onExit(settle), Effect.forkIn(scope));
+          const interruptFiber = Fiber.interrupt(fiber);
+          const alreadySuperseded = yield* Ref.modify(state, (current) => {
+            if (current.entries.get(key) !== pending) {
+              return [true, current] as const;
+            }
+            pending.interrupt = interruptFiber;
+            return [false, current] as const;
+          });
+          if (alreadySuperseded) {
+            yield* interruptFiber.pipe(Effect.forkIn(scope));
+          }
           return yield* restore(Fiber.join(fiber));
         }
         if (!existing.inFlight) return existing.version;
@@ -103,14 +130,32 @@ export const make = Effect.fn("ProviderLatestVersions.make")(function* (
     lastKnown: Effect.fn("ProviderLatestVersions.lastKnown")(function (key) {
       return Ref.get(state).pipe(Effect.map((current) => current.lastKnown.get(key) ?? null));
     }),
-    invalidate: Effect.fn("ProviderLatestVersions.invalidate")(function (key) {
-      return Ref.update(state, (current) => {
+    invalidate: Effect.fn("ProviderLatestVersions.invalidate")(function* (key) {
+      const superseded = yield* Ref.modify(state, (current) => {
+        const entry = current.entries.get(key);
+        if (!entry) return [undefined, current] as const;
         const nextEntries = new Map(current.entries);
         nextEntries.delete(key);
-        return { ...current, entries: nextEntries };
+        return [entry.interrupt, { ...current, entries: nextEntries }] as const;
       });
+      if (superseded !== undefined) {
+        yield* superseded;
+      }
     }),
-    invalidateAll: Ref.update(state, (current) => ({ ...current, entries: new Map() })),
+    invalidateAll: Effect.gen(function* () {
+      const superseded = yield* Ref.modify(state, (current) => {
+        const interrupts = Array.from(current.entries.values()).flatMap((entry) =>
+          entry.interrupt !== undefined ? [entry.interrupt] : [],
+        );
+        return [interrupts, { ...current, entries: new Map() }] as const;
+      });
+      if (superseded.length > 0) {
+        yield* Effect.forEach(superseded, (interrupt) => interrupt, {
+          concurrency: "unbounded",
+          discard: true,
+        });
+      }
+    }),
   });
 });
 

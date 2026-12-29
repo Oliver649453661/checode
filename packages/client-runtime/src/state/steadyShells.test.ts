@@ -17,6 +17,7 @@ import {
 import type { EnvironmentCatalogState } from "./connections.ts";
 import { v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "./shell.ts";
+import { applyShellStreamEvent, getThreadShellSingleReplacement } from "./shellReducer.ts";
 import {
   createSteadyShellAtoms,
   EMPTY_STEADY_SHELLS_STATE,
@@ -600,5 +601,63 @@ describe("createSteadyShellAtoms", () => {
     vi.advanceTimersByTime(TRAILING);
     expect(registry.get(steady.snapshotAtom(B))).toBe(freshB);
     release();
+  });
+
+  it("propagates linkThreadShellReplacement in O(1) when an unheld row streams while another row is held", () => {
+    const t0 = thread("t0", "Live 0");
+    const t1 = thread("t1", "Cached 1");
+    const cachedA = rows(1, [t0, t1]);
+    const cachedB = rows(1, [thread("b0")]);
+    const cachedC = rows(1, [thread("c0")]);
+    const liveB2 = rows(2, [thread("b0", "Updated B")]);
+    // A, B, C start connecting. B catches up at t=500 -> starts release window.
+    // At t=500+WINDOW the window ends, B shows, and A & C are parked for trailing update.
+    let state = stepSteadyShells(
+      EMPTY_STEADY_SHELLS_STATE,
+      [
+        shell(A, cachedA, "connecting"),
+        shell(B, cachedB, "connecting"),
+        shell(C, cachedC, "connecting"),
+      ],
+      0,
+    );
+    const waiting = [
+      shell(A, cachedA, "connecting"),
+      shell(B, liveB2, "live"),
+      shell(C, cachedC, "connecting"),
+    ];
+    state = stepSteadyShells(state, waiting, 500);
+    state = stepSteadyShells(state, waiting, 500 + WINDOW);
+    expect(shown(state, A)).toBe(cachedA);
+
+    // Late catch-up on parked A changes t1, so t1 is held at Cached 1 while t0 stays unheld.
+    // C is still connecting so trailing update waits.
+    const lateA = rows(5, [t0, thread("t1", "Late 1")]);
+    state = stepSteadyShells(
+      state,
+      [shell(A, lateA, "live"), shell(B, liveB2, "live"), shell(C, cachedC, "connecting")],
+      500 + WINDOW + 500,
+    );
+    const shownBefore = shown(state, A)!;
+    expect(shownBefore.threads.map((r) => r.title)).toEqual(["Live 0", "Cached 1"]);
+
+    // Unheld t0 receives a single-row patch while t1 stays held -> replacement link preserved!
+    const streamedA = applyShellStreamEvent(lateA, {
+      kind: "thread.patched",
+      sequence: 6,
+      location: "active",
+      threadId: t0.id,
+      patch: { title: "Streaming 0" },
+    });
+    state = stepSteadyShells(
+      state,
+      [shell(A, streamedA, "live"), shell(B, liveB2, "live"), shell(C, cachedC, "connecting")],
+      500 + WINDOW + 600,
+    );
+    const shownAfter = shown(state, A)!;
+    expect(shownAfter.threads.map((r) => r.title)).toEqual(["Streaming 0", "Cached 1"]);
+    const diff = getThreadShellSingleReplacement(shownBefore.threads, shownAfter.threads);
+    expect(diff?.index).toBe(0);
+    expect(diff?.nextRow.title).toBe("Streaming 0");
   });
 });

@@ -3,8 +3,7 @@ import { EnvironmentId, ThreadId } from "@cheche/contracts";
 import { type ReactNode } from "react";
 import { View } from "react-native";
 
-import { LocalPreviewScreen } from "../browser/LocalPreviewRouteScreen";
-import { DevicePreviewScreen } from "../devices/DevicePreviewRouteScreen";
+import { lazyScreen } from "../../lib/lazyScreen";
 import {
   WorkspaceContentWidthContext,
   WorkspaceSettledContentWidthContext,
@@ -14,9 +13,18 @@ import {
   type ThreadInspectorTarget,
 } from "./thread-inspector-navigation";
 import { linkedThreadRouteParams } from "./linkedThreadRoute";
-import { LinkedThreadView } from "./LinkedThreadSheet";
 import type { ThreadInspectorPresentation } from "./thread-inspector-header";
 import { ThreadPreviewRoute } from "./thread-preview-route";
+
+const LocalPreviewScreen = lazyScreen<
+  typeof import("../browser/LocalPreviewRouteScreen").LocalPreviewScreen
+>(() => require("../browser/LocalPreviewRouteScreen").LocalPreviewScreen);
+const DevicePreviewScreen = lazyScreen<
+  typeof import("../devices/DevicePreviewRouteScreen").DevicePreviewScreen
+>(() => require("../devices/DevicePreviewRouteScreen").DevicePreviewScreen);
+const LinkedThreadView = lazyScreen<typeof import("./LinkedThreadSheet").LinkedThreadView>(
+  () => require("./LinkedThreadSheet").LinkedThreadView,
+);
 
 /** A thread shown beside or over the workspace does not take the workspace's content width. */
 export function InspectorContentScope({ children }: { readonly children: ReactNode }) {

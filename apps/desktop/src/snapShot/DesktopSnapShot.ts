@@ -43,32 +43,24 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import { startGlobalShiftShortcutProcess } from "./GlobalShiftShortcutProcess.ts";
-import { startMacModifierPairShortcutProcess } from "./MacModifierPairShortcutProcess.ts";
 import { activeWindow, type ActiveWindow } from "./ActiveWindow.ts";
-import { captureMacWindowSnapshot, type MacSnapShotSource } from "./MacSnapShot.ts";
+import type { MacSnapShotSource } from "./MacSnapShot.ts";
 import type { LinuxCaptureFeedback, LinuxWindowMetadata } from "./LinuxSnapShot.ts";
 import { niriSocketPath } from "./NiriSnapShot.ts";
 import { CaptureShortcutConfig, niriCaptureConfigPath } from "./CaptureShortcutConfig.ts";
 import type { PortalCaptureShortcut } from "./PortalCaptureShortcut.ts";
 import {
   CaptureSetupRequiredError,
+  HYPRLAND_CAPTURE_EXECUTABLE,
   isGnomeCaptureSession,
+  isHyprlandCaptureSession,
+  isKdeCaptureSession,
+  KDE_CAPTURE_EXECUTABLE,
   niriCaptureBinding,
   portalShortcutTrigger,
 } from "./linuxCaptureSession.ts";
-import {
-  HyprlandCaptureSetup,
-  HYPRLAND_CAPTURE_EXECUTABLE,
-  isHyprlandCaptureSession,
-  hyprlandCaptureShortcut,
-  type HyprlandCapturePaths,
-} from "./HyprlandSnapShot.ts";
-import {
-  KdeCaptureSetup,
-  KDE_CAPTURE_EXECUTABLE,
-  isKdeCaptureSession,
-  type KdeCapturePaths,
-} from "./KdeSnapShot.ts";
+import type { HyprlandCapturePaths } from "./HyprlandSnapShot.ts";
+import type { KdeCapturePaths } from "./KdeSnapShot.ts";
 import {
   captureRegionWindowSnapshot,
   makeRegionSnapShotPool,
@@ -501,6 +493,7 @@ async function captureSource({
       if (!active) {
         throw new DesktopSnapShotError({ operation: "window-unavailable", captureId });
       }
+      const { captureMacWindowSnapshot } = await import("./MacSnapShot.ts");
       ({ source, png } = await captureMacWindowSnapshot(
         active,
         imageTempPath,
@@ -866,7 +859,10 @@ export const make = Effect.gen(function* () {
     onFailure: (error: Error) => void,
   ) =>
     environment.platform === "darwin"
-      ? startMacModifierPairShortcutProcess(modifier, onTrigger, onFailure)
+      ? import("./MacModifierPairShortcutProcess.ts").then(
+          ({ startMacModifierPairShortcutProcess }) =>
+            startMacModifierPairShortcutProcess(modifier, onTrigger, onFailure),
+        )
       : startGlobalShiftShortcutProcess(shiftShortcutWorkerPath, modifier, onTrigger, onFailure);
 
   const releaseShortcut = () => {
@@ -1146,18 +1142,15 @@ export const make = Effect.gen(function* () {
 
     const mode = captureMode(environment.platform);
     const shortcut = settings.snapShotShortcut;
+    // Spawn capture helpers lazily on demand instead of keeping idle children warm from startup.
     if (
-      settings.snapShotEnabled &&
-      settings.snapShotIncludeAccessibility &&
-      mode !== "unavailable"
+      !settings.snapShotEnabled ||
+      !settings.snapShotIncludeAccessibility ||
+      mode === "unavailable"
     ) {
-      accessibilityProcessPool.warm();
-    } else {
       accessibilityProcessPool.cool();
     }
-    if (settings.snapShotEnabled && environment.platform === "win32") {
-      regionSnapShotPool.warm();
-    } else {
+    if (!settings.snapShotEnabled || environment.platform !== "win32") {
       regionSnapShotPool.cool();
     }
     if (!settings.snapShotEnabled || !settings.snapShotFlash || mode === "unavailable") {
@@ -1430,12 +1423,14 @@ export const make = Effect.gen(function* () {
               status: "missing",
             });
           yield* Effect.tryPromise({
-            try: () =>
-              captureMacWindowSnapshot(
+            try: async () => {
+              const { captureMacWindowSnapshot } = await import("./MacSnapShot.ts");
+              return captureMacWindowSnapshot(
                 active,
                 path.join(directory, "test.png"),
                 snapShotThumbnailSize(active),
-              ),
+              );
+            },
             catch: (cause) =>
               new DesktopSnapShotSetupError({
                 action,
@@ -1456,7 +1451,10 @@ export const make = Effect.gen(function* () {
           reason: "unsupported-session",
         });
       yield* Effect.tryPromise({
-        try: () => new KdeCaptureSetup(kdeCapturePaths).perform(action),
+        try: async () => {
+          const { KdeCaptureSetup } = await import("./KdeSnapShot.ts");
+          return new KdeCaptureSetup(kdeCapturePaths).perform(action);
+        },
         catch: (error) =>
           new DesktopSnapShotSetupError({
             action,
@@ -1471,7 +1469,10 @@ export const make = Effect.gen(function* () {
           reason: "unsupported-session",
         });
       yield* Effect.tryPromise({
-        try: () => new HyprlandCaptureSetup(hyprlandCapturePaths).perform(action),
+        try: async () => {
+          const { HyprlandCaptureSetup } = await import("./HyprlandSnapShot.ts");
+          return new HyprlandCaptureSetup(hyprlandCapturePaths).perform(action);
+        },
         catch: (error) =>
           new DesktopSnapShotSetupError({
             action,
@@ -1578,7 +1579,11 @@ export const make = Effect.gen(function* () {
           selectedPath ??
           (desktop === "niri"
             ? niriCaptureConfigPath(home)
-            : (await hyprlandCaptureShortcut(linuxAppId, home)).shortcutConfigPath);
+            : (
+                await (
+                  await import("./HyprlandSnapShot.ts")
+                ).hyprlandCaptureShortcut(linuxAppId, home)
+              ).shortcutConfigPath);
         return shortcutConfig.preview({ desktop, path: configPath, appId: linuxAppId }, request);
       },
       catch: (cause) =>
@@ -1690,16 +1695,23 @@ export const make = Effect.gen(function* () {
             : undefined;
           const kdeHelper =
             state.linuxBackend === "kde"
-              ? yield* Effect.promise(() => new KdeCaptureSetup(kdeCapturePaths).state())
+              ? yield* Effect.promise(async () => {
+                  const { KdeCaptureSetup } = await import("./KdeSnapShot.ts");
+                  return new KdeCaptureSetup(kdeCapturePaths).state();
+                })
               : undefined;
-          const hyprlandHelper =
+          const hyprlandModule =
             state.linuxBackend === "hyprland"
-              ? yield* Effect.promise(() => new HyprlandCaptureSetup(hyprlandCapturePaths).state())
+              ? yield* Effect.promise(() => import("./HyprlandSnapShot.ts"))
               : undefined;
-          const hyprlandShortcut =
-            state.linuxBackend === "hyprland"
-              ? yield* Effect.promise(() => hyprlandCaptureShortcut(linuxAppId, home))
-              : undefined;
+          const hyprlandHelper = hyprlandModule
+            ? yield* Effect.promise(() =>
+                new hyprlandModule.HyprlandCaptureSetup(hyprlandCapturePaths).state(),
+              )
+            : undefined;
+          const hyprlandShortcut = hyprlandModule
+            ? yield* Effect.promise(() => hyprlandModule.hyprlandCaptureShortcut(linuxAppId, home))
+            : undefined;
           return {
             ...state,
             ...portalShortcut?.state,

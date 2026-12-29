@@ -13,6 +13,7 @@ import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connectio
 import { shellRuntime, threadRuntimeIsActive } from "./models.ts";
 import { sameData } from "./sameData.ts";
 import type { EnvironmentShellState, EnvironmentShellStatus } from "./shell.ts";
+import { getThreadShellSingleReplacement, linkThreadShellReplacement } from "./shellReducer.ts";
 import { pendingSubagentRequestsByThread, sameQuietThread } from "./threadShell.ts";
 
 /**
@@ -226,8 +227,63 @@ function showUrgentRows(
 function showHeldRows(
   held: ReadonlyMap<ThreadId, HeldRow>,
   live: OrchestrationV2ShellSnapshot | null,
+  previous?: {
+    readonly shown: OrchestrationV2ShellSnapshot | null;
+    readonly source: OrchestrationV2ShellSnapshot;
+  },
 ): ShellView {
   if (live === null) return { shown: live, held: null };
+  if (previous !== undefined && previous.shown !== null) {
+    const diff = getThreadShellSingleReplacement(previous.source.threads, live.threads);
+    if (diff !== undefined && diff.prevRow.id === diff.nextRow.id) {
+      let hasOmitted = false;
+      for (const entry of held.values()) {
+        if (entry.shown === null) {
+          hasOmitted = true;
+          break;
+        }
+      }
+      const hold = held.get(diff.nextRow.id);
+      if (
+        hold === undefined &&
+        (!hasOmitted ||
+          (diff.prevRow.lineage === diff.nextRow.lineage &&
+            diff.prevRow.pendingRuntimeRequest === diff.nextRow.pendingRuntimeRequest &&
+            diff.prevRow.status === diff.nextRow.status &&
+            diff.prevRow.activityRunStatus === diff.nextRow.activityRunStatus))
+      ) {
+        const shownIndex = hasOmitted ? previous.shown.threads.indexOf(diff.prevRow) : diff.index;
+        if (shownIndex !== -1 && previous.shown.threads[shownIndex] === diff.prevRow) {
+          const rows = previous.shown.threads.slice();
+          rows[shownIndex] = diff.nextRow;
+          linkThreadShellReplacement(
+            previous.shown.threads,
+            rows,
+            shownIndex,
+            diff.prevRow,
+            diff.nextRow,
+          );
+          return {
+            shown: { ...live, threads: rows },
+            held: { threads: held, source: live },
+          };
+        }
+      } else if (
+        hold !== undefined &&
+        (hold.live === diff.nextRow || sameData(hold.live, diff.nextRow))
+      ) {
+        const threads = new Map(held);
+        threads.set(
+          diff.nextRow.id,
+          hold.live === diff.nextRow ? hold : { shown: hold.shown, live: diff.nextRow },
+        );
+        return {
+          shown: { ...live, threads: previous.shown.threads },
+          held: { threads, source: live },
+        };
+      }
+    }
+  }
   const threads = new Map<ThreadId, HeldRow>();
   const rows: Array<ThreadShell> = [];
   let rolledUp: ReadonlyMap<ThreadId, unknown> | undefined;
@@ -347,7 +403,10 @@ export function stepSteadyShells(
           ? undefined
           : current.held.source === input.snapshot
             ? { shown: current.shown, held: current.held }
-            : showHeldRows(current.held.threads, input.snapshot);
+            : showHeldRows(current.held.threads, input.snapshot, {
+                shown: current.shown,
+                source: current.held.source,
+              });
       next = show(input, { mode, caughtUp, unconfirmed, rowActions }, view);
       // Held rows show with the next update, such as the one after a resume.
       waitingRows ||= mode === "waiting" && next.held !== null;

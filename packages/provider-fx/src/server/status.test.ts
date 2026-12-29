@@ -18,7 +18,8 @@ import { FxSettings } from "../settings.ts";
 import { checkFxProviderStatus, readFxDefaultChoice } from "./status.ts";
 
 const encoder = new TextEncoder();
-const settings = Schema.decodeSync(FxSettings)({ enabled: true });
+const decodeFxSettings = Schema.decodeSync(FxSettings);
+const settings = decodeFxSettings({ enabled: true });
 
 /** Holds stdout and the exit back until `answered` completes, like a CLI slow to answer. */
 function processHandle(stdout: string, code: number, answered: Effect.Effect<void> = Effect.void) {
@@ -169,12 +170,12 @@ describe("checkFxProviderStatus", () => {
         },
         ["local"],
       );
-      // Never `fx acp`, which saves a session; signed-out backends list nothing.
+      // Never `fx acp`, which saves a session; signed-out backends list nothing, and the
+      // default backend (codex) reuses the initial `fx status --json` instead of re-spawning it.
       assert.deepEqual(invoked.map(({ backend, args }) => `${backend ?? ""} ${args}`).toSorted(), [
         " --version",
         " status --json",
         "codex models --json",
-        "codex status --json",
         "gateway models --json",
         "gateway status --json",
         "grok status --json",
@@ -290,6 +291,80 @@ describe("checkFxProviderStatus", () => {
       assert.equal(unknown.draft.status, "warning");
       assert.equal(unknown.draft.auth.status, "unknown");
     }),
+  );
+
+  it.effect(
+    "caches fx --version across warm refreshes and caps backend probe concurrency at 4",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-fx-cache-" });
+        const fakeFx = path.join(dir, "fx.exe");
+        yield* fileSystem.writeFileString(fakeFx, "fake-fx");
+        const profile = path.join(dir, ".fx");
+        yield* fileSystem.makeDirectory(profile);
+        yield* fileSystem.writeFileString(
+          path.join(profile, "settings.json"),
+          JSON.stringify({
+            providers: {
+              custom1: { protocol: "x" },
+              custom2: { protocol: "x" },
+              custom3: { protocol: "x" },
+              custom4: { protocol: "x" },
+            },
+          }),
+        );
+
+        let versionSpawns = 0;
+        let statusSpawns = 0;
+        let activeBackendProbes = 0;
+        let peakBackendProbes = 0;
+        const spawner = ChildProcessSpawner.make((command) => {
+          const standard = ChildProcess.isStandardCommand(command) ? command : undefined;
+          const args = standard?.args.join(" ") ?? "";
+          const backendValue = standard?.options.env?.FX_PROVIDER;
+          const backend =
+            typeof backendValue === "string" || backendValue === undefined
+              ? backendValue
+              : Redacted.value(backendValue);
+          if (args === "--version") {
+            versionSpawns += 1;
+            return Effect.succeed(processHandle("fx 0.0.15\n", 0));
+          }
+          if (args === "status --json") {
+            statusSpawns += 1;
+            if (backend === undefined) {
+              return Effect.succeed(processHandle(status("fx login"), 0));
+            }
+            return Effect.gen(function* () {
+              activeBackendProbes += 1;
+              peakBackendProbes = Math.max(peakBackendProbes, activeBackendProbes);
+              yield* Effect.yieldNow;
+              activeBackendProbes -= 1;
+              return processHandle(status("missing"), 0);
+            });
+          }
+          if (args === "models --json") {
+            return Effect.succeed(processHandle(GATEWAY_MODELS, 0));
+          }
+          return Effect.succeed(processHandle("", 1));
+        });
+
+        const fxSettings = decodeFxSettings({ enabled: true, binaryPath: fakeFx });
+        const first = yield* checkFxProviderStatus(fxSettings, { HOME: dir }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const second = yield* checkFxProviderStatus(fxSettings, { HOME: dir }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        assert.equal(first.status, "ready");
+        assert.equal(second.status, "ready");
+        // 2 refreshes -> 1 --version spawn (0 warm spawns); default gateway status reused each time (7 backends -> 1 + 6 = 7 status calls per refresh = 14 total, not 16).
+        assert.equal(versionSpawns, 1);
+        assert.equal(statusSpawns, 14);
+        assert.isAtMost(peakBackendProbes, 4);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
 

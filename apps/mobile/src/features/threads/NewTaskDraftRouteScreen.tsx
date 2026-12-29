@@ -1,38 +1,21 @@
-import * as Dialog from "../../components/ui/Dialog";
-import { errorDisplayMessage } from "@cheche/client-runtime/errors";
 import {
-  CommonActions,
   useRoute,
   usePreventRemove,
   usePreventRemoveContext,
   type StaticScreenProps,
 } from "@react-navigation/native";
-import { msg, T, useGT } from "gt-react-native";
+import { T, useGT } from "gt-react-native";
 import { useEffect, useState } from "react";
 import { View } from "react-native";
 import { useAtomValue } from "@effect/atom-react";
-import {
-  isAtomCommandInterrupted,
-  runAtomCommand,
-  squashAtomCommandFailure,
-} from "@cheche/client-runtime/state/runtime";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { AppText as Text } from "../../components/ui/AppText";
-import { m } from "../../i18n/messages";
 import { useProjects } from "../../state/entities";
-import { appAtomRegistry } from "../../state/atom-registry";
-import { rootNavigationRef } from "../../lib/rootNavigation";
-import { threadSelectionDeferral } from "../layout/deferred-navigation";
 import { useWorkspaceState } from "../../state/workspace";
-import { vcsEnvironment } from "../../state/vcs";
-import { checkoutNewTaskBranch } from "./checkout-new-task-branch";
 import { resolveNewTaskBranchWorktreePath } from "./new-task-context-presentation";
-import {
-  type BranchCheckoutResult,
-  branchCheckoutRequestKey,
-  makeNewTaskBranchCheckouts,
-} from "./new-task-branch-checkout";
-import { liveNewTaskFlowKeys, newTaskFlowKey } from "./new-task-flow-state";
+import { type BranchCheckoutResult, branchCheckoutRequestKey } from "./new-task-branch-checkout";
+import { newTaskBranchCheckouts } from "./new-task-branch-checkout-runtime";
+import { newTaskFlowKey } from "./new-task-flow-state";
 import { AppBar } from "../../components/ui/AppBar";
 import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorkspaceNavigation";
 
@@ -41,51 +24,6 @@ import { NewTaskDraftScreen } from "./NewTaskDraftScreen";
 
 import type { NewTaskDraftRouteParams } from "./thread-route-state";
 export type { NewTaskDraftRouteParams } from "./thread-route-state";
-
-const branchCheckouts = makeNewTaskBranchCheckouts({
-  run: (request) =>
-    checkoutNewTaskBranch({
-      branch: {
-        name: request.branch,
-        current: false,
-        isDefault: false,
-        worktreePath: request.worktreePath,
-      },
-      project:
-        request.environmentId !== null && request.workspaceRoot !== null
-          ? { environmentId: request.environmentId, workspaceRoot: request.workspaceRoot }
-          : null,
-      workspaceMode: "local",
-      readRefs: (input) =>
-        runAtomCommand(appAtomRegistry, vcsEnvironment.readRefs, input, {
-          reportFailure: false,
-        }),
-      switchRef: (input) =>
-        runAtomCommand(appAtomRegistry, vcsEnvironment.switchRef, input, {
-          reportFailure: false,
-        }),
-    }),
-  holdNavigation: threadSelectionDeferral.waitFor,
-  onFailure: (request, result) => {
-    if (!isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      Dialog.alert(
-        m(msg("Could not switch branch")),
-        errorDisplayMessage(error, m) ?? m(msg("The branch could not be checked out.")),
-      );
-    }
-    rootNavigationRef.dispatch({
-      ...CommonActions.goBack(),
-      source: request.routeKey,
-      target: rootNavigationRef.getRootState()?.key,
-    });
-  },
-});
-
-/** Abandons the branch checkouts of draft routes that left the stack. */
-export function pruneNewTaskBranchCheckouts(state: Parameters<typeof liveNewTaskFlowKeys>[0]) {
-  branchCheckouts.prune(liveNewTaskFlowKeys(state));
-}
 
 const idleBranchCheckoutAtom = Atom.make(AsyncResult.initial<BranchCheckoutResult, never>()).pipe(
   Atom.withLabel("mobile:new-task-branch-checkout:idle"),
@@ -156,7 +94,7 @@ export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraf
         })
       : null;
   const checkout = useAtomValue(
-    checkoutKey === null ? idleBranchCheckoutAtom : branchCheckouts.atom(checkoutKey),
+    checkoutKey === null ? idleBranchCheckoutAtom : newTaskBranchCheckouts.atom(checkoutKey),
   );
   const result = AsyncResult.isSuccess(checkout) ? checkout.value : null;
   // The native-stack guard covers iOS swipe dismissal as well as back actions.
@@ -170,7 +108,7 @@ export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraf
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- releases the branch checkout to its route once native-stack has committed the prevent-remove state
   useEffect(() => {
     if (checkoutKey === null || checkoutPending || removalBlocked) return;
-    branchCheckouts.release(checkoutKey);
+    newTaskBranchCheckouts.release(checkoutKey);
   }, [checkoutKey, checkoutPending, removalBlocked]);
 
   const prepared =

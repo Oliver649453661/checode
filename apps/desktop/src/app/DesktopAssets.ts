@@ -123,8 +123,8 @@ const resolveIconPath = Effect.fn("desktop.assets.resolveIconPath")(function* (
 const isAsarInternalPath = (filePath: string): boolean =>
   /[\\/]app\.asar(?:[\\/]|$)/i.test(filePath) && !/app\.asar\.unpacked/i.test(filePath);
 
-const sameBytes = (left: Uint8Array, right: Uint8Array): boolean =>
-  left.length === right.length && left.every((byte, index) => byte === right[index]);
+const trayIconStamp = (appVersion: string, byteSize: number, sourcePath: string): string =>
+  `${appVersion}\n${byteSize}\n${sourcePath}`;
 
 /** @public */
 export const make = Effect.gen(function* () {
@@ -150,12 +150,32 @@ export const make = Effect.gen(function* () {
         return ico;
       }
       const extractedPath = environment.path.join(environment.stateDir, "tray-icon.ico");
-      const iconBytes = yield* fileSystem.readFile(ico.value);
-      const existing = yield* fileSystem.readFile(extractedPath).pipe(Effect.option);
-      if (Option.isNone(existing) || !sameBytes(existing.value, iconBytes)) {
-        yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
-        yield* fileSystem.writeFile(extractedPath, iconBytes);
+      const stampPath = `${extractedPath}.meta`;
+      const [sourceStat, extractedStat, existingStamp] = yield* Effect.all(
+        [
+          fileSystem.stat(ico.value),
+          fileSystem.stat(extractedPath).pipe(Effect.option),
+          fileSystem.readFileString(stampPath).pipe(Effect.option),
+        ],
+        { concurrency: "unbounded" },
+      );
+      const sourceSize = Number(sourceStat.size);
+      const expectedStamp = trayIconStamp(environment.appVersion, sourceSize, ico.value);
+      if (
+        Option.isSome(extractedStat) &&
+        Number(extractedStat.value.size) === sourceSize &&
+        Option.isSome(existingStamp) &&
+        existingStamp.value.trim() === expectedStamp
+      ) {
+        return Option.some(extractedPath);
       }
+      const iconBytes = yield* fileSystem.readFile(ico.value);
+      yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+      yield* fileSystem.writeFile(extractedPath, iconBytes);
+      yield* fileSystem.writeFileString(
+        stampPath,
+        trayIconStamp(environment.appVersion, iconBytes.byteLength, ico.value),
+      );
       return Option.some(extractedPath);
     }).pipe(
       Effect.catch((error) =>

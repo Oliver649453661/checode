@@ -6,21 +6,16 @@ import {
   preloadThreadPullRequestsPanel,
 } from "./chat/rightPanelSurfacePreload";
 import { m, type MessageResolver } from "../i18n/messages";
-import { scopeThreadRef } from "@cheche/client-runtime/environment";
+import { scopeProjectRef, scopeThreadRef } from "@cheche/client-runtime/environment";
 import {
   threadRuntimeIsActive,
   type EnvironmentThreadShell,
 } from "@cheche/client-runtime/state/shell";
-import {
-  useProjects,
-  useQuietThreadShell,
-  useServerConfigs,
-  useThreadShells,
-} from "~/state/entities";
-import {
-  threadPullRequestKeysEqual,
-  visibleThreadPullRequests,
-} from "@cheche/client-runtime/thread-pull-requests";
+import { useProject, useQuietThreadShell } from "~/state/entities";
+import { useAtomValue } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
+import type { ServerConfig } from "@cheche/contracts";
+import { serverEnvironment } from "~/state/server";
 import type {
   ContextMenuItem,
   EnvironmentId,
@@ -111,11 +106,7 @@ import { faviconUrlForOrigin } from "@cheche/shared/favicon";
 import { useTheme } from "~/hooks/useTheme";
 import { useDeviceState } from "~/state/device";
 import type { PreviewPanelInlineSize } from "~/hooks/usePreviewPanelInlineSize";
-import {
-  pullRequestEnvironment,
-  pullRequestObservationReference,
-  useSharedPullRequestSummary,
-} from "~/state/pullRequests";
+import { useSharedPullRequestSummary } from "~/state/pullRequests";
 import { useEnvironmentQuery } from "~/state/query";
 import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
 
@@ -855,29 +846,7 @@ function SideChatTabIcon(props: { environmentId: EnvironmentId | null; threadId:
   );
 }
 
-function resolvePullRequestTabLink(
-  threads: readonly Pick<EnvironmentThreadShell, "environmentId" | "pullRequests">[],
-  environmentId: EnvironmentId | null,
-  host: string | null,
-  reference: { repository: string; number: number },
-) {
-  if (environmentId === null || host === null) return undefined;
-  // Keys are cached per object, so one target normalizes once instead of once per link.
-  const target = { host, repository: reference.repository, number: reference.number };
-  let newest: EnvironmentThreadShell["pullRequests"][number] | undefined;
-  for (const thread of threads) {
-    if (thread.environmentId !== environmentId) continue;
-    for (const link of visibleThreadPullRequests(thread.pullRequests)) {
-      if (!threadPullRequestKeysEqual(link, target)) continue;
-      if (
-        newest === undefined ||
-        (link.snapshot?.syncedAt ?? "") > (newest.snapshot?.syncedAt ?? "")
-      )
-        newest = link;
-    }
-  }
-  return newest;
-}
+const EMPTY_SERVER_CONFIG_ATOM = Atom.make<ServerConfig | null>(null);
 
 /** The issue's own state mark, from the detail its panel already reads; a plain dot until then. */
 function IssueSurfaceIcon({
@@ -925,16 +894,17 @@ function PullRequestSurfaceIcon({
 }) {
   const resolvedEnvironmentId =
     (surface.environmentId as EnvironmentId | undefined) ?? environmentId;
-  const projects = useProjects();
-  const threads = useThreadShells();
-  const project = projects.find(
-    (entry) => entry.environmentId === resolvedEnvironmentId && entry.id === surface.projectId,
-  );
-  const configs = useServerConfigs();
-  const capabilities =
+  const project = useProject(
     resolvedEnvironmentId === null
-      ? undefined
-      : configs.get(resolvedEnvironmentId)?.environment.capabilities;
+      ? null
+      : scopeProjectRef(resolvedEnvironmentId, surface.projectId as ProjectId),
+  );
+  const serverConfig = useAtomValue(
+    resolvedEnvironmentId === null
+      ? EMPTY_SERVER_CONFIG_ATOM
+      : serverEnvironment.configValueAtom(resolvedEnvironmentId),
+  );
+  const capabilities = serverConfig?.environment.capabilities;
   const reference = resolvePullRequestReferenceHost(
     {
       projectId: surface.projectId as ProjectId,
@@ -943,24 +913,6 @@ function PullRequestSurfaceIcon({
       number: surface.number,
     },
     capabilities === undefined ? undefined : project?.repositoryIdentity,
-  );
-  const observationReference = pullRequestObservationReference(
-    reference,
-    project?.repositoryIdentity,
-  );
-  const linkedSnapshot = resolvePullRequestTabLink(
-    threads,
-    resolvedEnvironmentId,
-    observationReference.host ?? null,
-    observationReference,
-  )?.snapshot;
-  useEnvironmentQuery(
-    resolvedEnvironmentId === null || capabilities === undefined || linkedSnapshot != null
-      ? null
-      : pullRequestEnvironment.detail({
-          environmentId: resolvedEnvironmentId,
-          input: { ...reference, allowStale: false },
-        }),
   );
   const summary = useSharedPullRequestSummary(
     resolvedEnvironmentId,

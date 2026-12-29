@@ -301,4 +301,31 @@ describe("makeCliTerminalAuthController", () => {
       assert.strictEqual(afterAuthCount, 1);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
+
+  it.effect("does not deadlock logout when the CLI prints >256 KB to stdout and stderr", () =>
+    Effect.gen(function* () {
+      const pty = makeMockPty();
+      let afterAuthCount = 0;
+      const controller = yield* makeCliTerminalAuthController({
+        instanceId,
+        displayName: "VerboseCli",
+        credentialBinding: { owner: "provider", key: "verbose:logout" },
+        methods: [{ id: "login", name: "Sign in", args: ["login"] }],
+        logoutArgs: [
+          "-e",
+          'process.stdout.write("x".repeat(300 * 1024)); process.stderr.write("y".repeat(300 * 1024));',
+        ],
+        resolveBinary: () => process.execPath,
+        cwd: ".",
+        environment: () => ({}),
+        onAfterAuth: Effect.sync(() => {
+          afterAuthCount += 1;
+        }),
+      }).pipe(Effect.provide(pty.layer));
+
+      const state = yield* controller!.logout(Effect.void);
+      assert.strictEqual(state.phase, "idle");
+      assert.strictEqual(afterAuthCount, 1);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
 });

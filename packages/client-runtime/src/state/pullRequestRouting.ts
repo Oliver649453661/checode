@@ -84,10 +84,28 @@ interface RoutedRead {
   reference: PullRequestRef;
   targets: Set<EnvironmentId>;
 }
+const MAX_ROUTED_READS = 256;
 const routedReads = new WeakMap<
   EnvironmentRegistry.EnvironmentRegistry["Service"],
   Map<string, RoutedRead>
 >();
+
+function pruneRemovedRoutedReads(
+  used: Map<string, RoutedRead> | undefined,
+  activeEntries: ReadonlyMap<EnvironmentId, unknown>,
+): void {
+  if (used === undefined || used.size === 0) return;
+  for (const [key, entry] of used) {
+    if (!activeEntries.has(entry.origin)) {
+      used.delete(key);
+      continue;
+    }
+    for (const target of entry.targets) {
+      if (!activeEntries.has(target)) entry.targets.delete(target);
+    }
+    if (entry.targets.size === 0) used.delete(key);
+  }
+}
 const isUnregistered = Schema.is(EnvironmentRegistry.EnvironmentNotRegisteredError);
 const encodeKey = Schema.encodeSync(
   Schema.fromJsonString(Schema.Array(Schema.NullOr(Schema.String))),
@@ -283,6 +301,9 @@ export function createPullRequestRouter(options?: PullRequestRouterOptions) {
       const origin = yield* EnvironmentSupervisor.EnvironmentSupervisor;
       const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
       const used = routedReads.get(registry);
+      if (used !== undefined && used.size > 0) {
+        pruneRemovedRoutedReads(used, yield* SubscriptionRef.get(registry.entries));
+      }
       const targets = new Map<EnvironmentId, PullRequestRef>();
       for (const entry of used?.values() ?? []) {
         if (entry.origin !== origin.target.environmentId) continue;
@@ -312,6 +333,7 @@ export function createPullRequestRouter(options?: PullRequestRouterOptions) {
     const sourceEntry = entries.get(origin.target.environmentId);
     const used = routedReads.get(registry) ?? new Map<string, RoutedRead>();
     routedReads.set(registry, used);
+    pruneRemovedRoutedReads(used, entries);
     const refKey = encodeKey([
       origin.target.environmentId,
       ref.projectId,
@@ -430,11 +452,13 @@ export function createPullRequestRouter(options?: PullRequestRouterOptions) {
               targets: new Set<EnvironmentId>(),
             };
             entry.targets.add(id);
-            if (used.size >= 256 && !used.has(refKey)) {
-              const oldest = used.keys().next().value;
-              if (oldest !== undefined) used.delete(oldest);
-            }
+            used.delete(refKey);
             used.set(refKey, entry);
+            while (used.size > MAX_ROUTED_READS) {
+              const oldest = used.keys().next().value;
+              if (oldest === undefined) break;
+              used.delete(oldest);
+            }
           }),
         ),
         Effect.mapError((error) =>

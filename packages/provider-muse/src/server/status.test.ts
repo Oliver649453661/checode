@@ -4,6 +4,7 @@ import { MuseSettings } from "../settings.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { vi } from "vite-plus/test";
 
 import { writeFakeCli } from "@cheche/provider-testing/fakeCli";
@@ -105,5 +106,32 @@ it.layer(NodeServices.layer)("Muse status", (it) => {
       expect(host.connection.command).not.toHaveBeenCalled();
       expect(host.close).toHaveBeenCalledOnce();
     }),
+  );
+
+  it.effect("caches muse --version on warm refreshes with zero extra version spawns", () =>
+    Effect.gen(function* () {
+      const binaryPath = yield* fakeCli();
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      let versionSpawns = 0;
+      const countingSpawner = ChildProcessSpawner.make((command) => {
+        versionSpawns += 1;
+        return delegate.spawn(command);
+      });
+      const first = yield* checkMuseProviderStatus(
+        settings({ enabled: true, binaryPath }),
+        undefined,
+        undefined,
+        async () => makeHost(metaCatalog),
+      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, countingSpawner));
+      const second = yield* checkMuseProviderStatus(
+        settings({ enabled: true, binaryPath }),
+        undefined,
+        undefined,
+        async () => makeHost(metaCatalog),
+      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, countingSpawner));
+      expect(first.version).toBe("1.0.3-R2198.1");
+      expect(second.version).toBe("1.0.3-R2198.1");
+      expect(versionSpawns).toBe(1);
+    }).pipe(Effect.scoped),
   );
 });

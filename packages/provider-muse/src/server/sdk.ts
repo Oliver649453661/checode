@@ -10,11 +10,14 @@ import {
   type SpawnedMspConnection,
 } from "@muse-code/sdk";
 import type { RuntimeMode } from "@cheche/contracts";
+import { terminateProcessTree } from "@cheche/provider-core/server/processGroup";
 import { envTrampoline, supportsEnvChdir } from "@cheche/shared/envTrampoline";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { SpawnExecutableResolution } from "@cheche/shared/shell";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 export class MuseSdkError extends Schema.TaggedError<MuseSdkError>()("MuseSdkError", {
   operation: Schema.String,
@@ -165,6 +168,8 @@ export function museInitializeParams(readOnly = false) {
   };
 }
 
+const MUSE_CLOSE_BACKSTOP_MS = 15_000;
+
 /** Owns cleanup before the handshake, even if initialize never replies. */
 export async function createMuseSdkHost(
   options: MuseSdkHostOptions,
@@ -183,7 +188,16 @@ export async function createMuseSdkHost(
   let closePromise: Promise<void> | undefined;
   const close = () => {
     options.signal?.removeEventListener("abort", onAbort);
-    return (closePromise ??= handshake.close().then(() => undefined));
+    return (closePromise ??= (() => {
+      let backstop: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<void>((resolve) => {
+        backstop = setTimeout(resolve, MUSE_CLOSE_BACKSTOP_MS);
+        backstop.unref();
+      });
+      return Promise.race([handshake.close().then(() => undefined), timeout]).finally(() => {
+        if (backstop !== undefined) clearTimeout(backstop);
+      });
+    })());
   };
   let rejectStartup: (reason: unknown) => void = () => {};
   const onAbort = () => {
@@ -241,6 +255,8 @@ export const createMuseSdkHostEffect = Effect.fn("createMuseSdkHostEffect")(func
     throughEnv === undefined
       ? { ...options, launch: native }
       : { ...withoutCwd, launch: throughEnv };
+  const spawnerOpt = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
+  const platform = yield* HostProcess.Platform;
   let startup: Promise<MuseSdkHost> | undefined;
   return yield* Effect.tryPromise({
     try: (signal) => {
@@ -250,11 +266,23 @@ export const createMuseSdkHostEffect = Effect.fn("createMuseSdkHostEffect")(func
     catch: (cause) => new MuseSdkError({ operation: "start", cause }),
   }).pipe(
     Effect.onInterrupt(() =>
-      Effect.promise(async () => {
-        await startup?.then(
-          (host) => host.close(),
-          () => {},
+      Effect.gen(function* () {
+        const host = yield* Effect.promise(
+          () =>
+            startup?.then(
+              (resolved) => resolved,
+              () => undefined,
+            ) ?? Promise.resolve(undefined),
         );
+        if (host === undefined) return;
+        yield* Effect.promise(() => host.close()).pipe(Effect.ignore);
+        const maybePid = (host as { readonly pid?: number }).pid;
+        if (Option.isSome(spawnerOpt) && typeof maybePid === "number") {
+          yield* terminateProcessTree({ pid: maybePid, platform, grace: 0 }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawnerOpt.value),
+            Effect.ignore,
+          );
+        }
       }),
     ),
   );

@@ -90,6 +90,10 @@ class FakePtyProcess implements PtyAdapter.PtyProcess {
   private readonly dataListeners = new Set<(data: string) => void>();
   private readonly exitListeners = new Set<(event: PtyAdapter.PtyExitEvent) => void>();
   killed = false;
+  paused = false;
+  pauseCount = 0;
+  resumeCount = 0;
+  onResume: (() => void) | undefined;
   exitOnSubscribe: PtyAdapter.PtyExitEvent | undefined;
   onKill: ((signal?: string) => void) | undefined;
 
@@ -115,6 +119,16 @@ class FakePtyProcess implements PtyAdapter.PtyProcess {
     this.killed = true;
     this.killSignals.push(signal);
     this.onKill?.(signal);
+  }
+
+  pause(): void {
+    this.paused = true;
+    this.pauseCount += 1;
+  }
+  resume(): void {
+    this.paused = false;
+    this.resumeCount += 1;
+    this.onResume?.();
   }
 
   onData(callback: (data: string) => void): () => void {
@@ -3016,6 +3030,91 @@ it.layer(
         expect(caughtUp.incremental).toBe(true);
         expect(caughtUp.history).toBe("");
         expect(caughtUp.sequence).toBe(missed.sequence);
+      }),
+  );
+
+  it.effect(
+    "applies PTY ingress backpressure across a 24 MiB burst without losing output or exit",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager(50);
+        const input = openInput({ threadId: "thread-backpressure" });
+        yield* manager.open(input);
+        const proc = ptyAdapter.processes[0]!;
+
+        const chunkSize = 64 * 1024;
+        const totalChunks = 384; // 24 MiB
+        const totalChars = chunkSize * totalChunks;
+        const chunkPayload = "A".repeat(chunkSize);
+        let emittedChars = 0;
+        let receivedChars = 0;
+        let peakQueuedChars = 0;
+        let exitedCode: number | null = null;
+        let exitedAfterAllOutput = false;
+        const exited = yield* Deferred.make<void>();
+        let chunksSent = 0;
+
+        const pump = () => {
+          while (!proc.paused && chunksSent < totalChunks) {
+            chunksSent += 1;
+            emittedChars += chunkSize;
+            proc.emitData(chunkPayload);
+            peakQueuedChars = Math.max(peakQueuedChars, emittedChars - receivedChars);
+          }
+          if (!proc.paused && chunksSent === totalChunks) {
+            chunksSent += 1;
+            proc.emitExit({ exitCode: 0, signal: null });
+          }
+        };
+        proc.onResume = pump;
+
+        const unsubscribe = yield* manager.subscribe((event) =>
+          Effect.gen(function* () {
+            if (event.threadId !== input.threadId) return;
+            if (event.type === "output") {
+              // Yield asynchronously so drainProcessEvents simulates real downstream delivery speed.
+              yield* Effect.yieldNow;
+              receivedChars += event.data.length;
+            } else if (event.type === "exited") {
+              exitedCode = event.exitCode;
+              exitedAfterAllOutput = receivedChars === totalChars;
+              Deferred.doneUnsafe(exited, Exit.void);
+            }
+          }),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+
+        pump();
+        yield* Deferred.await(exited);
+
+        expect(proc.pauseCount).toBeGreaterThan(0);
+        expect(proc.resumeCount).toBeGreaterThan(0);
+        expect(proc.paused).toBe(false);
+        expect(peakQueuedChars).toBeLessThanOrEqual(2 * 1024 * 1024 + chunkSize);
+        expect(receivedChars).toBe(totalChars);
+        expect(exitedCode).toBe(0);
+        expect(exitedAfterAllOutput).toBe(true);
+
+        // Clearing while paused must immediately resume PTY ingress and reset state.
+        const clearInput = openInput({ threadId: "thread-backpressure-clear" });
+        yield* manager.open(clearInput);
+        const proc2 = ptyAdapter.processes[1]!;
+        const clearGate = yield* Deferred.make<void>();
+        const unsubscribe2 = yield* manager.subscribe((event) =>
+          event.threadId === clearInput.threadId && event.type === "output"
+            ? Deferred.await(clearGate)
+            : Effect.void,
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(unsubscribe2));
+        for (let i = 0; i < 40; i += 1) {
+          proc2.emitData(chunkPayload);
+          if (proc2.paused) break;
+        }
+        expect(proc2.paused).toBe(true);
+        yield* manager.clear({ threadId: clearInput.threadId, terminalId: clearInput.terminalId });
+        yield* Deferred.succeed(clearGate, undefined);
+        expect(proc2.paused).toBe(false);
+        expect(proc2.resumeCount).toBeGreaterThanOrEqual(1);
       }),
   );
 });

@@ -162,12 +162,25 @@ const LATIN_FOLDS: Record<string, string> = {
 };
 const LATIN_FOLD_PATTERN = new RegExp(`[${Object.keys(LATIN_FOLDS).join("")}]`, "g");
 
+const NON_ASCII_PATTERN = /[^\u0000-\u007f]/;
+const LATIN_LETTER_WITH_MARKS_PATTERN = /\p{Script=Latin}\p{M}*/gu;
+
 /** Folds accented Latin letters to ASCII ("tìm" -> "tim"); other scripts pass through. */
 export function foldLatinDiacritics(text: string): string {
   return text
     .replace(LATIN_FOLD_PATTERN, (letter) => LATIN_FOLDS[letter] ?? letter)
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "");
+}
+
+/** Lowercases and folds Latin diacritics and final sigma for case/accent-insensitive search. */
+export function foldSearchText(text: string): string {
+  if (!NON_ASCII_PATTERN.test(text)) return text.toLowerCase();
+  return text
+    .toLowerCase()
+    .normalize("NFC")
+    .replace(LATIN_LETTER_WITH_MARKS_PATTERN, foldLatinDiacritics)
+    .replace(/ς/g, "σ");
 }
 
 export function newProjectFolderName(name: string): string {

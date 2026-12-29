@@ -140,6 +140,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
           }
         : stamped;
     };
+    let lastKnownVersion: string | null = null;
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(initialLive.config);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<KiroSettings>>({
       resolveMaintenance: () => Effect.succeed(MAINTENANCE),
@@ -152,12 +153,18 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
         usageAccess,
         Effect.suspend(() => {
           const live = resolveLiveKiro();
-          return readKiroAccountUsage(live.config, live.env);
+          return readKiroAccountUsage(live.config, live.env, lastKnownVersion);
         }),
       ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
       checkProvider: Effect.suspend(() => {
         const live = resolveLiveKiro();
-        return checkKiroProviderStatus(live.config, live.env);
+        return checkKiroProviderStatus(live.config, live.env).pipe(
+          Effect.tap((draft) =>
+            Effect.sync(() => {
+              if (draft.version !== null) lastKnownVersion = draft.version;
+            }),
+          ),
+        );
       }).pipe(
         Effect.map(stampIdentity),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

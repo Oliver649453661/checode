@@ -1112,7 +1112,34 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
         : DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS;
       // Title generation can run for minutes; leave at least one worker free for turn work.
       const claimLimits = concurrency > 1 ? { maxRunningTitleGenerations: concurrency - 1 } : {};
-      // Notifications wake promptly; availableAt persists retry timing, and liveness polling recovers missed wakeups.
+      // Liveness checks read deadlines. Only a notification or a due row warrants a write claim.
+      const waitForWork = Effect.gen(function* () {
+        while (true) {
+          const nextClaimableAt = yield* worker
+            .nextClaimableAt(claimLimits)
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning(
+                  "Failed to read the next orchestration effect deadline",
+                  cause,
+                ).pipe(Effect.as(Option.none<DateTime.Utc>())),
+              ),
+            );
+          const now = DateTime.toEpochMillis(yield* DateTime.now);
+          const untilDue = Option.isSome(nextClaimableAt)
+            ? DateTime.toEpochMillis(nextClaimableAt.value) - now
+            : Infinity;
+          const delay = Math.min(livenessPollIntervalMs, untilDue > 0 ? untilDue : 25);
+          const shouldClaim = yield* Effect.raceFirst(
+            worker.awaitWork.pipe(Effect.as(true)),
+            Effect.sleep(Duration.millis(delay)).pipe(
+              Effect.as(untilDue <= livenessPollIntervalMs),
+            ),
+          );
+          if (shouldClaim) return;
+        }
+      });
+
       const runWorker = Effect.gen(function* () {
         while (true) {
           const attempt = yield* worker.runOnce(claimLimits).pipe(
@@ -1138,28 +1165,7 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
             continue;
           }
 
-          const nextClaimableAt = yield* worker
-            .nextClaimableAt(claimLimits)
-            .pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning(
-                  "Failed to read the next orchestration effect deadline",
-                  cause,
-                ).pipe(Effect.as(Option.none<DateTime.Utc>())),
-              ),
-            );
-          const now = DateTime.toEpochMillis(yield* DateTime.now);
-          const sleepMs = Option.match(nextClaimableAt, {
-            onNone: () => livenessPollIntervalMs,
-            onSome: (availableAt) => {
-              const untilAvailable = DateTime.toEpochMillis(availableAt) - now;
-              return Math.min(livenessPollIntervalMs, untilAvailable > 0 ? untilAvailable : 25);
-            },
-          });
-          yield* Effect.raceFirst(
-            worker.awaitWork.pipe(Effect.as("notified" as const)),
-            Effect.sleep(Duration.millis(sleepMs)).pipe(Effect.as("scheduled" as const)),
-          );
+          yield* waitForWork;
         }
       });
 

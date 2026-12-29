@@ -31,9 +31,7 @@ import type * as EffectAcpProtocol from "effect-acp/protocol";
 import { resolveSpawnCommand } from "@cheche/shared/shell";
 import { AgentScope, AgentScopeThreadId, RAISE_OOM_SCORE_LINE } from "@cheche/shared/AgentScope";
 import * as HostProcess from "@cheche/shared/HostProcess";
-import { windowsSystem32Path } from "@cheche/shared/windowsSystem";
-
-import { signalProcessGroup } from "@cheche/provider-core/server/processGroup";
+import { terminateProcessTree } from "@cheche/provider-core/server/processGroup";
 import { appendAcpStderrTail, sanitizeAcpStderrExcerpt } from "./stderr.ts";
 import {
   collectSessionConfigOptionValues,
@@ -1042,51 +1040,24 @@ export function terminatePosixOwnedProcessTree(input: {
   }).pipe(withWallClock);
 }
 
-function windowsTaskkillResultIsSuccess(exitCode: number, _output?: string): boolean {
-  return exitCode === 0;
-}
-
 const terminateWindowsProcessTreeWithTaskkill = (
   pid: number,
+  hasExited?: () => boolean,
 ): Effect.Effect<void, AcpProcessGroupTerminationError, ChildProcessSpawner.ChildProcessSpawner> =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const taskkill = yield* spawner.spawn(
-        ChildProcess.make(windowsSystem32Path(yield* HostProcess.Environment, "taskkill.exe"), [
-          "/PID",
-          String(pid),
-          "/T",
-          "/F",
-        ]),
-      );
-      const outputFiber = yield* Stream.decodeText(taskkill.all).pipe(
-        Stream.mkString,
-        Effect.forkScoped,
-      );
-      const exitCode = Number(yield* taskkill.exitCode);
-      const output = yield* Fiber.join(outputFiber);
-      // A missing leader cannot prove that inherited descendants exited.
-      if (windowsTaskkillResultIsSuccess(exitCode, output)) return;
-      const trimmedOutput = output.trim();
-      return yield* new AcpProcessGroupTerminationError({
-        detail: `taskkill exited ${exitCode} for ACP process tree ${pid}`,
-        pid,
-        exitCode,
-        ...(trimmedOutput.length === 0
-          ? {}
-          : { cause: trimmedOutput.length > 500 ? trimmedOutput.slice(0, 500) : trimmedOutput }),
-      });
-    }),
-  ).pipe(
-    Effect.mapError((cause) =>
-      isAcpProcessGroupTerminationError(cause)
-        ? cause
-        : new AcpProcessGroupTerminationError({
-            cause,
-            detail: `Failed to run taskkill for ACP process tree ${pid}`,
-            pid,
-          }),
+  terminateProcessTree({
+    pid,
+    platform: "win32",
+    strict: true,
+    ...(hasExited === undefined ? {} : { hasExited }),
+  }).pipe(
+    Effect.mapError(
+      (error) =>
+        new AcpProcessGroupTerminationError({
+          detail: error.detail.replace("for process tree", "for ACP process tree"),
+          ...(error.pid === undefined ? {} : { pid: error.pid }),
+          ...(error.exitCode === undefined ? {} : { exitCode: error.exitCode }),
+          ...(error.cause === undefined ? {} : { cause: error.cause }),
+        }),
     ),
   );
 
@@ -1589,6 +1560,17 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       ),
     );
 
+  let childExited = false;
+  yield* child.exitCode.pipe(
+    Effect.tap(() =>
+      Effect.sync(() => {
+        childExited = true;
+      }),
+    ),
+    Effect.ignore,
+    Effect.forkIn(runtimeScope),
+  );
+
   // Detached children can keep stdout open, delaying protocol termination.
   if (scopeUnit !== undefined) {
     yield* agentScope.hold(scopeUnit, child.pid);
@@ -1648,27 +1630,10 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     }
   }
 
-  const signalOwnedProcessGroup = (signal: NodeJS.Signals) =>
-    Effect.try({
-      try: () => {
-        signalProcessGroup(Number(child.pid), signal);
-        return true;
-      },
-      catch: (cause) =>
-        new AcpProcessGroupTerminationError({
-          cause,
-          detail: `Failed to signal ACP process group ${child.pid} with ${signal}`,
-        }),
-    }).pipe(
-      Effect.catch((error) => {
-        const cause = error.cause as NodeJS.ErrnoException | undefined;
-        return cause?.code === "ESRCH" ? Effect.succeed(false) : Effect.fail(error);
-      }),
-    );
   const terminateWindowsProcessTree =
     options.windowsProcessTreeTerminator ??
     ((pid: number) =>
-      terminateWindowsProcessTreeWithTaskkill(pid).pipe(
+      terminateWindowsProcessTreeWithTaskkill(pid, () => childExited).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       ));
   const terminatePosixProcessTree = Effect.fn("AcpSessionRuntime.terminatePosixProcessTree")(
@@ -1725,13 +1690,22 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     if (options.ownDescendantProcessGroups === true) {
       return yield* terminatePosixProcessTree(options.processGroupTerminationGrace ?? "1 second");
     }
-    const groupExisted = yield* signalOwnedProcessGroup("SIGTERM");
-    if (!groupExisted) return;
-    const grace = options.processGroupTerminationGrace ?? "1 second";
-    if (grace !== 0) {
-      yield* Effect.sleep(grace);
-    }
-    yield* signalOwnedProcessGroup("SIGKILL");
+    yield* terminateProcessTree({
+      pid: Number(child.pid),
+      platform: options.processGroupPlatform,
+      grace: options.processGroupTerminationGrace ?? "1 second",
+      hasExited: () => childExited,
+      strict: true,
+    }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.mapError(
+        (error) =>
+          new AcpProcessGroupTerminationError({
+            detail: error.detail,
+            ...(error.cause === undefined ? {} : { cause: error.cause }),
+          }),
+      ),
+    );
   }).pipe(withWallClock);
   const terminateProcessGroup = yield* Effect.cached(
     Effect.uninterruptible(terminateOwnedProcessGroupImpl),
@@ -1739,14 +1713,28 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   if (options.ownDetachedProcessGroup === true) {
     const forceTerminateOwnedProcessGroup =
       hostPlatform === "win32"
-        ? terminateWindowsProcessTreeWithTaskkill(Number(child.pid)).pipe(
+        ? terminateWindowsProcessTreeWithTaskkill(Number(child.pid), () => childExited).pipe(
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           )
         : linuxCgroupLease !== undefined
           ? terminateLinuxCgroupLease(linuxCgroupLease)
           : options.ownDescendantProcessGroups === true
             ? terminatePosixProcessTree(0, hostPlatform)
-            : signalOwnedProcessGroup("SIGKILL").pipe(Effect.asVoid);
+            : terminateProcessTree({
+                pid: Number(child.pid),
+                platform: hostPlatform,
+                grace: 0,
+                hasExited: () => childExited,
+              }).pipe(
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                Effect.mapError(
+                  (cause) =>
+                    new AcpProcessGroupTerminationError({
+                      cause,
+                      detail: cause.detail,
+                    }),
+                ),
+              );
     yield* Scope.addFinalizer(
       runtimeScope,
       Effect.uninterruptible(forceTerminateOwnedProcessGroup).pipe(

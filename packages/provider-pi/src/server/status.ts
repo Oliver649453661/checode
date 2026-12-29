@@ -1,4 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Inspects Pi extension directories without expanding checkPiProviderStatus's Effect service requirements.
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+
 import { resolveProviderProbeTimeoutMs } from "@cheche/provider-core/server/snapshotProbe";
+import { probeCachedCliVersion } from "@cheche/provider-core/server/localBinaryProbe";
+import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import {
   ProviderDriverKind,
   type CustomModelSetting,
@@ -223,21 +230,140 @@ const discoverPiTextGenerationModelSlugs = Effect.fn(
   return new Set(models.map((model) => model.slug));
 }, Effect.scoped);
 
-const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function* (
+const MAX_PI_TEXTGEN_CACHE_ENTRIES = 64;
+
+interface PiTextGenCacheEntry {
+  readonly discoveredSlugsKey: string;
+  readonly textGenerationModelSlugs: ReadonlySet<string>;
+}
+
+const piTextGenCacheBySpawner = new WeakMap<
+  ChildProcessSpawner.ChildProcessSpawner["Service"],
+  Map<string, PiTextGenCacheEntry>
+>();
+
+function getPiTextGenCache(
+  spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
+): Map<string, PiTextGenCacheEntry> {
+  let cache = piTextGenCacheBySpawner.get(spawner);
+  if (cache === undefined) {
+    cache = new Map();
+    piTextGenCacheBySpawner.set(spawner, cache);
+  }
+  return cache;
+}
+
+function hasExplicitPiExtensionArg(launchArgs: ReadonlyArray<string>): boolean {
+  return launchArgs.some(
+    (arg) =>
+      arg === "--extension" ||
+      arg === "-e" ||
+      arg.startsWith("--extension=") ||
+      arg.startsWith("-e="),
+  );
+}
+
+function hasNoExtensionsArg(launchArgs: ReadonlyArray<string>): boolean {
+  return launchArgs.some((arg) => arg === "--no-extensions" || arg === "-ne");
+}
+
+function nonEmptySettingList(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "string") return value.trim().length > 0;
+  return typeof value === "object" && value !== null && Object.keys(value).length > 0;
+}
+
+function readEnvValue(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  if (platform !== "win32") return env[key];
+  const lower = key.toLowerCase();
+  for (const [entryKey, value] of Object.entries(env)) {
+    if (entryKey.toLowerCase() === lower) return value;
+  }
+  return undefined;
+}
+
+const decodePiSettingsJson = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+);
+
+const inspectPiExtensionState = Effect.fn("PiProviderStatus.inspectPiExtensionState")(function* (
+  launchArgs: ReadonlyArray<string>,
+  environment: NodeJS.ProcessEnv,
+  cwd?: string,
+) {
+  const explicit = hasExplicitPiExtensionArg(launchArgs);
+  if (!explicit && hasNoExtensionsArg(launchArgs)) {
+    return { hasExtensions: false, fingerprint: "disabled" } as const;
+  }
+  const platform = yield* HostProcess.Platform;
+  const home =
+    readEnvValue(environment, "HOME", platform)?.trim() ||
+    (platform === "win32"
+      ? readEnvValue(environment, "USERPROFILE", platform)?.trim()
+      : undefined) ||
+    (yield* HostProcess.HomeDirectory);
+  const rawAgentDir = readEnvValue(environment, "PI_CODING_AGENT_DIR", platform)?.trim();
+  const agentDir = rawAgentDir
+    ? expandHomePath(rawAgentDir, home)
+    : NodePath.join(home, ".pi", "agent");
+  const candidateRoots = [agentDir, ...(cwd ? [NodePath.join(cwd, ".pi")] : [])];
+
+  return yield* Effect.promise(async () => {
+    let hasExtensions = explicit;
+    const fingerprintParts: Array<string> = [explicit ? "explicit" : "scan", launchArgs.join("\0")];
+    for (const root of candidateRoots) {
+      const extDir = NodePath.join(root, "extensions");
+      try {
+        const stat = await NodeFSP.stat(extDir);
+        if (stat.isDirectory()) {
+          const entries = (await NodeFSP.readdir(extDir))
+            .filter((name) => !name.startsWith("."))
+            .toSorted();
+          if (entries.length > 0) hasExtensions = true;
+          fingerprintParts.push(`ext:${extDir}:${stat.mtimeMs}:${entries.join(",")}`);
+        }
+      } catch {
+        fingerprintParts.push(`ext:${extDir}:0`);
+      }
+
+      const settingsFile = NodePath.join(root, "settings.json");
+      try {
+        const stat = await NodeFSP.stat(settingsFile);
+        if (stat.isFile()) {
+          fingerprintParts.push(`cfg:${settingsFile}:${stat.size}:${stat.mtimeMs}`);
+          if (!hasExtensions && stat.size <= 1024 * 1024) {
+            const parsed = decodePiSettingsJson(await NodeFSP.readFile(settingsFile, "utf8"));
+            if (
+              Option.isSome(parsed) &&
+              (nonEmptySettingList(parsed.value.extensions) ||
+                nonEmptySettingList(parsed.value.packages))
+            ) {
+              hasExtensions = true;
+            }
+          }
+        }
+      } catch {
+        fingerprintParts.push(`cfg:${settingsFile}:0`);
+      }
+    }
+    return {
+      hasExtensions,
+      fingerprint: fingerprintParts.join("|"),
+    } as const;
+  });
+});
+
+const runTextGenerationModelProbe = (
   piSettings: PiSettings,
   environment: NodeJS.ProcessEnv,
   launchArgs: ReadonlyArray<string>,
   cwd?: string,
-) {
-  const timeoutMs = resolveProviderProbeTimeoutMs("pi", PI_RPC_DISCOVERY_TIMEOUT_MS, environment);
-  // This optional probe must finish before the normal discovery deadline so
-  // it cannot discard an otherwise usable catalog and authentication state.
-  const textGenerationModelSlugsFiber = yield* discoverPiTextGenerationModelSlugs(
-    piSettings,
-    environment,
-    launchArgs,
-    cwd,
-  ).pipe(
+) =>
+  discoverPiTextGenerationModelSlugs(piSettings, environment, launchArgs, cwd).pipe(
     // Pi exits before answering when launch args name a provider only an extension registers.
     Effect.catchIf(
       (error) =>
@@ -249,8 +375,30 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
       duration: PI_TEXT_GENERATION_DISCOVERY_TIMEOUT_MS,
       orElse: () => Effect.void,
     }),
-    Effect.forkScoped,
   );
+
+const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function* (
+  piSettings: PiSettings,
+  environment: NodeJS.ProcessEnv,
+  launchArgs: ReadonlyArray<string>,
+  cwd?: string,
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const timeoutMs = resolveProviderProbeTimeoutMs("pi", PI_RPC_DISCOVERY_TIMEOUT_MS, environment);
+  const extensionState = yield* inspectPiExtensionState(launchArgs, environment, cwd);
+  const textGenCache = getPiTextGenCache(spawner);
+  const textGenCacheKey = `${piSettings.binaryPath || "pi"}\0${extensionState.fingerprint}`;
+  const cachedTextGen = extensionState.hasExtensions
+    ? textGenCache.get(textGenCacheKey)
+    : undefined;
+
+  // Cold miss with extensions forks the optional probe in parallel so latency stays bounded.
+  const textGenerationModelSlugsFiber =
+    extensionState.hasExtensions && cachedTextGen === undefined
+      ? yield* runTextGenerationModelProbe(piSettings, environment, launchArgs, cwd).pipe(
+          Effect.forkScoped,
+        )
+      : undefined;
   const { stateData, modelsData, commandsData } = yield* readPiInventory(
     piSettings,
     environment,
@@ -272,7 +420,38 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
   );
   const discoveredModels = yield* Effect.fromResult(parseDiscoveredModels(modelsData, stateData));
   const { slashCommands, skills } = parsePiDiscoveredCommands(commandsData);
-  const textGenerationModelSlugs = yield* Fiber.join(textGenerationModelSlugsFiber);
+  const discoveredSlugsKey = discoveredModels
+    .map((model) => model.slug)
+    .toSorted()
+    .join("\0");
+
+  let textGenerationModelSlugs: ReadonlySet<string> | undefined;
+  if (!extensionState.hasExtensions) {
+    textGenerationModelSlugs = new Set(discoveredModels.map((model) => model.slug));
+  } else if (textGenerationModelSlugsFiber !== undefined) {
+    const joined = yield* Fiber.join(textGenerationModelSlugsFiber);
+    textGenerationModelSlugs = joined instanceof Set ? joined : undefined;
+  } else if (
+    cachedTextGen !== undefined &&
+    cachedTextGen.discoveredSlugsKey === discoveredSlugsKey
+  ) {
+    textGenerationModelSlugs = cachedTextGen.textGenerationModelSlugs;
+  } else {
+    const probed = yield* runTextGenerationModelProbe(piSettings, environment, launchArgs, cwd);
+    textGenerationModelSlugs = probed instanceof Set ? probed : undefined;
+  }
+
+  if (extensionState.hasExtensions && textGenerationModelSlugs !== undefined) {
+    textGenCache.delete(textGenCacheKey);
+    textGenCache.set(textGenCacheKey, {
+      discoveredSlugsKey,
+      textGenerationModelSlugs,
+    });
+    if (textGenCache.size > MAX_PI_TEXTGEN_CACHE_ENTRIES) {
+      const oldest = textGenCache.keys().next().value;
+      if (oldest !== undefined) textGenCache.delete(oldest);
+    }
+  }
   // Pi lists only models of providers it holds credentials for, including extension, virtual and
   // --api-key ones. Turns need only the provider's credentials, so uncatalogued model ids still run.
   const activeModel = recordField(stateData, "model");
@@ -338,17 +517,25 @@ export const runPiVersionCommand = Effect.fn("PiProviderStatus.runPiVersionComma
   cwd?: string,
 ) {
   const command = piSettings.binaryPath || "pi";
-  const spawnCommand = yield* resolveSpawnCommand(command, ["--version"], {
-    env: environment,
-  });
-  return yield* spawnAndCollect(
+  return yield* probeCachedCliVersion({
     command,
-    ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-      env: environment,
-      shell: spawnCommand.shell,
-      ...(cwd === undefined ? {} : { cwd }),
+    environment,
+    cacheNamespace: "pi:version",
+    shouldCache: (result) => result.code === 0 && parseCliVersionResult(result) !== null,
+    run: Effect.gen(function* () {
+      const spawnCommand = yield* resolveSpawnCommand(command, ["--version"], {
+        env: environment,
+      });
+      return yield* spawnAndCollect(
+        command,
+        ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+          env: environment,
+          shell: spawnCommand.shell,
+          ...(cwd === undefined ? {} : { cwd }),
+        }),
+      );
     }),
-  );
+  });
 });
 
 /**

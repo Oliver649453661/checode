@@ -16,6 +16,7 @@ import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.View
 import android.widget.OverScroller
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -56,6 +57,8 @@ internal class TerminalCanvasView(context: Context) : View(context) {
     const val FLAG_OVERLINE = 1 shl 6
     const val FLAG_UNDERLINE = 1 shl 7
     const val FLAG_SELECTED = 1 shl 8
+    private const val TEXT_STYLE_MASK =
+      FLAG_BOLD or FLAG_ITALIC or FLAG_UNDERLINE or FLAG_STRIKETHROUGH or FLAG_OVERLINE
 
     private const val MENU_COPY = 1
     private const val MENU_SELECT_ALL = 2
@@ -66,6 +69,9 @@ internal class TerminalCanvasView(context: Context) : View(context) {
   private val density = resources.displayMetrics.density
   private val scaledDensity = density * resources.configuration.fontScale
   private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+  private val textRunBuilder = StringBuilder(256)
+  private val styleCanBatch = BooleanArray(4)
+  private val styleLetterSpacing = FloatArray(4)
 
   private var typefaces = TerminalTypefaces("monospace")
   private val gestureDetector = GestureDetector(context, TerminalGestureListener())
@@ -195,30 +201,119 @@ internal class TerminalCanvasView(context: Context) : View(context) {
     for (row in 0 until currentFrame.rows) {
       val top = contentPadding + row * cellHeightPx
       val bottom = top + cellHeightPx
+      val rowOffset = row * currentFrame.cols
+
+      // Pass 1: merge adjacent equal-background cells into one fill rect per run.
+      paint.style = Paint.Style.FILL
+      var bgRunStart = -1
+      var bgRunColor = 0
       for (column in 0 until currentFrame.cols) {
-        val index = row * currentFrame.cols + column
-        val left = contentPadding + column * cellWidthPx
-        val right = left + cellWidthPx
+        val index = rowOffset + column
         val background = currentFrame.cellBackgrounds[index]
         val flags = currentFrame.cellFlags[index]
-        paint.style = Paint.Style.FILL
-        paint.color = if (flags and FLAG_SELECTED != 0) {
+        val selected = flags and FLAG_SELECTED != 0
+        val color = if (selected) {
           blend(currentFrame.cursorColor, background, 0.32f)
         } else {
           background
         }
-        if (paint.color != currentFrame.background || flags and FLAG_SELECTED != 0) {
-          canvas.drawRect(left, top, right + 0.5f, bottom + 0.5f, paint)
-        }
-
-        val text = currentFrame.cellText[index]
-        if (text.isNotEmpty() && flags and FLAG_INVISIBLE == 0) {
-          configureTextPaint(flags, currentFrame.cellForegrounds[index])
-          canvas.drawText(text, left, top + baselineOffsetPx, paint)
-          drawOverline(canvas, flags, left, top, right)
+        val shouldDraw = selected || color != currentFrame.background
+        if (shouldDraw) {
+          if (bgRunStart < 0) {
+            bgRunStart = column
+            bgRunColor = color
+          } else if (color != bgRunColor) {
+            paint.color = bgRunColor
+            canvas.drawRect(
+              contentPadding + bgRunStart * cellWidthPx,
+              top,
+              contentPadding + column * cellWidthPx + 0.5f,
+              bottom + 0.5f,
+              paint,
+            )
+            bgRunStart = column
+            bgRunColor = color
+          }
+        } else if (bgRunStart >= 0) {
+          paint.color = bgRunColor
+          canvas.drawRect(
+            contentPadding + bgRunStart * cellWidthPx,
+            top,
+            contentPadding + column * cellWidthPx + 0.5f,
+            bottom + 0.5f,
+            paint,
+          )
+          bgRunStart = -1
         }
       }
+      if (bgRunStart >= 0) {
+        paint.color = bgRunColor
+        canvas.drawRect(
+          contentPadding + bgRunStart * cellWidthPx,
+          top,
+          contentPadding + currentFrame.cols * cellWidthPx + 0.5f,
+          bottom + 0.5f,
+          paint,
+        )
+      }
+
+      // Pass 2: batch contiguous same-style plain ASCII cells into one drawText call per run;
+      // fall back per cell for wide, combining, or non-ASCII graphemes to preserve grid alignment.
+      val baselineY = top + baselineOffsetPx
+      textRunBuilder.setLength(0)
+      var runStartCol = 0
+      var runNextCol = 0
+      var runFg = 0
+      var runFlags = 0
+      var runLetterSpacing = 0f
+
+      fun flushTextRun() {
+        if (textRunBuilder.isEmpty()) return
+        val runLeft = contentPadding + runStartCol * cellWidthPx
+        val runRight = contentPadding + runNextCol * cellWidthPx
+        configureTextPaint(runFlags, runFg, runLetterSpacing)
+        canvas.drawText(textRunBuilder, 0, textRunBuilder.length, runLeft, baselineY, paint)
+        drawOverline(canvas, runFlags, runLeft, top, runRight)
+        textRunBuilder.setLength(0)
+      }
+
+      for (column in 0 until currentFrame.cols) {
+        val index = rowOffset + column
+        val flags = currentFrame.cellFlags[index]
+        val text = currentFrame.cellText[index]
+        if (text.isEmpty() || flags and FLAG_INVISIBLE != 0) {
+          flushTextRun()
+          continue
+        }
+        val fg = currentFrame.cellForegrounds[index]
+        val styleFlags = flags and TEXT_STYLE_MASK
+        val slot = (if (flags and FLAG_BOLD != 0) 1 else 0) or
+          (if (flags and FLAG_ITALIC != 0) 2 else 0)
+        if (styleCanBatch[slot] && text.length == 1 && text[0] in ' '..'~') {
+          if (textRunBuilder.isNotEmpty() &&
+            (fg != runFg || styleFlags != runFlags || column != runNextCol)
+          ) {
+            flushTextRun()
+          }
+          if (textRunBuilder.isEmpty()) {
+            runStartCol = column
+            runFg = fg
+            runFlags = styleFlags
+            runLetterSpacing = styleLetterSpacing[slot]
+          }
+          textRunBuilder.append(text[0])
+          runNextCol = column + 1
+        } else {
+          flushTextRun()
+          val left = contentPadding + column * cellWidthPx
+          configureTextPaint(flags, fg, 0f)
+          canvas.drawText(text, left, baselineY, paint)
+          drawOverline(canvas, flags, left, top, left + cellWidthPx)
+        }
+      }
+      flushTextRun()
     }
+    paint.letterSpacing = 0f
 
     if (currentFrame.cursorVisible && cursorOn &&
       currentFrame.cursorX in 0 until currentFrame.cols &&
@@ -266,16 +361,47 @@ internal class TerminalCanvasView(context: Context) : View(context) {
   private fun updateCellMetrics() {
     paint.textSize = fontSizeSp * scaledDensity
     paint.typeface = typefaces.regular
+    paint.letterSpacing = 0f
     cellWidthPx = ceil(paint.measureText("M").toDouble()).toFloat().coerceAtLeast(1f)
     val metrics = paint.fontMetrics
     val glyphHeight = metrics.descent - metrics.ascent
     cellHeightPx = ceil((glyphHeight * 1.12f).toDouble()).toFloat().coerceAtLeast(1f)
     baselineOffsetPx = (cellHeightPx - glyphHeight) / 2f - metrics.ascent
+
+    val faces = arrayOf(typefaces.regular, typefaces.bold, typefaces.italic, typefaces.boldItalic)
+    for (slot in faces.indices) {
+      paint.typeface = faces[slot]
+      paint.letterSpacing = 0f
+      val advance = paint.measureText("M")
+      val uniform = advance > 0f &&
+        abs(paint.measureText("i") - advance) < 0.01f &&
+        abs(paint.measureText(" ") - advance) < 0.01f &&
+        abs(paint.measureText("W") - advance) < 0.01f &&
+        abs(paint.measureText("0") - advance) < 0.01f
+      val spacing = if (uniform && paint.textSize > 0f) {
+        (cellWidthPx - advance) / paint.textSize
+      } else {
+        0f
+      }
+      if (uniform) {
+        paint.letterSpacing = spacing
+        val span10 = paint.measureText("MMMMMMMMMM")
+        val exact = abs(span10 - 10f * cellWidthPx) < 0.1f
+        styleCanBatch[slot] = exact
+        styleLetterSpacing[slot] = if (exact) spacing else 0f
+      } else {
+        styleCanBatch[slot] = false
+        styleLetterSpacing[slot] = 0f
+      }
+    }
+    paint.typeface = typefaces.regular
+    paint.letterSpacing = 0f
+
     onCellMetricsChanged?.invoke()
     invalidate()
   }
 
-  private fun configureTextPaint(flags: Int, color: Int) {
+  private fun configureTextPaint(flags: Int, color: Int, letterSpacing: Float = 0f) {
     val bold = flags and FLAG_BOLD != 0
     val italic = flags and FLAG_ITALIC != 0
     paint.typeface = when {
@@ -285,6 +411,7 @@ internal class TerminalCanvasView(context: Context) : View(context) {
       else -> typefaces.regular
     }
     paint.textSize = fontSizeSp * scaledDensity
+    paint.letterSpacing = letterSpacing
     paint.color = color
     paint.style = Paint.Style.FILL
     paint.isUnderlineText = flags and FLAG_UNDERLINE != 0

@@ -33,7 +33,7 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { signalProcessGroup } from "@cheche/provider-core/server/processGroup";
+import { terminateProcessTree } from "@cheche/provider-core/server/processGroup";
 import { isWindowsCommandNotFound } from "@cheche/provider-core/server/snapshotProbe";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
 import { collectStreamAsString } from "@cheche/provider-core/server/snapshotProbe";
@@ -552,17 +552,33 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
           ...(input.environment ? { env: input.environment } : { extendEnv: true }),
         }),
       );
-      const terminateCommandGroup =
-        hostPlatform === "win32"
-          ? child.kill({ killSignal: "SIGKILL" }).pipe(Effect.asVoid)
-          : Effect.sync(() => {
-              try {
-                signalProcessGroup(Number(child.pid), "SIGKILL");
-              } catch {}
-            });
+      let commandExited = false;
+      const terminateCommandGroup = terminateProcessTree({
+        pid: Number(child.pid),
+        platform: hostPlatform,
+        grace: 0,
+        hasExited: () => commandExited,
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.andThen(
+          Effect.suspend(() =>
+            commandExited ? Effect.void : child.kill({ killSignal: "SIGKILL" }).pipe(Effect.asVoid),
+          ),
+        ),
+      );
       yield* Effect.addFinalizer(() => terminateCommandGroup.pipe(Effect.ignore));
       const [stdout, stderr, code] = yield* Effect.all(
-        [collectStreamAsString(child.stdout), collectStreamAsString(child.stderr), child.exitCode],
+        [
+          collectStreamAsString(child.stdout),
+          collectStreamAsString(child.stderr),
+          child.exitCode.pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                commandExited = true;
+              }),
+            ),
+          ),
+        ],
         { concurrency: "unbounded" },
       );
       const exitCode = Number(code);
@@ -682,11 +698,28 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         ),
       );
 
-    // Signals the server's own group and force-kills only what outlives the grace,
-    // so a group that exits promptly does not hold up the scope that closes it.
-    const terminateChild = child
-      .kill({ killSignal: "SIGTERM", forceKillAfter: OPENCODE_SERVER_TERMINATE_GRACE })
-      .pipe(Effect.ignore);
+    let serverExited = false;
+    // Signals the server's own group/tree and force-kills only what outlives the grace,
+    // skipping teardown if the process already exited.
+    const terminateChild = terminateProcessTree({
+      pid: Number(child.pid),
+      platform: hostPlatform,
+      grace: OPENCODE_SERVER_TERMINATE_GRACE,
+      hasExited: () => serverExited,
+    }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.andThen(
+        Effect.suspend(() =>
+          serverExited
+            ? Effect.void
+            : child.kill({
+                killSignal: "SIGTERM",
+                forceKillAfter: OPENCODE_SERVER_TERMINATE_GRACE,
+              }),
+        ),
+      ),
+      Effect.ignore,
+    );
     // Registered before recording, so an interrupt while the ledger writes
     // still stops the group.
     yield* Scope.addFinalizer(runtimeScope, terminateChild);
@@ -736,6 +769,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     const exitFiber = yield* child.exitCode.pipe(
       Effect.flatMap((code) =>
         Effect.gen(function* () {
+          serverExited = true;
           // Allow trailing diagnostics to drain, but descendants can keep pipes open.
           const drained = yield* Fiber.joinAll([stdoutFiber, stderrFiber]).pipe(
             Effect.timeoutOption(OPENCODE_SERVER_EXIT_DRAIN_TIMEOUT),

@@ -27,6 +27,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
@@ -56,6 +57,8 @@ import java.security.spec.ECParameterSpec
 import java.security.spec.ECPoint
 import java.security.spec.ECPrivateKeySpec
 import java.security.spec.ECPublicKeySpec
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -345,13 +348,15 @@ class HybridChePlatform : HybridChePlatformSpec() {
             .putBoolean(KEY_ASKED_NOTIF, true)
             .apply()
           val key = "che_platform_notif_${requestSeq.incrementAndGet()}"
-          val launcher = activity.activityResultRegistry.register(
+          var launcher: ActivityResultLauncher<String>? = null
+          launcher = activity.activityResultRegistry.register(
             key,
             ActivityResultContracts.RequestPermission(),
           ) {
+            launcher?.unregister()
             if (cont.isActive) cont.resume(currentNotificationPermission())
           }
-          cont.invokeOnCancellation { mainHandler.post { launcher.unregister() } }
+          cont.invokeOnCancellation { mainHandler.post { launcher?.unregister() } }
           launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
       }
@@ -918,7 +923,8 @@ private object AndroidAppEvents {
 private object AndroidDeviceSignals {
   private val lock = Any()
   private var initialized = false
-  private var startedActivities = 1
+  private val startedActivities: MutableSet<Activity> =
+    Collections.newSetFromMap(IdentityHashMap())
   private var state = "active"
   private var backgroundedAtMs: Long? = null
   private var completedBackgroundDurationMs: Double? = null
@@ -944,9 +950,17 @@ private object AndroidDeviceSignals {
     set(value) = synchronized(lock) { onNetworkPath = value }
 
   fun ensureInitialized() {
+    val currentActivity = runCatching { AndroidHost.activity }.getOrNull()
     synchronized(lock) {
       if (initialized) return
       initialized = true
+      if (currentActivity != null && !currentActivity.isFinishing && !currentActivity.isDestroyed) {
+        startedActivities.add(currentActivity)
+        state = "active"
+      } else {
+        state = "background"
+        backgroundedAtMs = SystemClock.elapsedRealtime()
+      }
     }
     val app = AndroidHost.context.applicationContext as? Application ?: return
     app.registerActivityLifecycleCallbacks(
@@ -954,25 +968,28 @@ private object AndroidDeviceSignals {
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
         override fun onActivityStarted(activity: Activity) {
           val becameForeground = synchronized(lock) {
-            startedActivities += 1
-            startedActivities == 1
+            val wasEmpty = startedActivities.isEmpty()
+            startedActivities.add(activity)
+            wasEmpty
           }
           if (becameForeground) updateState("active")
         }
         override fun onActivityResumed(activity: Activity) {
+          synchronized(lock) { startedActivities.add(activity) }
           updateState("active")
         }
         override fun onActivityPaused(activity: Activity) {}
         override fun onActivityStopped(activity: Activity) {
-          if (activity.isChangingConfigurations) return
           val wentBackground = synchronized(lock) {
-            startedActivities = (startedActivities - 1).coerceAtLeast(0)
-            startedActivities == 0
+            startedActivities.remove(activity)
+            !activity.isChangingConfigurations && startedActivities.isEmpty()
           }
           if (wentBackground) updateState("background")
         }
         override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
-        override fun onActivityDestroyed(activity: Activity) {}
+        override fun onActivityDestroyed(activity: Activity) {
+          synchronized(lock) { startedActivities.remove(activity) }
+        }
       },
     )
 

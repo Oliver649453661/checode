@@ -12,12 +12,7 @@ import { CSS } from "@dnd-kit/utilities";
 import * as Schema from "effect/Schema";
 import { useLayoutEffect, useState } from "react";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
-import {
-  pickSnoozePreset,
-  resolveSnoozePresets,
-  snoozeWakeLabel,
-  type SnoozePreset,
-} from "../Sidebar.snooze";
+import { pickSnoozePreset, resolveSnoozePresets, type SnoozePreset } from "../Sidebar.snooze";
 import { requestCustomSnooze } from "../customSnoozeDialogStore";
 import type { ScopedProjectRef, ThreadGroup } from "@cheche/contracts";
 import { T, useGT, useMessages } from "gt-react";
@@ -45,6 +40,7 @@ import {
   SIDEBAR_GROUP_DRAG_OFFSET,
   SIDEBAR_SORTABLE_DRAG_DISABLED,
   SIDEBAR_SORTABLE_DRAG_ENABLED,
+  SnoozeWakeLabel,
 } from "./SidebarThreadRow";
 import { Button } from "../ui/button";
 import {
@@ -226,9 +222,7 @@ export function SidebarThreadGroup(props: {
     if (!snoozed)
       setPresets(resolveSnoozePresets(new Date(), props.timestampFormat, environmentId, m));
   };
-  const sharedWake = props.outline.sharedWakeAt
-    ? snoozeWakeLabel(props.outline.sharedWakeAt, { now: props.snoozeNow }, m)
-    : null;
+  const sharedWakeAt = props.outline.sharedWakeAt;
   const dot = collapsed ? resolveSidebarFolderDot(members) : null;
   const { listeners, node, setNodeRef, transform, transition, isDragging } = useSortable({
     id,
@@ -315,10 +309,10 @@ export function SidebarThreadGroup(props: {
             )}
           />
         ) : null}
-        {sharedWake ? (
+        {sharedWakeAt ? (
           <span className="flex shrink-0 items-center gap-1 text-xs font-normal text-info-foreground">
             <ClockIcon className="size-3" />
-            {sharedWake}
+            <SnoozeWakeLabel until={sharedWakeAt} />
           </span>
         ) : null}
         <span className="text-xs font-normal text-secondary-label tabular-nums">

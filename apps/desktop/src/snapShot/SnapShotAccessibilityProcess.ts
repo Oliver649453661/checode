@@ -10,6 +10,7 @@ import type {
 
 const START_TIMEOUT_MS = 1_000;
 const RESULT_TIMEOUT_MS = 4_000;
+const DEFAULT_IDLE_TTL_MS = 60_000;
 
 export type AccessibilityRead = {
   readonly started: Promise<void>;
@@ -132,18 +133,46 @@ export function startSnapShotAccessibilityProcess(workerPath: string): Accessibi
   };
 }
 
-export function makeSnapShotAccessibilityProcessPool(workerPath: string): AccessibilityProcessPool {
+export function makeSnapShotAccessibilityProcessPool(
+  workerPath: string,
+  options?: {
+    readonly idleTtlMs?: number;
+    readonly start?: (workerPath: string) => AccessibilityProcess;
+  },
+): AccessibilityProcessPool {
+  const idleTtlMs = options?.idleTtlMs ?? DEFAULT_IDLE_TTL_MS;
+  const start = options?.start ?? startSnapShotAccessibilityProcess;
   let standby: AccessibilityProcess | undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
   const active = new Set<AccessibilityProcess>();
   let closed = false;
 
-  const warm = () => {
-    if (closed || standby?.alive) return;
-    standby = startSnapShotAccessibilityProcess(workerPath);
+  const clearIdleTimer = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
   };
   const cool = () => {
+    clearIdleTimer();
     standby?.close();
     standby = undefined;
+  };
+  const scheduleIdleExit = () => {
+    clearIdleTimer();
+    if (closed || !standby?.alive || idleTtlMs <= 0) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = undefined;
+      cool();
+    }, idleTtlMs);
+    idleTimer.unref();
+  };
+  const warm = () => {
+    if (closed) return;
+    if (!standby?.alive) {
+      standby = start(workerPath);
+    }
+    scheduleIdleExit();
   };
 
   return {
@@ -151,10 +180,11 @@ export function makeSnapShotAccessibilityProcessPool(workerPath: string): Access
     cool,
     read: (request) => {
       if (closed) return completedRead();
-      const workerProcess = standby?.alive
-        ? standby
-        : startSnapShotAccessibilityProcess(workerPath);
+      clearIdleTimer();
+      const workerProcess = standby?.alive ? standby : start(workerPath);
       standby = undefined;
+      // Keep a warm standby only for rapid consecutive captures; retire it after idleTtlMs.
+      warm();
       warm();
       active.add(workerProcess);
       const read = workerProcess.read(request);

@@ -1948,6 +1948,43 @@ const ACP_FENCE_CLOSE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/;
  * Returns true when unnamed streaming ACP text ends inside an unclosed code fence or inline code
  * span, where splitting the message before a new tool call would break the Markdown.
  */
+const MAX_COMPLETED_AGENT_TERMINALS = 256;
+const MAX_CACHED_PLANS_SESSIONS = 64;
+
+/** Evicts oldest completed terminals past `maxCompleted` while keeping every running terminal. */
+export function pruneCompletedAgentTerminals<T extends { readonly exitStatus?: unknown }>(
+  terminals: Map<string, T>,
+  maxCompleted = MAX_COMPLETED_AGENT_TERMINALS,
+): void {
+  let completedCount = 0;
+  for (const terminal of terminals.values()) {
+    if (terminal.exitStatus !== undefined) completedCount += 1;
+  }
+  if (completedCount <= maxCompleted) return;
+  for (const [key, terminal] of terminals) {
+    if (completedCount <= maxCompleted) break;
+    if (terminal.exitStatus === undefined) continue;
+    terminals.delete(key);
+    completedCount -= 1;
+  }
+}
+
+/** Retains per-session plan state with LRU eviction capped at `maxSessions`. */
+export function retainSessionPlanState<T>(
+  plansBySessionId: Map<string, T>,
+  sessionId: string,
+  plans: T,
+  maxSessions = MAX_CACHED_PLANS_SESSIONS,
+): void {
+  plansBySessionId.delete(sessionId);
+  plansBySessionId.set(sessionId, plans);
+  while (plansBySessionId.size > maxSessions) {
+    const oldest = plansBySessionId.keys().next().value;
+    if (oldest === undefined) break;
+    plansBySessionId.delete(oldest);
+  }
+}
+
 export function acpUnnamedTextEndsInsideCode(text: string): boolean {
   let fenceChar: "`" | "~" | null = null;
   let fenceLength = 0;
@@ -6966,9 +7003,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         ) {
           yield* closeTextStreams(context);
           let plans = sessionScoped ? plansBySessionId.get(context.nativeThreadId) : context.plans;
-          if (plans === undefined) {
+          if (sessionScoped) {
+            if (plans === undefined) plans = new Map();
+            retainSessionPlanState(plansBySessionId, context.nativeThreadId, plans);
+          } else if (plans === undefined) {
             plans = new Map();
-            plansBySessionId.set(context.nativeThreadId, plans);
           }
           const existing = plans.get(update.nativePlanId);
           if (update.kind === "removed" && existing === undefined) return;
@@ -7555,7 +7594,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           const terminalKey = sessionScopedId(notification.sessionId, update.terminalId);
           const next = applyAcpAgentTerminalUpdate(agentTerminalsById.get(terminalKey), update);
+          agentTerminalsById.delete(terminalKey);
           agentTerminalsById.set(terminalKey, next);
+          if (next.exitStatus !== undefined) {
+            pruneCompletedAgentTerminals(agentTerminalsById);
+          }
           if (context === null || notification.sessionId !== context.nativeThreadId) return true;
           const status =
             next.exitStatus === undefined
@@ -10989,6 +11032,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
           }
           yield* Ref.set(activeTurn, null);
+          pruneCompletedAgentTerminals(agentTerminalsById);
           yield* reportRuntimeGone;
           if (settledStatus === "completed" && !directStopQuarantine) {
             yield* detachBackgroundCommands(context);
@@ -12831,10 +12875,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     yield* runtime
                       .closeSession()
                       .pipe(Effect.timeoutOption("10 seconds"), Effect.ignore);
+                    const closedSessionId = yield* Ref.get(activeSessionId);
+                    if (closedSessionId !== null) plansBySessionId.delete(closedSessionId);
                   }
                 }),
               );
             }
+            plansBySessionId.clear();
+            agentTerminalsById.clear();
             if (flavor.assertComplete !== undefined) {
               yield* flavor.assertComplete.pipe(Effect.orDie);
             }
@@ -13274,6 +13322,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             providerTurnId: turnInput.providerTurnId,
                             timeoutMs: ACP_STOP_CONFIRM_TIMEOUT_MS,
                           });
+                        }
+                        const closedStopSessionId = yield* Ref.get(activeSessionId);
+                        if (closedStopSessionId !== null) {
+                          plansBySessionId.delete(closedStopSessionId);
                         }
                         yield* runtimeCallbackPermit.withPermit(
                           Effect.gen(function* () {

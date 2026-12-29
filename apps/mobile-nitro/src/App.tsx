@@ -12,19 +12,15 @@ import {
 import pullRequestIcon from "./assets/pull-request.png";
 import { ConnectDeviceApprovalCoordinator } from "./features/connection/ConnectDeviceApprovalCoordinator.tsx";
 import { HomeScreen } from "./features/home/HomeScreen.tsx";
-import { IssuesScreen } from "./features/issues/IssuesScreen.tsx";
 import { HardwareKeyboardCommandProvider } from "./features/keyboard/HardwareKeyboardCommandProvider.tsx";
-import { ForgeListScreen } from "./features/forge/forgeList.tsx";
-import { SettingsTab } from "./features/settings/SettingsTab.tsx";
 import { installIncomingShareRuntime } from "./features/sharing/incomingShareRuntime.ts";
 import { installAppShortcuts } from "./features/shortcuts/appShortcutsRuntime.ts";
 import { GlobalVoiceInputControl } from "./features/voice/GlobalVoiceInputControl.tsx";
-import { UsageAccountScreen } from "./features/usage/UsageAccountScreen.tsx";
-import { UsageScreen } from "./features/usage/UsageScreen.tsx";
 import { WidgetSyncCoordinator } from "./widgets/WidgetSyncCoordinator.tsx";
 import { useMessages } from "./i18n/messages.ts";
 import { createSheetSplitNavigator } from "./navigation/createSheetSplitNavigator.tsx";
 import { detailScreens } from "./navigation/detailScreens.tsx";
+import { lazyScreen } from "./navigation/lazyScreen.tsx";
 import {
   NAVIGATION_TAB_LABELS,
   type NavigationTab,
@@ -59,6 +55,22 @@ const UsageStack = createStackNavigator<UsageRoutes>();
 // Tab roots sit in native split navigators (collapsing to a single stack on phones and expanding
 // to sidebar + detail columns on iPad, iPhone Duo, foldables, and tablets).
 const TabStack = createSheetSplitNavigator<TabStackRoutes>();
+
+const ForgeListScreen = lazyScreen(() =>
+  import("./features/forge/forgeList.tsx").then((m) => m.ForgeListScreen),
+);
+const IssuesScreen = lazyScreen(() =>
+  import("./features/issues/IssuesScreen.tsx").then((m) => m.IssuesScreen),
+);
+const UsageScreen = lazyScreen(() =>
+  import("./features/usage/UsageScreen.tsx").then((m) => m.UsageScreen),
+);
+const UsageAccountScreen = lazyScreen(() =>
+  import("./features/usage/UsageAccountScreen.tsx").then((m) => m.UsageAccountScreen),
+);
+const SettingsTab = lazyScreen(() =>
+  import("./features/settings/SettingsTab.tsx").then((m) => m.SettingsTab),
+);
 
 /** Selector-scoped visible tab list so unrelated preference changes never re-render TabsScreen. */
 const visibleTabsKeyAtom = Atom.map(preferencesAtom, (prefs) =>

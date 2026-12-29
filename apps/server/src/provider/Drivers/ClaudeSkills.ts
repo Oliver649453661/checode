@@ -11,6 +11,7 @@ import { SKILL_MENTION_PATTERN } from "@cheche/shared/composerInlineTokens";
 import { parse as parseYamlDocument } from "yaml";
 
 import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
+import { readSkillFrontmatterText } from "@cheche/provider-core/server/skillScanner";
 
 import { claudeAccountConfigPath, readClaudeOauthAccount } from "../claudeResetCredits.ts";
 import { parseGitfileTarget } from "../../project/worktreeContainer.ts";
@@ -25,6 +26,7 @@ type ClaudeSkillRoot = {
 };
 
 const FRONTMATTER_PATTERN = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const MAX_CLAUDE_SKILL_FRONTMATTER_BYTES = 128 * 1024;
 
 type SkillFrontmatter =
   | { readonly kind: "missing" }
@@ -970,14 +972,19 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
       const skillPath = singleSkill
         ? path.join(root.directory, "SKILL.md")
         : path.join(root.directory, entry, "SKILL.md");
-      const contents = yield* fileSystem
-        .readFileString(skillPath)
-        .pipe(Effect.orElseSucceed(() => undefined));
-      if (contents === undefined) {
+      const frontmatterRead = yield* readSkillFrontmatterText({
+        filePath: skillPath,
+        maxBytes: MAX_CLAUDE_SKILL_FRONTMATTER_BYTES,
+        mode: "leading-fence",
+      }).pipe(Effect.orElseSucceed(() => undefined));
+      if (frontmatterRead === undefined) {
         continue;
       }
 
-      const frontmatter = parseSkillFrontmatter(contents);
+      const frontmatter: SkillFrontmatter =
+        frontmatterRead.hasFrontmatter && !frontmatterRead.exceededLimit
+          ? parseSkillFrontmatter(frontmatterRead.text)
+          : { kind: "missing" };
       if (frontmatter.kind === "malformed") {
         continue;
       }

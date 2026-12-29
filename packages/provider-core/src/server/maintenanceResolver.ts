@@ -18,6 +18,7 @@ import * as HostProcess from "@cheche/shared/HostProcess";
 import { causeErrorTag } from "@cheche/shared/observability";
 import { resolveCommandPath, resolveSpawnCommand } from "@cheche/shared/shell";
 import * as Cache from "effect/Cache";
+import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -40,9 +41,12 @@ import * as ProviderLatestVersions from "./ProviderLatestVersions.ts";
 
 const LATEST_VERSION_TIMEOUT_MS = 4_000;
 const PROBE_TIMEOUT_MS = 10_000;
-// npm leaves a killed packument download in its cache's tmp dir, so registry probes are
-// bounded by npm's own fetch-timeout instead of being killed.
-const NPM_REGISTRY_PROBE_TIMEOUT = null;
+// Bound registry probes with both npm fetch timeouts and a wall-clock cap so stalled registries
+// never leak subprocesses; Che's isolated npm cache cleans `_cacache/tmp` on abort/timeout.
+const NPM_REGISTRY_PROBE_TIMEOUT_MS = 30_000;
+const NPM_REGISTRY_FETCH_ARGS = ["--fetch-timeout=10000", "--fetch-retries=1"] as const;
+const VP_ENV_CURRENT_CACHE_TTL_MS = 5 * 60_000;
+const MAX_VP_ENV_CACHE_ENTRIES = 64;
 const PROBE_MAX_BYTES = 256 * 1_024;
 const WRAPPER_SCRIPT_MAX_BYTES = 16 * 1_024;
 const PROVIDER_UPDATE_ACTION_TOAST_MESSAGE = "Install the update now or review provider settings.";
@@ -542,11 +546,19 @@ const runNpmGlobalLatestVersions = Effect.fn("runNpmGlobalLatestVersions")(funct
   const versions = new Map<string, string | null>(packageNames.map((name) => [name, null]));
   const outdated = yield* runProbe(
     npmPath,
-    ["outdated", "-g", "--prefix", npmPrefix, "--json", ...packageNames],
+    [
+      "outdated",
+      "-g",
+      "--prefix",
+      npmPrefix,
+      "--json",
+      ...NPM_REGISTRY_FETCH_ARGS,
+      ...packageNames,
+    ],
     env,
     // npm outdated exits 1 when updates are available.
     [0, 1],
-    NPM_REGISTRY_PROBE_TIMEOUT,
+    NPM_REGISTRY_PROBE_TIMEOUT_MS,
   );
   const outdatedEntries = outdated ? Option.getOrUndefined(decodeOutdated(outdated)) : undefined;
   // npm prints failures such as an unreachable registry as `{"error": ...}`, also exiting 1.
@@ -637,6 +649,100 @@ const decodeVitePlusCurrentEnv = Schema.decodeUnknownOption(
   ),
 );
 
+type VitePlusCurrentNode = NonNullable<
+  Option.Option.Value<ReturnType<typeof decodeVitePlusCurrentEnv>>["node"]
+>;
+
+interface VitePlusEnvCache {
+  readonly entries: Map<string, { readonly node: VitePlusCurrentNode; readonly expiresAt: number }>;
+  readonly inFlight: Map<string, Deferred.Deferred<VitePlusCurrentNode | null>>;
+}
+
+const vitePlusEnvCacheBySpawner = new WeakMap<
+  ChildProcessSpawner.ChildProcessSpawner["Service"],
+  VitePlusEnvCache
+>();
+
+function getVitePlusEnvCache(
+  spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
+): VitePlusEnvCache {
+  let cache = vitePlusEnvCacheBySpawner.get(spawner);
+  if (cache === undefined) {
+    cache = { entries: new Map(), inFlight: new Map() };
+    vitePlusEnvCacheBySpawner.set(spawner, cache);
+  }
+  return cache;
+}
+
+const resolveVitePlusCurrentNode = Effect.fn("resolveVitePlusCurrentNode")(function* (
+  env: NodeJS.ProcessEnv,
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const mergedEnv = { ...(yield* HostProcess.Environment), ...env };
+  const vpPath = (yield* resolveCommandPath("vp", { env: mergedEnv })) ?? "vp";
+  const cacheKey = `${vpPath}\0${environmentCacheKey(env)}`;
+  const cache = getVitePlusEnvCache(spawner);
+  const now = yield* Clock.currentTimeMillis;
+  const cached = cache.entries.get(cacheKey);
+  if (cached !== undefined && now < cached.expiresAt) {
+    cache.entries.delete(cacheKey);
+    cache.entries.set(cacheKey, cached);
+    return cached.node;
+  }
+
+  return yield* Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const running = cache.inFlight.get(cacheKey);
+      if (running !== undefined) return { deferred: running, owner: false } as const;
+      const deferred = Deferred.makeUnsafe<VitePlusCurrentNode | null>();
+      cache.inFlight.set(cacheKey, deferred);
+      return { deferred, owner: true } as const;
+    }),
+    (claim) =>
+      claim.owner
+        ? runProbe(vpPath, ["env", "current", "--json"], env).pipe(
+            Effect.map((stdout) =>
+              stdout
+                ? (Option.getOrUndefined(decodeVitePlusCurrentEnv(stdout))?.node ?? null)
+                : null,
+            ),
+            Effect.tap((node) =>
+              node === null
+                ? Effect.void
+                : Clock.currentTimeMillis.pipe(
+                    Effect.tap((completedAt) =>
+                      Effect.sync(() => {
+                        cache.entries.delete(cacheKey);
+                        cache.entries.set(cacheKey, {
+                          node,
+                          expiresAt: completedAt + VP_ENV_CURRENT_CACHE_TTL_MS,
+                        });
+                        if (cache.entries.size > MAX_VP_ENV_CACHE_ENTRIES) {
+                          const oldest = cache.entries.keys().next().value;
+                          if (oldest !== undefined) cache.entries.delete(oldest);
+                        }
+                      }),
+                    ),
+                  ),
+            ),
+            Effect.onExit((exit) =>
+              Deferred.succeed(claim.deferred, Exit.isSuccess(exit) ? exit.value : null).pipe(
+                Effect.asVoid,
+              ),
+            ),
+          )
+        : Deferred.await(claim.deferred),
+    (claim) =>
+      claim.owner
+        ? Effect.sync(() => {
+            if (cache.inFlight.get(cacheKey) === claim.deferred) {
+              cache.inFlight.delete(cacheKey);
+            }
+          })
+        : Effect.void,
+  );
+});
+
 // `vp i -g` installs through the npm beside Vite+'s managed Node, even under `vp env off`, and
 // `vp env current` names that Node unless it reports a system one, which install does not use.
 // Pack honours npm's min-release-age and `before`, which `npm view` ignores, and resolves
@@ -645,16 +751,24 @@ const resolveVitePlusInstallableLatestVersion = Effect.fn(
   "resolveVitePlusInstallableLatestVersion",
 )(function* (packageName: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform) {
   const path = yield* Path.Path;
-  const current = yield* runProbe("vp", ["env", "current", "--json"], env);
-  const node = current ? Option.getOrUndefined(decodeVitePlusCurrentEnv(current))?.node : undefined;
+  const node = yield* resolveVitePlusCurrentNode(env);
   if (!node?.installed || node.source === "system PATH" || !path.isAbsolute(node.bin_path)) {
     return null;
   }
   const npmPath = path.join(path.dirname(node.bin_path), platform === "win32" ? "npm.cmd" : "npm");
   const packed = yield* runProbe(
     npmPath,
-    ["pack", "--dry-run", "--json=false", "--global", `${packageName}@latest`],
+    [
+      "pack",
+      "--dry-run",
+      "--json=false",
+      "--global",
+      ...NPM_REGISTRY_FETCH_ARGS,
+      `${packageName}@latest`,
+    ],
     env,
+    [0],
+    NPM_REGISTRY_PROBE_TIMEOUT_MS,
   );
   return packed ? parseNpmPackVersion(packed, packageName) : null;
 });
@@ -1319,6 +1433,20 @@ function environmentCacheKey(env: NodeJS.ProcessEnv): string {
     .digest("hex");
 }
 
+const configuredNpmViewRunsBySpawner = new WeakMap<
+  ChildProcessSpawner.ChildProcessSpawner["Service"],
+  Map<string, Deferred.Deferred<Option.Option<string | null>>>
+>();
+
+function getConfiguredNpmViewRuns(spawner: ChildProcessSpawner.ChildProcessSpawner["Service"]) {
+  let runs = configuredNpmViewRunsBySpawner.get(spawner);
+  if (runs === undefined) {
+    runs = new Map();
+    configuredNpmViewRunsBySpawner.set(spawner, runs);
+  }
+  return runs;
+}
+
 const withConfiguredNpmVersionLookup = Effect.fn("withConfiguredNpmVersionLookup")(function* (
   capabilities: ProviderMaintenanceCapabilities,
   npmCacheDir: string | undefined,
@@ -1330,37 +1458,73 @@ const withConfiguredNpmVersionLookup = Effect.fn("withConfiguredNpmVersionLookup
   const env = { ...(yield* HostProcess.Environment), ...capabilities.update?.env };
   const npmPath = yield* resolveCommandPath("npm", { env });
   if (!npmPath) return capabilities;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const configuredNpmViewRuns = getConfiguredNpmViewRuns(spawner);
   const services = yield* Effect.context<ProviderMaintenanceResolverServices>();
   const path = yield* Path.Path;
+  const envHash = environmentCacheKey(env);
   // `npm view` downloads the whole packument into its cache's tmp directory and a killed npm
   // leaves it there. A cache only Che writes to can drop that directory without touching another
   // npm run's files, and lasting across lookups lets npm revalidate instead of re-downloading.
   const cacheDir = npmCacheDir && path.join(npmCacheDir, encodeURIComponent(packageName));
-  const lookup = Effect.gen(function* () {
+  const lookupEnv = cacheDir ? { ...env, npm_config_cache: cacheDir } : env;
+  const runNpmView = Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
-    return yield* runProbe(
+    const cleanTmp = cacheDir
+      ? Effect.ignore(
+          fileSystem.remove(path.join(cacheDir, "_cacache", "tmp"), {
+            recursive: true,
+            force: true,
+          }),
+        )
+      : Effect.void;
+    const stdout = yield* runProbe(
       npmPath,
-      ["view", "--global", "--json", `${packageName}@latest`, "version"],
-      cacheDir ? { ...env, npm_config_cache: cacheDir } : env,
+      [
+        "view",
+        "--global",
+        "--json",
+        ...NPM_REGISTRY_FETCH_ARGS,
+        `${packageName}@latest`,
+        "version",
+      ],
+      lookupEnv,
       [0],
-      NPM_REGISTRY_PROBE_TIMEOUT,
-    ).pipe(
-      Effect.onInterrupt(() =>
-        cacheDir
-          ? Effect.ignore(
-              fileSystem.remove(path.join(cacheDir, "_cacache", "tmp"), {
-                recursive: true,
-                force: true,
-              }),
+      NPM_REGISTRY_PROBE_TIMEOUT_MS,
+    ).pipe(Effect.onInterrupt(() => cleanTmp));
+    if (stdout === null) {
+      yield* cleanTmp;
+    }
+    const value = stdout ? Option.getOrNull(decodeNpmViewVersion(stdout.trim())) : null;
+    return nonEmptyString(typeof value === "string" ? value : value?.[0]);
+  });
+  const inFlightKey = [npmPath, envHash, packageName].join("\0");
+  const lookup: Effect.Effect<string | null> = Effect.suspend(() =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const running = configuredNpmViewRuns.get(inFlightKey);
+        if (running !== undefined) return { running };
+        const own = Deferred.makeUnsafe<Option.Option<string | null>>();
+        configuredNpmViewRuns.set(inFlightKey, own);
+        return { own };
+      }),
+      (claim) => (claim.own ? runNpmView.pipe(Effect.asSome) : Deferred.await(claim.running)),
+      (claim, exit) =>
+        claim.own
+          ? Effect.sync(() => {
+              if (configuredNpmViewRuns.get(inFlightKey) === claim.own) {
+                configuredNpmViewRuns.delete(inFlightKey);
+              }
+            }).pipe(
+              Effect.andThen(
+                Deferred.succeed(claim.own, Exit.isSuccess(exit) ? exit.value : Option.none()),
+              ),
             )
           : Effect.void,
-      ),
-    );
-  }).pipe(
-    Effect.map((stdout) => {
-      const value = stdout ? Option.getOrNull(decodeNpmViewVersion(stdout.trim())) : null;
-      return nonEmptyString(typeof value === "string" ? value : value?.[0]);
-    }),
+    ).pipe(
+      Effect.flatMap((result) => (Option.isSome(result) ? Effect.succeed(result.value) : lookup)),
+    ),
+  ).pipe(
     Effect.tap((version) =>
       version === null
         ? Effect.logWarning("Configured npm version lookup failed", { packageName })
@@ -1376,7 +1540,7 @@ const withConfiguredNpmVersionLookup = Effect.fn("withConfiguredNpmVersionLookup
       "configured-npm",
       npmPath,
       packageName,
-      environmentCacheKey(env),
+      envHash,
       installerLatestVersionKey(capabilities) ?? "",
     ].join("\0"),
     lookupLatestVersion: capabilities.lookupLatestVersion

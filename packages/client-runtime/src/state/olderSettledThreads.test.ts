@@ -32,6 +32,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type * as RpcSession from "../rpc/session.ts";
 import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "./shell.ts";
+import { applyShellStreamEvent } from "./shellReducer.ts";
 import {
   createOlderSettledThreadAtoms,
   isListedSettledThread,
@@ -417,5 +418,77 @@ describe("createOlderSettledThreadAtoms", () => {
       );
       expect(requests).toEqual([input, input]);
     }),
+  );
+
+  it.effect(
+    "skips olderSettledCountKey rebuilds in O(1) across 500 threads during streaming ticks",
+    () =>
+      Effect.gen(function* () {
+        const { requests, atoms, registry, setShell } = yield* makeAtoms();
+        let unrelatedCreatedAtReads = 0;
+        const threads: OrchestrationV2ThreadShell[] = Array.from({ length: 500 }, (_, i) => {
+          const baseRow = row(`thread-${i}`, {
+            createdDay: i < 200 ? 10 : 60,
+            ...(i > 0 && i < 50 ? { settledDay: 20 } : {}),
+          });
+          if (i === 0) return baseRow;
+          const createdAt = baseRow.createdAt;
+          return Object.defineProperty({ ...baseRow }, "createdAt", {
+            enumerable: true,
+            get() {
+              unrelatedCreatedAtReads += 1;
+              return createdAt;
+            },
+          });
+        });
+        let snapshot = {
+          schemaVersion: 1,
+          snapshotSequence: 10,
+          projects: [],
+          threads,
+          archivedThreads: [],
+          olderSettled: {
+            before,
+            asOfSequence: 10,
+            counts: [{ projectId: project, count: 12 }],
+          },
+        } as unknown as OrchestrationV2ShellSnapshot;
+        const removedAt = new Map<ThreadId, number>();
+        const olderAtom = atoms.olderSettledAtom(environmentId);
+        const unmount = registry.mount(olderAtom);
+        try {
+          setShell({ snapshot: Option.some(snapshot), status: "live", generation: 1, removedAt });
+          const initialValue = registry.get(olderAtom);
+          expect(initialValue?.counts.get(project)).toBe(12);
+          unrelatedCreatedAtReads = 0;
+
+          for (let tick = 1; tick <= 50; tick += 1) {
+            snapshot = applyShellStreamEvent(snapshot, {
+              kind: "thread.patched",
+              sequence: 10 + tick,
+              location: "active",
+              threadId: ThreadId.make("thread-0"),
+              patch: { title: `Streaming ${tick}` },
+            });
+            setShell({ snapshot: Option.some(snapshot), status: "live", generation: 1, removedAt });
+            expect(registry.get(olderAtom)).toBe(initialValue);
+          }
+          expect(unrelatedCreatedAtReads).toBe(0);
+          expect(requests).toHaveLength(0);
+
+          // Settling an old thread below the cut invalidates the key and triggers recomputation.
+          snapshot = applyShellStreamEvent(snapshot, {
+            kind: "thread.patched",
+            sequence: 61,
+            location: "active",
+            threadId: ThreadId.make("thread-0"),
+            patch: { settledOverride: "settled", settledAt: DateTime.makeUnsafe(25 * DAY) },
+          });
+          setShell({ snapshot: Option.some(snapshot), status: "live", generation: 1, removedAt });
+          expect(unrelatedCreatedAtReads).toBeGreaterThan(0);
+        } finally {
+          unmount();
+        }
+      }),
   );
 });

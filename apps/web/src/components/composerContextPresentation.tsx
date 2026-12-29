@@ -7,7 +7,7 @@ import {
   isUserAuthoredReviewComment,
   resolveReviewCommentSectionTitle,
 } from "@cheche/shared/reviewCommentFormat";
-import { ReadOnlySourcePreview } from "./files/AttachmentFilePreview";
+import { ReadOnlySourcePreview } from "./files/LazyReadOnlySourcePreview";
 import type {
   ChatAttachment,
   ComposerContextId,

@@ -867,6 +867,8 @@ export function summarizeToolGroup(
     }
   >();
   const sources = new Map<string, ToolActivitySource>();
+  let sourcedCount = 0;
+  let sourcedFailedCount = 0;
   for (const entry of entries) {
     const cheAction = resolveCheMcpSummaryAction(
       workEntryToolName(entry),
@@ -874,6 +876,10 @@ export function summarizeToolGroup(
     );
     if (entry.toolSource && cheAction === null) {
       sources.set(entry.toolSource.key, entry.toolSource);
+      sourcedCount += 1;
+      if (workEntryDisplayIndicatesToolFailure(entry)) {
+        sourcedFailedCount += 1;
+      }
       continue;
     }
     const action = toolGroupAction(entry);
@@ -921,11 +927,6 @@ export function summarizeToolGroup(
         : resolve(msg`Used ${{ names }}`),
     );
   }
-  const sourcedCount = entries.filter(
-    (entry) =>
-      entry.toolSource !== undefined &&
-      resolveCheMcpToolDefinition(workEntryToolName(entry)) === null,
-  ).length;
   const remainingCount =
     entries.length - sourcedCount - selected.reduce((count, group) => count + group.count, 0);
   if (remainingCount > 0) {
@@ -945,7 +946,10 @@ export function summarizeToolGroup(
     index === 0 ? label : label.charAt(0).toLowerCase() + label.slice(1),
   );
   const summary = joinClauses(sentenceLabels, resolve);
-  return { summary, hasFailure: summaries.some((group) => group.failedCount > 0) };
+  return {
+    summary,
+    hasFailure: sourcedFailedCount > 0 || summaries.some((group) => group.failedCount > 0),
+  };
 }
 
 export function toolGroupSummaryKind(

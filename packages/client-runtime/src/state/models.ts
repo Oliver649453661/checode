@@ -41,14 +41,15 @@ export interface EnvironmentThread {
 type ProjectionTurnItem = OrchestrationV2ThreadProjection["turnItems"][number];
 type StreamedProjectionTurnItem = Extract<
   ProjectionTurnItem,
-  { readonly type: "assistant_message" | "reasoning" }
+  { readonly type: "assistant_message" | "reasoning" | "proposed_plan" }
 >;
 
 /** A turn item without the fields that move while it streams. */
 export type ThreadStructureTurnItem =
   | Exclude<ProjectionTurnItem, StreamedProjectionTurnItem>
   | Omit<Extract<ProjectionTurnItem, { readonly type: "assistant_message" }>, "text" | "updatedAt">
-  | Omit<Extract<ProjectionTurnItem, { readonly type: "reasoning" }>, "text" | "updatedAt">;
+  | Omit<Extract<ProjectionTurnItem, { readonly type: "reasoning" }>, "text" | "updatedAt">
+  | Omit<Extract<ProjectionTurnItem, { readonly type: "proposed_plan" }>, "markdown" | "updatedAt">;
 
 export type ThreadStructureVisibleTurnItem = Omit<
   OrchestrationV2ThreadProjection["visibleTurnItems"][number],

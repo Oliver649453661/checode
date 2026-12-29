@@ -3498,3 +3498,261 @@ it.each(["hideAll", "hideSuccessful"] as const)(
     expect(legacyCollapsed.some((row) => row.type === "run-fold")).toBe(false);
   },
 );
+
+describe("incremental work-group toggles and deferred summarizeToolGroup", () => {
+  const atSecond = (second: number) =>
+    DateTime.formatIso(
+      DateTime.add(DateTime.makeUnsafe("2026-06-20T00:00:00.000Z"), { seconds: second }),
+    );
+
+  it("skips summarizeToolGroup work during live streaming ticks and single non-edit calls", () => {
+    const liveRun: ThreadFeedLatestRun = {
+      runId,
+      status: "running",
+      startedAt: atSecond(0),
+      completedAt: null,
+    };
+    const earlierCount = 20;
+    const rows: OrchestrationV2ProjectedTurnItem[] = [
+      projected(userMessage(atSecond(0)), 0),
+      ...Array.from({ length: earlierCount }, (_, i) =>
+        projected(
+          {
+            ...command(atSecond(i + 1)),
+            id: TurnItemId.make(`cmd-done-${i}`),
+            ordinal: i + 1,
+            input: `echo step-${i}`,
+          },
+          i + 1,
+        ),
+      ),
+      projected(
+        {
+          ...command(atSecond(earlierCount + 1)),
+          id: TurnItemId.make("cmd-live"),
+          ordinal: earlierCount + 1,
+          status: "running",
+          completedAt: null,
+          input: "vp test run",
+        },
+        earlierCount + 1,
+      ),
+    ];
+    const baseFeed = buildThreadFeed(rows);
+    const liveGroup = baseFeed[1];
+    if (liveGroup?.type !== "activity-group") throw new Error("Expected activity-group");
+
+    // Image detection also reads toolData. Only settled headers need the earlier sources.
+    let earlierSummaryReads = 0;
+    const instrumentedActivities = liveGroup.activities.map((activity, idx) => {
+      if (idx >= earlierCount) return activity;
+      const rawEntry = activity.workEntry;
+      const spiedEntry = Object.create(
+        Object.getPrototypeOf(rawEntry),
+        Object.getOwnPropertyDescriptors(rawEntry),
+      );
+      Object.defineProperty(spiedEntry, "toolSource", {
+        enumerable: true,
+        get() {
+          earlierSummaryReads += 1;
+          return rawEntry.toolSource;
+        },
+      });
+      return { ...activity, workEntry: spiedEntry };
+    });
+
+    for (let tick = 0; tick < 25; tick += 1) {
+      const tickedActivities = instrumentedActivities.slice();
+      const tail = tickedActivities[earlierCount]!;
+      tickedActivities[earlierCount] = {
+        ...tail,
+        workEntry: { ...tail.workEntry, detail: `output chunk ${tick}` },
+      };
+      const tickedFeed: ThreadFeedEntry[] = [
+        baseFeed[0]!,
+        { ...liveGroup, activities: tickedActivities },
+      ];
+      const presented = deriveThreadFeedPresentation(
+        tickedFeed,
+        liveRun,
+        new Set(),
+        new Set(),
+        atSecond(0),
+      );
+      expect(presented.some((row) => row.type === "work-toggle" && row.live)).toBe(true);
+    }
+    expect(earlierSummaryReads).toBe(0);
+
+    // Single non-edit settled tool call also skips summarizeToolGroup.
+    const singleActivity = instrumentedActivities[0]!;
+    const singleSettled = deriveThreadFeedPresentation(
+      [baseFeed[0]!, { ...liveGroup, activities: [singleActivity] }],
+      { ...liveRun, status: "completed", completedAt: atSecond(earlierCount + 2) },
+      new Set([runId]),
+      new Set(),
+      null,
+    );
+    expect(singleSettled.some((row) => row.type === "activity-group")).toBe(true);
+    expect(earlierSummaryReads).toBe(0);
+
+    // Settling the multi-tool group transitions live -> false and triggers summarizeToolGroup once.
+    const settledFeed: ThreadFeedEntry[] = [
+      baseFeed[0]!,
+      {
+        ...liveGroup,
+        activities: instrumentedActivities.map((activity) => ({
+          ...activity,
+          lifecycleStatus: "completed" as const,
+          status: "success" as const,
+        })),
+      },
+    ];
+    const settled = deriveThreadFeedPresentation(
+      settledFeed,
+      { ...liveRun, status: "completed", completedAt: atSecond(earlierCount + 2) },
+      new Set([runId]),
+      new Set(),
+      null,
+    );
+    expect(settled.some((row) => row.type === "work-toggle" && !row.live)).toBe(true);
+    expect(earlierSummaryReads).toBeGreaterThanOrEqual(earlierCount);
+  });
+
+  it("restarts presentation from the toggled turn on expandedWorkGroupIds changes in a 1,000-entry feed", () => {
+    const turnCount = 250;
+    const rows: OrchestrationV2ProjectedTurnItem[] = [];
+    let ordinal = 0;
+    for (let turn = 0; turn < turnCount; turn += 1) {
+      const turnRunId = RunId.make(`run-${turn}`);
+      const ts = atSecond(turn * 4);
+      rows.push(
+        projected(
+          {
+            ...userMessage(ts),
+            id: TurnItemId.make(`u-${turn}`),
+            messageId: MessageId.make(`mu-${turn}`),
+            runId: turnRunId,
+            ordinal: ordinal++,
+            text: `Turn ${turn}`,
+          },
+          rows.length,
+        ),
+        projected(
+          {
+            ...command(atSecond(turn * 4 + 1)),
+            id: TurnItemId.make(`c1-${turn}`),
+            runId: turnRunId,
+            ordinal: ordinal++,
+            input: `cmd-a-${turn}`,
+          },
+          rows.length,
+        ),
+        projected(
+          {
+            ...command(atSecond(turn * 4 + 2)),
+            id: TurnItemId.make(`c2-${turn}`),
+            runId: turnRunId,
+            ordinal: ordinal++,
+            input: `cmd-b-${turn}`,
+          },
+          rows.length,
+        ),
+        projected(
+          {
+            ...assistantMessage(atSecond(turn * 4 + 3)),
+            id: TurnItemId.make(`a-${turn}`),
+            messageId: MessageId.make(`ma-${turn}`),
+            runId: turnRunId,
+            ordinal: ordinal++,
+            text: `Done ${turn}`,
+          },
+          rows.length,
+        ),
+      );
+    }
+    expect(rows).toHaveLength(1_000);
+
+    const cache = createThreadFeedCache();
+    const feed = buildThreadFeed(rows, { cache });
+    const lastRunId = RunId.make(`run-${turnCount - 1}`);
+    const expandedRunIds = new Set<RunId>([lastRunId]);
+    const initial = deriveThreadFeedPresentation(
+      feed,
+      null,
+      expandedRunIds,
+      new Set(),
+      null,
+      false,
+      cache,
+    );
+    const tailToggle = initial.findLast((row) => row.type === "work-toggle");
+    if (tailToggle?.type !== "work-toggle") throw new Error("Expected tail work-toggle");
+    const lastTurnUserRowIndex = initial.findLastIndex(
+      (row) => row.type === "message" && row.message.role === "user",
+    );
+    expect(lastTurnUserRowIndex).toBeGreaterThan(200);
+
+    // Instrument prefix activity groups (turns 0..248) so any full restart from index 0 is caught.
+    let prefixActivityReads = 0;
+    const lastTurnUserFeedIndex = feed.findLastIndex(
+      (entry) => entry.type === "message" && entry.message.role === "user",
+    );
+    for (let i = 0; i < lastTurnUserFeedIndex; i += 1) {
+      const entry = feed[i]!;
+      if (entry.type !== "activity-group") continue;
+      const origActivities = entry.activities;
+      Object.defineProperty(entry, "activities", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          prefixActivityReads += 1;
+          return origActivities;
+        },
+      });
+    }
+
+    const expanded = deriveThreadFeedPresentation(
+      feed,
+      null,
+      expandedRunIds,
+      new Set([tailToggle.groupId]),
+      null,
+      false,
+      cache,
+    );
+    expect(prefixActivityReads).toBe(0);
+    for (let i = 0; i < lastTurnUserRowIndex; i += 1) {
+      expect(expanded[i]).toBe(initial[i]);
+    }
+    expect(
+      expanded.some(
+        (row) => row.type === "work-toggle" && row.groupId === tailToggle.groupId && row.expanded,
+      ),
+    ).toBe(true);
+    expect(
+      expanded.some(
+        (row) => row.type === "activity-group" && row.id === `work-details:${tailToggle.groupId}`,
+      ),
+    ).toBe(true);
+
+    // Toggling back collapsed also restarts at the tail turn only.
+    const collapsedAgain = deriveThreadFeedPresentation(
+      feed,
+      null,
+      expandedRunIds,
+      new Set(),
+      null,
+      false,
+      cache,
+    );
+    expect(prefixActivityReads).toBe(0);
+    for (let i = 0; i < lastTurnUserRowIndex; i += 1) {
+      expect(collapsedAgain[i]).toBe(initial[i]);
+    }
+    expect(
+      collapsedAgain.some(
+        (row) => row.type === "activity-group" && row.id === `work-details:${tailToggle.groupId}`,
+      ),
+    ).toBe(false);
+  });
+});

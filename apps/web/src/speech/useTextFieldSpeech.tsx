@@ -1,13 +1,18 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ProjectId } from "@cheche/contracts";
-import { useEffect, useRef, type ReactNode, type RefObject } from "react";
+import { lazy, Suspense, useEffect, useRef, type ReactNode, type RefObject } from "react";
 
 import {
   ComposerSpeechButton,
   ComposerSpeechRecordingPill,
 } from "~/components/chat/ComposerSpeechButton";
-import { VoiceInputSetup } from "~/components/chat/VoiceInputSetup";
 import { primaryServerKeybindingsAtom } from "~/state/server";
+
+const LazyVoiceInputSetup = lazy(() =>
+  import("~/components/chat/VoiceInputSetup").then((module) => ({
+    default: module.VoiceInputSetup,
+  })),
+);
 import { useDictationShortcut } from "./useDictationShortcut";
 import { useEnvironmentSpeechInput } from "./useEnvironmentSpeechInput";
 
@@ -104,21 +109,25 @@ export function TextFieldSpeechControls({
           onStart={() => void speech.start()}
         />
       ) : null}
-      <VoiceInputSetup
-        environmentId={speech.transcriptionEnvironmentId}
-        open={speech.setup.open}
-        step={speech.setup.step}
-        status={speech.status}
-        model={speech.setup.model}
-        language={speech.setup.language}
-        downloading={speech.setup.downloading}
-        error={speech.setup.error}
-        onOpenChange={speech.setup.setOpen}
-        onRetryCatalog={speech.setup.retryCatalog}
-        onDownload={() => void speech.setup.download()}
-        onCancelDownload={() => void speech.setup.cancelDownload()}
-        onStartRecording={() => void speech.setup.startRecording()}
-      />
+      {speech.setup.open ? (
+        <Suspense fallback={null}>
+          <LazyVoiceInputSetup
+            environmentId={speech.transcriptionEnvironmentId}
+            open={speech.setup.open}
+            step={speech.setup.step}
+            status={speech.status}
+            model={speech.setup.model}
+            language={speech.setup.language}
+            downloading={speech.setup.downloading}
+            error={speech.setup.error}
+            onOpenChange={speech.setup.setOpen}
+            onRetryCatalog={speech.setup.retryCatalog}
+            onDownload={() => void speech.setup.download()}
+            onCancelDownload={() => void speech.setup.cancelDownload()}
+            onStartRecording={() => void speech.setup.startRecording()}
+          />
+        </Suspense>
+      ) : null}
     </>
   );
 }

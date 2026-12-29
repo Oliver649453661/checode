@@ -77,8 +77,12 @@ const make = Effect.gen(function* () {
   );
 
   yield* forkParked(
-    Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
-      event.type === "subagent.updated" ? onSubagent(event) : Effect.void,
+    Stream.runForEach(
+      Orchestrator.streamDomainEventsFor(orchestrator, ["subagent.updated"], {
+        filter: (event) =>
+          event.payload.origin === "app_owned" && FINAL_STATUSES.has(event.payload.status),
+      }),
+      onSubagent,
     ),
   );
 });

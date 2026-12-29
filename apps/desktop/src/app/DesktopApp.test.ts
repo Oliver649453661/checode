@@ -1,9 +1,11 @@
-import { assert, it } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
+import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -14,6 +16,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 vi.mock("electron", () => ({}));
@@ -31,11 +34,13 @@ vi.mock("./DesktopStartupRecovery.ts", () => ({ listen: Effect.void }));
 import * as DesktopApp from "./DesktopApp.ts";
 import * as DesktopAppActivation from "./DesktopAppActivation.ts";
 import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
+import * as DesktopAssets from "./DesktopAssets.ts";
 import * as DesktopClerk from "./DesktopClerk.ts";
+import * as DesktopConfig from "./DesktopConfig.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopLegacyLocalStorage from "./DesktopLegacyLocalStorage.ts";
 import * as DesktopLifecycle from "./DesktopLifecycle.ts";
-import * as DesktopLinuxUrlHandler from "./DesktopLinuxUrlHandler.ts";
+import * as DesktopLinuxUrlHandler from "./DesktopLinuxUrlHandlerEntry.ts";
 import * as DesktopPreReadyPlatform from "./DesktopPreReadyPlatform.ts";
 import * as DesktopShutdown from "./DesktopShutdown.ts";
 import * as DesktopState from "./DesktopState.ts";
@@ -55,7 +60,7 @@ import * as DesktopApplicationMenu from "../window/DesktopApplicationMenu.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as DesktopWslBackend from "../wsl/DesktopWslBackend.ts";
 
-import * as BrowserImport from "../preview/BrowserImport/BrowserImport.ts";
+import * as BrowserImport from "../preview/BrowserImport/BrowserImportService.ts";
 import * as DesktopBackendConfiguration from "../backend/DesktopBackendConfiguration.ts";
 import * as DesktopCliCommand from "./DesktopCliCommand.ts";
 import * as DesktopCliShim from "./DesktopCliShim.ts";
@@ -65,7 +70,7 @@ import * as DesktopIpc from "../ipc/DesktopIpc.ts";
 import * as DesktopLocalEnvironmentAuth from "../backend/DesktopLocalEnvironmentAuth.ts";
 import * as DesktopManagedPolicy from "./DesktopManagedPolicy.ts";
 import * as DesktopPrimaryPaste from "./DesktopPrimaryPaste.ts";
-import * as DesktopSshEnvironment from "../ssh/DesktopSshEnvironment.ts";
+import * as DesktopSshEnvironment from "../ssh/DesktopSshEnvironmentService.ts";
 import * as DesktopSshPasswordPrompts from "../ssh/DesktopSshPasswordPrompts.ts";
 import * as DesktopTelemetryPublisher from "../telemetry/DesktopTelemetryPublisher.ts";
 import * as DesktopWebLinks from "./DesktopWebLinks.ts";
@@ -77,7 +82,7 @@ import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as MacPermissions from "../permissions/MacPermissions.ts";
 import * as LoopbackTunnel from "../preview/LoopbackTunnel.ts";
 import * as PreviewManager from "../preview/Manager.ts";
-import * as AppleSpeech from "../speech/AppleSpeech.ts";
+import * as AppleSpeech from "../speech/AppleSpeechService.ts";
 
 interface StubbedDesktop {
   readonly localEnvironmentEnabled: boolean;
@@ -96,13 +101,24 @@ interface StubbedDesktop {
 const runStubbedDesktop = (stub: StubbedDesktop) =>
   Effect.gen(function* () {
     const quitting = yield* Ref.make(false);
+    const startupRevealGate = yield* Latch.make(true);
     const runApp = DesktopApp.program
       .pipe(
         Effect.provide(NodeCrypto.layer),
         Effect.provideService(DesktopAppIdentity.DesktopAppIdentity, {
           resolveUserDataPath: Effect.succeed("/isolated/userdata"),
           configure: stub.record("identity"),
+          configureAboutPanel: Effect.void,
         } as DesktopAppIdentity.DesktopAppIdentity["Service"]),
+        Effect.provideService(DesktopAssets.DesktopAssets, {
+          iconPaths: Effect.succeed({
+            ico: Option.none(),
+            icns: Option.none(),
+            png: Option.none(),
+          }),
+          resolveTrayIconPath: Effect.succeedNone,
+          resolveResourcePath: () => Effect.succeedNone,
+        }),
         Effect.provideService(ElectronApp.ElectronApp, {
           setPath: () => Effect.void,
           whenReady: stub.record("ready"),
@@ -172,6 +188,7 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
         } as DesktopSnapShot.DesktopSnapShot["Service"]),
         Effect.provideService(DesktopState.DesktopState, {
           quitting,
+          startupRevealGate,
         } as DesktopState.DesktopState["Service"]),
         Effect.provideService(DesktopWindow.DesktopWindow, {
           ensureMain: stub
@@ -211,7 +228,9 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
           Layer.mock(ChildProcessSpawner.ChildProcessSpawner, {}),
           Layer.mock(DesktopBackendConfiguration.DesktopBackendConfiguration, {}),
           Layer.mock(DesktopCliCommand.DesktopCliCommand, {}),
-          Layer.mock(DesktopClientSettings.DesktopClientSettings, {}),
+          Layer.mock(DesktopClientSettings.DesktopClientSettings, {
+            get: Effect.succeedNone,
+          }),
           Layer.mock(DesktopConnectionCatalogStore.DesktopConnectionCatalogStore, {}),
           Layer.mock(DesktopIpc.DesktopIpc, {}),
           Layer.mock(DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth, {
@@ -226,7 +245,9 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
                 Effect.as("token"),
               ),
           }),
-          Layer.mock(DesktopManagedPolicy.DesktopManagedPolicy, {}),
+          Layer.mock(DesktopManagedPolicy.DesktopManagedPolicy, {
+            read: Effect.undefined,
+          }),
           Layer.succeed(DesktopPrimaryPaste.DesktopPrimaryPaste, { enabled: true }),
           Layer.mock(DesktopSshEnvironment.DesktopSshEnvironment, {}),
           Layer.mock(DesktopSshPasswordPrompts.DesktopSshPasswordPrompts, {}),
@@ -236,7 +257,9 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
           Layer.mock(ElectronMenu.ElectronMenu, {}),
           Layer.mock(ElectronShell.ElectronShell, {}),
           Layer.mock(ElectronTheme.ElectronTheme, {}),
-          Layer.mock(ElectronWindow.ElectronWindow, {}),
+          Layer.mock(ElectronWindow.ElectronWindow, {
+            destroyAll: Effect.void,
+          }),
           Layer.mock(MacPermissions.MacPermissions, {}),
           Layer.mock(AppleSpeech.AppleSpeech, {}),
           Layer.mock(LoopbackTunnel.LoopbackTunnel, {}),
@@ -330,9 +353,13 @@ it.effect.each([false])(
       yield* Deferred.succeed(releaseSnapShot, undefined);
       yield* Deferred.await(tokenRequested);
       yield* Deferred.await(menuStarted);
-      // Menu creation, window creation and token minting proceed independently after the backend.
-      assert.deepEqual(events.slice(0, 4), ["identity", "ready", "identity", "backend"]);
-      assert.deepEqual(events.slice(4).toSorted(), ["menu", "token", "window"]);
+      // Menu creation, window pre-creation, backend start and token minting proceed concurrently.
+      assert.deepEqual(events.slice(0, 3), ["identity", "ready", "identity"]);
+      const postIdentityEvents = new Set(events.slice(3));
+      assert.isTrue(postIdentityEvents.has("backend"));
+      assert.isTrue(postIdentityEvents.has("menu"));
+      assert.isTrue(postIdentityEvents.has("token"));
+      assert.isTrue(postIdentityEvents.has("window"));
       assert.isFalse(yield* Deferred.isDone(registrationStopped));
       const shutdown = yield* DesktopShutdown.DesktopShutdown;
       yield* shutdown.request;
@@ -408,3 +435,301 @@ it.effect(
       );
     }).pipe(Effect.provide(Layer.mergeAll(DesktopShutdown.layer, NodeServices.layer))),
 );
+
+const makeTempBaseDir = Effect.fnUntraced(function* (prefix: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const tempRoot = isNonSystemWindowsDrivePath(import.meta.dirname)
+    ? path.resolve(import.meta.dirname, "../../node_modules/.cache")
+    : undefined;
+  if (tempRoot !== undefined) yield* fs.makeDirectory(tempRoot, { recursive: true });
+  return yield* fs.makeTempDirectoryScoped({
+    prefix,
+    ...(tempRoot === undefined ? {} : { directory: tempRoot }),
+  });
+});
+
+describe("DesktopApp cold-boot parallelization & DesktopAppIdentity", () => {
+  it.effect("overlaps pre-ready disk and policy reads before whenReady resolves", () =>
+    Effect.gen(function* () {
+      const events: string[] = [];
+      const whenReadyGate = yield* Deferred.make<void>();
+      const clientSettingsDone = yield* Deferred.make<void>();
+      const legacyStorageDone = yield* Deferred.make<void>();
+      const trayIconDone = yield* Deferred.make<void>();
+      const managedPolicyDone = yield* Deferred.make<void>();
+
+      const prefetchLayer = Layer.mergeAll(
+        Layer.succeed(DesktopClientSettings.DesktopClientSettings, {
+          get: Effect.sync(() => {
+            events.push("clientSettings.get");
+          }).pipe(
+            Effect.andThen(Deferred.succeed(clientSettingsDone, undefined)),
+            Effect.as(Option.none()),
+          ),
+          set: () => Effect.void,
+        }),
+        Layer.succeed(DesktopLegacyLocalStorage.DesktopLegacyLocalStorage, {
+          load: (userDataPath) =>
+            Effect.sync(() => {
+              events.push(`legacyLocalStorage.load:${userDataPath}`);
+            }).pipe(Effect.andThen(Deferred.succeed(legacyStorageDone, undefined)), Effect.asVoid),
+          take: Effect.succeedNone,
+          complete: Effect.void,
+        }),
+        Layer.succeed(DesktopAssets.DesktopAssets, {
+          iconPaths: Effect.succeed({
+            ico: Option.none(),
+            icns: Option.none(),
+            png: Option.none(),
+          }),
+          resolveTrayIconPath: Effect.sync(() => {
+            events.push("assets.resolveTrayIconPath");
+          }).pipe(
+            Effect.andThen(Deferred.succeed(trayIconDone, undefined)),
+            Effect.as(Option.none()),
+          ),
+          resolveResourcePath: () => Effect.succeedNone,
+        }),
+        Layer.succeed(DesktopManagedPolicy.DesktopManagedPolicy, {
+          read: Effect.sync(() => {
+            events.push("managedPolicy.read");
+          }).pipe(
+            Effect.andThen(Deferred.succeed(managedPolicyDone, undefined)),
+            Effect.as(undefined),
+          ),
+        }),
+      );
+
+      yield* Effect.gen(function* () {
+        const legacyFiber = yield* DesktopApp.prefetchPreReadyDiskReads("/userData");
+        const whenReadyFiber = yield* Deferred.await(whenReadyGate).pipe(
+          Effect.tap(() => Effect.sync(() => events.push("whenReady.resolved"))),
+          Effect.forkScoped,
+        );
+
+        // All four pre-ready reads complete while Electron's whenReady is still pending.
+        yield* Effect.all(
+          [
+            Deferred.await(clientSettingsDone),
+            Deferred.await(legacyStorageDone),
+            Deferred.await(trayIconDone),
+            Deferred.await(managedPolicyDone),
+          ],
+          { concurrency: "unbounded" },
+        );
+        yield* Fiber.join(legacyFiber);
+        assert.include(events, "clientSettings.get");
+        assert.include(events, "legacyLocalStorage.load:/userData");
+        assert.include(events, "assets.resolveTrayIconPath");
+        assert.include(events, "managedPolicy.read");
+        assert.notInclude(events, "whenReady.resolved");
+
+        yield* Deferred.succeed(whenReadyGate, undefined);
+        yield* Fiber.join(whenReadyFiber);
+        assert.include(events, "whenReady.resolved");
+      }).pipe(Effect.scoped, Effect.provide(prefetchLayer));
+    }),
+  );
+
+  it.effect(
+    "forks ensureMain in parallel with updates/ownership and holds startupRevealGate until ownership succeeds",
+    () =>
+      Effect.gen(function* () {
+        const updatesGate = yield* Deferred.make<void>();
+        const ensureMainStarted = yield* Deferred.make<void>();
+        const windowRevealed = yield* Deferred.make<void>();
+        const events: string[] = [];
+        let revealedCount = 0;
+        let destroyedCount = 0;
+
+        const testLayer = Layer.mergeAll(
+          DesktopState.layer,
+          Layer.succeed(ElectronWindow.ElectronWindow, {
+            destroyAll: Effect.sync(() => {
+              destroyedCount += 1;
+            }),
+          } as unknown as ElectronWindow.ElectronWindow["Service"]),
+        );
+
+        yield* Effect.gen(function* () {
+          const state = yield* DesktopState.DesktopState;
+          const startupFiber = yield* DesktopApp.orchestrateWindowAndOwnershipStartup({
+            precreateMainWindow: true,
+            ensureMain: Effect.gen(function* () {
+              events.push("desktopWindow.ensureMain");
+              yield* Deferred.succeed(ensureMainStarted, undefined);
+              // Mirrors DesktopWindow.revealWhenReady waiting on startupRevealGate.
+              yield* state.startupRevealGate.await.pipe(
+                Effect.andThen(
+                  Effect.gen(function* () {
+                    if (!(yield* Ref.get(state.quitting))) {
+                      revealedCount += 1;
+                      yield* Deferred.succeed(windowRevealed, undefined);
+                    }
+                  }),
+                ),
+                Effect.forkScoped,
+              );
+            }),
+            configureUpdates: Effect.sync(() => events.push("updates.configure.start")).pipe(
+              Effect.andThen(Deferred.await(updatesGate)),
+              Effect.andThen(Effect.sync(() => events.push("updates.configure.done"))),
+            ),
+            checkOwnership: Effect.succeed(true),
+            resolvePort: Effect.succeed({ port: 4123, selectedByScan: false }),
+            onOwnershipConflict: Effect.void,
+          }).pipe(Effect.forkScoped);
+
+          // ensureMain starts BEFORE updates.configure completes, while reveal remains gated.
+          yield* Deferred.await(ensureMainStarted);
+          assert.include(events, "desktopWindow.ensureMain");
+          assert.notInclude(events, "updates.configure.done");
+          const immediateRevealFiber = yield* state.startupRevealGate.await.pipe(
+            Effect.as(true),
+            Effect.timeoutOrElse({
+              duration: "10 millis",
+              orElse: () => Effect.succeed(false),
+            }),
+            Effect.forkScoped,
+          );
+          yield* TestClock.adjust("10 millis");
+          assert.isFalse(yield* Fiber.join(immediateRevealFiber));
+          assert.equal(revealedCount, 0);
+
+          // Once updates/ownership finish, reveal gate opens and port selection returns.
+          yield* Deferred.succeed(updatesGate, undefined);
+          const result = yield* Fiber.join(startupFiber);
+          yield* Deferred.await(windowRevealed);
+          assert.isTrue(Option.isSome(result));
+          if (Option.isSome(result)) {
+            assert.equal(result.value.port, 4123);
+          }
+          assert.equal(revealedCount, 1);
+          assert.equal(destroyedCount, 0);
+        }).pipe(Effect.scoped, Effect.provide(testLayer));
+      }),
+  );
+
+  it.effect("destroys the hidden pre-created window without flashing on home-owner conflict", () =>
+    Effect.gen(function* () {
+      let revealedCount = 0;
+      let destroyedCount = 0;
+      let conflictHandled = false;
+
+      const testLayer = Layer.mergeAll(
+        DesktopState.layer,
+        Layer.succeed(ElectronWindow.ElectronWindow, {
+          destroyAll: Effect.sync(() => {
+            destroyedCount += 1;
+          }),
+        } as unknown as ElectronWindow.ElectronWindow["Service"]),
+      );
+
+      yield* Effect.gen(function* () {
+        const state = yield* DesktopState.DesktopState;
+        const revealWatcherDone = yield* Deferred.make<void>();
+        const result = yield* DesktopApp.orchestrateWindowAndOwnershipStartup({
+          precreateMainWindow: true,
+          ensureMain: state.startupRevealGate.await.pipe(
+            Effect.andThen(
+              Effect.gen(function* () {
+                if (!(yield* Ref.get(state.quitting))) {
+                  revealedCount += 1;
+                }
+                yield* Deferred.succeed(revealWatcherDone, undefined);
+              }),
+            ),
+            Effect.forkScoped,
+          ),
+          configureUpdates: Effect.void,
+          checkOwnership: Effect.succeed(false),
+          resolvePort: Effect.succeed({ port: 4124, selectedByScan: false }),
+          onOwnershipConflict: Effect.sync(() => {
+            conflictHandled = true;
+          }),
+        });
+
+        yield* Deferred.await(revealWatcherDone);
+        assert.isTrue(Option.isNone(result));
+        assert.isTrue(yield* Ref.get(state.quitting));
+        assert.isTrue(conflictHandled);
+        assert.equal(destroyedCount, 1);
+        assert.equal(revealedCount, 0);
+      }).pipe(Effect.scoped, Effect.provide(testLayer));
+    }),
+  );
+
+  it.effect(
+    "DesktopAppIdentity defers package.json read to configureAboutPanel and skips win32",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* makeTempBaseDir("che-app-identity-test-");
+        yield* fs.writeFileString(
+          `${baseDir}/package.json`,
+          JSON.stringify({ checodeCommitHash: "abcdef1234567890" }),
+        );
+
+        for (const platform of ["win32", "darwin"] as const) {
+          const aboutCalls: Array<Electron.AboutPanelOptionsOptions> = [];
+          const envLayer = DesktopEnvironment.layer({
+            dirname: "/repo/apps/desktop/dist-electron",
+            homeDirectory: baseDir,
+            platform,
+            processArch: "x64",
+            appVersion: "1.0.0",
+            appPath: baseDir,
+            isPackaged: true,
+            resourcesPath: baseDir,
+            runningUnderArm64Translation: false,
+          }).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                NodeServices.layer,
+                DesktopConfig.layerTest({ CHECODE_HOME: baseDir }),
+              ),
+            ),
+          );
+          const identityLayer = DesktopAppIdentity.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                envLayer,
+                NodeServices.layer,
+                Layer.succeed(DesktopAssets.DesktopAssets, {
+                  iconPaths: Effect.succeed({
+                    ico: Option.none(),
+                    icns: Option.none(),
+                    png: Option.none(),
+                  }),
+                  resolveResourcePath: () => Effect.succeedNone,
+                }),
+                Layer.succeed(ElectronApp.ElectronApp, {
+                  setName: () => Effect.void,
+                  setAppUserModelId: () => Effect.void,
+                  setDockIcon: () => Effect.void,
+                  setAboutPanelOptions: (options: Electron.AboutPanelOptionsOptions) =>
+                    Effect.sync(() => {
+                      aboutCalls.push(options);
+                    }),
+                } as unknown as ElectronApp.ElectronApp["Service"]),
+              ),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
+            yield* identity.configure;
+            assert.equal(aboutCalls.length, 0);
+            yield* identity.configureAboutPanel;
+            if (platform === "win32") {
+              assert.equal(aboutCalls.length, 0);
+            } else {
+              assert.equal(aboutCalls.length, 1);
+              assert.equal(aboutCalls[0]!.version, "abcdef123456");
+            }
+          }).pipe(Effect.provide(identityLayer));
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});

@@ -18,6 +18,7 @@ import * as BrowserSession from "../BrowserSession.ts";
 import { readManagedPolicyFile } from "@cheche/shared/managedPolicyFile";
 import * as DesktopManagedPolicy from "../../app/DesktopManagedPolicy.ts";
 import * as BrowserImport from "./BrowserImport.ts";
+import * as BrowserImportService from "./BrowserImportService.ts";
 import { LinuxBrowserSecretPath } from "./LinuxBrowserSecret.ts";
 import { BROWSER_IMPORT_SOURCES, sourcePathContext } from "./Sources.ts";
 import { symlinksSupported } from "@cheche/shared/testing/symlinks";
@@ -65,7 +66,7 @@ const withImporter = Effect.fnUntraced(function* () {
   yield* fileSystem.makeDirectory(`${root}/Default`, { recursive: true });
   yield* fileSystem.writeFileString(`${root}/Default/Cookies`, "db");
 
-  const importer = yield* BrowserImport.BrowserImport.pipe(
+  const importer = yield* BrowserImportService.BrowserImport.pipe(
     Effect.provide(
       BrowserImport.layer.pipe(
         Layer.provide(layerRejectedBeforeSession),
@@ -141,7 +142,7 @@ describe("BrowserImport.importCookies", () => {
             },
           },
         } as unknown as Session;
-        const importer = yield* BrowserImport.BrowserImport.pipe(
+        const importer = yield* BrowserImportService.BrowserImport.pipe(
           Effect.provide(
             BrowserImport.layer.pipe(
               Layer.provide(
@@ -225,7 +226,7 @@ describe("BrowserImport.importCookies", () => {
         })
         .pipe(Effect.flip);
 
-      assert.instanceOf(error, BrowserImport.BrowserImportFailedError);
+      assert.instanceOf(error, BrowserImportService.BrowserImportFailedError);
       assert.equal(error.reason, "unknownSourceProfile");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -250,7 +251,7 @@ describe("BrowserImport.importCookies", () => {
           })
           .pipe(Effect.flip);
 
-        assert.instanceOf(error, BrowserImport.BrowserImportFailedError);
+        assert.instanceOf(error, BrowserImportService.BrowserImportFailedError);
         assert.equal(error.reason, "browserRunning");
       }).pipe(Effect.provide(NodeServices.layer)),
   );

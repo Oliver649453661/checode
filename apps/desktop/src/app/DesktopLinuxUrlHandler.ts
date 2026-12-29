@@ -1,4 +1,3 @@
-import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -10,6 +9,12 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 import * as DesktopAssets from "./DesktopAssets.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
+import {
+  appImageUrlHandlerPath,
+  DesktopLinuxUrlHandler,
+  renderAppImageUrlHandler,
+  renderUrlHandlerDesktopEntry,
+} from "./DesktopLinuxUrlHandlerEntry.ts";
 import { makeComponentLogger } from "./DesktopObservability.ts";
 
 // AppImage integrators choose the .desktop filename, so setDesktopName cannot identify it for protocol registration.
@@ -50,126 +55,6 @@ export class DesktopLinuxUrlHandlerCacheRefreshError extends Schema.TaggedError<
 
 const isCacheRefreshError = Schema.is(DesktopLinuxUrlHandlerCacheRefreshError);
 
-const escapeDesktopEntryString = (value: string): string =>
-  value
-    .replaceAll("\\", "\\\\")
-    .replaceAll("\n", "\\n")
-    .replaceAll("\r", "\\r")
-    .replaceAll("\t", "\\t");
-
-// Exec values undergo general unescaping then Exec unquoting; escape in reverse order.
-export function escapeDesktopEntryExecArgument(value: string): string {
-  const quoted = value
-    .replaceAll("\\", () => "\\\\")
-    .replaceAll("`", () => "\\`")
-    .replaceAll("$", () => "\\$")
-    .replaceAll('"', () => '\\"')
-    .replaceAll("%", () => "%%");
-  return escapeDesktopEntryString(`"${quoted}"`);
-}
-
-// Legacy xdg-open looks up the first Exec word without unquoting it.
-const escapeUrlHandlerExecTarget = (value: string): string =>
-  /[ \t\n"'\\><~|&;$*?#()`]/.test(value)
-    ? escapeDesktopEntryExecArgument(value)
-    : escapeDesktopEntryString(value.replaceAll("%", "%%"));
-
-// The AppImage integration entry owns the window identity. This
-// hidden URL-only entry must not compete with it for StartupWMClass matching.
-export function renderUrlHandlerDesktopEntry(input: {
-  readonly displayName: string;
-  readonly execTarget: string;
-  readonly scheme: string;
-  readonly iconPath?: string;
-}): string {
-  return [
-    "[Desktop Entry]",
-    "Type=Application",
-    `Name=${escapeDesktopEntryString(input.displayName)}`,
-    `Exec=${escapeUrlHandlerExecTarget(input.execTarget)} %U`,
-    ...(input.iconPath === undefined ? [] : [`Icon=${escapeDesktopEntryString(input.iconPath)}`]),
-    "Terminal=false",
-    "NoDisplay=true",
-    "StartupNotify=false",
-    `MimeType=x-scheme-handler/${input.scheme};`,
-    "",
-  ].join("\n");
-}
-
-function parseUrlHandlerExecTarget(entry: string): string | null {
-  const exec = /^Exec=(.*) %U$/mu.exec(entry)?.[1];
-  if (exec === undefined) return null;
-  const unescaped = exec.replace(/\\([\\nrt])/gu, (_, char: string) =>
-    char === "n" ? "\n" : char === "r" ? "\r" : char === "t" ? "\t" : char,
-  );
-  const quoted = /^"(.*)"$/su.exec(unescaped)?.[1];
-  return (
-    quoted === undefined ? unescaped : quoted.replace(/\\([\\`$"])/gu, (_, char: string) => char)
-  ).replaceAll("%%", "%");
-}
-
-export const appImageUrlHandlerPath = (
-  applicationsDir: string,
-  desktopEntryName: string,
-  join: (...segments: ReadonlyArray<string>) => string,
-): string => join(applicationsDir, "..", desktopEntryName.replace(/\.desktop$/u, ""), "open-url");
-
-const shellWord = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
-
-// The AppImage runtime mounts through setuid fusermount, which no_new_privs callers cannot run.
-// A running app's own mount needs no new one; a cold start extracts instead. /tmp paths outlive
-// the app and anyone can recreate them: reach the mount through /proc/<pid>/root, which stops
-// resolving when our process exits, and extract into a private directory.
-export function renderAppImageUrlHandler(input: {
-  readonly appImagePath: string;
-  readonly executablePath: string;
-  readonly pid: number;
-}): string {
-  return [
-    "#!/bin/sh",
-    "# Written by CheCode: opens links in the AppImage without mounting it again.",
-    `app=${shellWord(input.appImagePath)}`,
-    `exe=${shellWord(input.executablePath)}`,
-    `pid=${input.pid}`,
-    'if [ -O "/proc/$pid" ] && [ "$(readlink "/proc/$pid/exe")" = "$exe" ]; then',
-    '  mount="/proc/$pid/root${exe%/*}"',
-    '  APPDIR="$mount" APPIMAGE="$app" "$mount/AppRun" "$@"',
-    "  status=$?",
-    // 126/127: the app exited before AppRun started, so launch it instead.
-    '  [ "$status" -eq 126 ] || [ "$status" -eq 127 ] || exit "$status"',
-    "fi",
-    "if ! grep -q '^NoNewPrivs:[[:space:]]*1' /proc/self/status 2>/dev/null; then",
-    '  exec "$app" "$@"',
-    "fi",
-    "tmp=$(mktemp -d) || exit 1",
-    'TMPDIR="$tmp" APPIMAGE_EXTRACT_AND_RUN=1 "$app" "$@"',
-    "status=$?",
-    'rm -rf "$tmp"',
-    'exit "$status"',
-    "",
-  ].join("\n");
-}
-
-const APPIMAGE_NAME_VERSION = /\d+\.\d+\.\d+/u;
-
-// An updater from before version-free AppImage names deletes its own file and installs the update
-// beside it under the new name. The previous launch's entry still names the path launchers use.
-export function replacedVersionedAppImagePath(input: {
-  readonly previousEntry: string;
-  readonly appImagePath: string;
-}): string | null {
-  const previous = parseUrlHandlerExecTarget(input.previousEntry);
-  if (previous === null) return null;
-  const previousName = previous.slice(previous.lastIndexOf("/") + 1);
-  const currentName = input.appImagePath.slice(input.appImagePath.lastIndexOf("/") + 1);
-  return previous.startsWith("/") &&
-    previous.slice(0, -previousName.length) === input.appImagePath.slice(0, -currentName.length) &&
-    APPIMAGE_NAME_VERSION.test(previousName) &&
-    !APPIMAGE_NAME_VERSION.test(currentName)
-    ? previous
-    : null;
-}
-
 // Docks may look up the Wayland app id without a desktop entry; icon theme lookups are case-sensitive.
 const LINUX_THEME_ICON_SIZE = "256x256";
 
@@ -180,13 +65,6 @@ function linuxThemeIconNames(desktopEntryName: string): readonly string[] {
 
 const sameBytes = (left: Uint8Array, right: Uint8Array): boolean =>
   left.length === right.length && left.every((byte, index) => byte === right[index]);
-
-export class DesktopLinuxUrlHandler extends Context.Service<
-  DesktopLinuxUrlHandler,
-  {
-    readonly register: Effect.Effect<void>;
-  }
->()("@cheche/desktop/app/DesktopLinuxUrlHandler") {}
 
 /** @public */
 export const make = Effect.gen(function* () {

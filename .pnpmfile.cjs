@@ -32,16 +32,17 @@ module.exports = {
             "an app's deps directory. Change the fork and replace the tarball instead (deps/README.md).",
         );
       }
-      // Windows installs need Linux x64 glibc binaries because WSL shares node_modules.
-      // Keep other platforms native; release scripts set their own architectures.
+      // Local Windows installs include Linux x64 glibc binaries because WSL shares node_modules.
+      // CI and opt-out Windows installs stay native; glibc-only libc avoids pulling Linux musl binaries.
       // oxlint-disable-next-line checode/no-global-process-runtime -- pnpm loads this file before any Effect runtime exists.
       if (process.platform !== "win32") return config;
+      if (process.env.CI === "true" || process.env.CHECODE_NO_WSL_INSTALL === "1") return config;
       return {
         ...config,
         supportedArchitectures: {
           os: ["current", "linux"],
           cpu: ["current", "x64"],
-          libc: ["current", "glibc"],
+          libc: ["glibc"],
         },
       };
     },

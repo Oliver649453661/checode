@@ -426,6 +426,27 @@ interface OpenCodeWake {
   settled: Deferred.Deferred<void>;
 }
 
+const MAX_TRACKED_OPENCODE_MESSAGES = 2_048;
+
+export function pruneOpenCodeMessageHistory(
+  state: {
+    readonly messageRoles: Map<string, "user" | "assistant">;
+    readonly userMessageIds: Set<string>;
+  },
+  maxEntries = MAX_TRACKED_OPENCODE_MESSAGES,
+): void {
+  while (state.messageRoles.size > maxEntries) {
+    const oldest = state.messageRoles.keys().next().value;
+    if (oldest === undefined) break;
+    state.messageRoles.delete(oldest);
+  }
+  while (state.userMessageIds.size > maxEntries) {
+    const oldest = state.userMessageIds.values().next().value;
+    if (oldest === undefined) break;
+    state.userMessageIds.delete(oldest);
+  }
+}
+
 interface OpenCodeThreadState {
   readonly nativeSessionId: string;
   providerThread: OrchestrationV2ProviderThread;
@@ -434,7 +455,7 @@ interface OpenCodeThreadState {
   readonly providerTurns: Map<string, OrchestrationV2ProviderTurn>;
   readonly runtimeRequests: Map<string, OrchestrationV2RuntimeRequest>;
   readonly messageRoles: Map<string, "user" | "assistant">;
-  readonly userMessageIds: Array<string>;
+  readonly userMessageIds: Set<string>;
   parentSubagent: OpenCodeSubagentContext | null;
   // null: a child resumed after a restart, whose next ordinal is recovered from OpenCode.
   nextChildTurnOrdinal: number | null;
@@ -1699,7 +1720,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               providerTurns: new Map(),
               runtimeRequests: new Map(),
               messageRoles: resumedChild?.messageRoles ?? new Map(),
-              userMessageIds: resumedChild?.userMessageIds ?? [],
+              userMessageIds: resumedChild?.userMessageIds ?? new Set(),
               parentSubagent: context,
               nextChildTurnOrdinal,
               nextAdmissionGeneration: 1,
@@ -2436,6 +2457,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     : providerRef(turn.nativeUserMessageId, "weak"),
               });
               state.activeTurn = null;
+              pruneOpenCodeMessageHistory(state);
               if (!turn.isRoot) {
                 yield* emitProviderEvent({
                   type: "node.updated",
@@ -2823,8 +2845,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           }
           const commandReceipt = commandReceipts.get(message.id);
           if (commandReceipt) yield* Deferred.succeed(commandReceipt, undefined);
-          const isNewUserMessage = !state.userMessageIds.includes(message.id);
-          if (isNewUserMessage) state.userMessageIds.push(message.id);
+          const isNewUserMessage = !state.userMessageIds.has(message.id);
+          if (isNewUserMessage) state.userMessageIds.add(message.id);
+          if (state.activeTurn === null) pruneOpenCodeMessageHistory(state);
           let turn = state.activeTurn;
           if (turn === null && state.parentSubagent !== null && isNewUserMessage) {
             turn = yield* createChildTurn(state, message);
@@ -3100,11 +3123,12 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             owner.parentSubagent === null &&
             owner.activeTurn === null &&
             owner.providerThread.appThreadId !== null &&
-            !owner.userMessageIds.includes(event.properties.info.id) &&
+            !owner.userMessageIds.has(event.properties.info.id) &&
             !closing &&
             nativeStreamFailure === null
           ) {
-            owner.userMessageIds.push(event.properties.info.id);
+            owner.userMessageIds.add(event.properties.info.id);
+            pruneOpenCodeMessageHistory(owner);
             owner.wake = {
               events: [event],
               offered: false,
@@ -3485,7 +3509,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             providerTurns: new Map(),
             runtimeRequests: new Map(),
             messageRoles: new Map(),
-            userMessageIds: [],
+            userMessageIds: new Set(),
             parentSubagent,
             nextChildTurnOrdinal: 1,
             nextAdmissionGeneration: 1,

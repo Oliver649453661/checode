@@ -111,7 +111,7 @@ import {
   rootNavigationRef,
 } from "./lib/rootNavigation";
 import { pruneNewTaskFlowStates } from "./features/threads/new-task-flow-state";
-import { pruneNewTaskBranchCheckouts } from "./features/threads/NewTaskDraftRouteScreen";
+import { pruneNewTaskBranchCheckouts } from "./features/threads/new-task-branch-checkout-runtime";
 import { installAppUpdateChecks } from "./features/updates/app-updates";
 import { perfProbe } from "./features/development/perf-probe-hooks";
 
@@ -346,20 +346,19 @@ function AppContent() {
           <SafeAreaProvider>
             <StatusBar barStyle={themeAppearance === "dark" ? "light-content" : "dark-content"} />
             {/* native-stack needs the theme's dark flag to select dark native headers. */}
-            <GlobalVoiceInputControl>
-              <NativeLayoutMetricsProvider>
-                <Navigation
-                  ref={attachRootNavigation}
-                  linking={appLinking}
-                  onReady={handleNavigationReady}
-                  theme={navigationTheme}
-                  onStateChange={handleNavigationStateChange}
-                />
-                <Dialog.Host />
-                <ThreadArrangementHost />
-                <ProjectChipIconRasterizer />
-              </NativeLayoutMetricsProvider>
-            </GlobalVoiceInputControl>
+            <NativeLayoutMetricsProvider>
+              <Navigation
+                ref={attachRootNavigation}
+                linking={appLinking}
+                onReady={handleNavigationReady}
+                theme={navigationTheme}
+                onStateChange={handleNavigationStateChange}
+              />
+              <Dialog.Host />
+              <ThreadArrangementHost />
+              <ProjectChipIconRasterizer />
+            </NativeLayoutMetricsProvider>
+            <GlobalVoiceInputControl />
             <OverlayPortalHost />
           </SafeAreaProvider>
         </KeyboardProvider>

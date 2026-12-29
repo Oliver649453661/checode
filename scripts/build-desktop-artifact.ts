@@ -64,18 +64,6 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 const LINUX_ICON_SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512] as const;
 const DESKTOP_APP_ID = "com.cheche.checode";
-
-/** Redirects electron-builder & Electron zip caches onto D:\Checode\.build-cache on Windows build hosts when unset. */
-export function applyWindowsBuildEnvDefaults(
-  env: NodeJS.ProcessEnv,
-  hasDriveD: boolean,
-): NodeJS.ProcessEnv {
-  if (!hasDriveD) return env;
-  const next = { ...env };
-  next.ELECTRON_BUILDER_CACHE ??= "D:\\Checode\\.build-cache\\electron-builder";
-  next.ELECTRON_CACHE ??= "D:\\Checode\\.build-cache\\electron";
-  return next;
-}
 const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/u;
 
 const BuildPlatform = Schema.Literals(["mac", "linux", "win"]);
@@ -90,6 +78,7 @@ const WorkspaceConfig = Schema.Struct({
 type WorkspaceConfig = typeof WorkspaceConfig.Type;
 
 const StageWorkspaceConfig = Schema.Struct({
+  enableGlobalVirtualStore: Schema.optional(Schema.Boolean),
   supportedArchitectures: Schema.Struct({
     os: Schema.Array(Schema.String),
     cpu: Schema.Array(Schema.String),
@@ -235,6 +224,20 @@ export class MacPasskeySigningConfigurationResolutionError extends Schema.Tagged
 
   override get message(): string {
     return "Failed to resolve macOS passkey signing configuration.";
+  }
+}
+
+export class StagePackageMutationOutsideStageError extends Schema.TaggedError<StagePackageMutationOutsideStageError>()(
+  "StagePackageMutationOutsideStageError",
+  {
+    stageDir: Schema.String,
+    targetPath: Schema.String,
+    resolvedPath: Schema.String,
+    operation: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Refusing to ${this.operation} outside stage directory (${this.stageDir}): ${this.targetPath} resolves to ${this.resolvedPath}`;
   }
 }
 
@@ -997,6 +1000,10 @@ interface StagePackageJson {
 export const STAGE_INSTALL_ARGS = ["install", "--prod"] as const;
 export const DESKTOP_ELECTRON_LANGUAGES = ["en-US"] as const;
 export const DESKTOP_FILE_EXCLUSIONS = [
+  // Staging install metadata and patches are only needed during `vp install --prod`.
+  "!patches",
+  "!patches/**/*",
+  "!pnpm-workspace.yaml",
   // Cursor walks from argv[1] to platform assets; helpers and native addons need real paths outside ASAR.
   "!**/node_modules/@cursor/sdk-*/**/*",
   "!apps/desktop/prod-resources/cursor-sdk",
@@ -1019,12 +1026,15 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!apps/desktop/prod-resources/windows-server/**/*",
   "!apps/desktop/prod-resources/wsl-runtime.tar.gz",
   "!apps/desktop/prod-resources/wsl-runtime.tar.gz.sha256",
-  // Build-time installer/packaging assets are not used at runtime inside app.asar.
+  // Build-time installer/packaging assets and extraResources helpers are not used inside app.asar (keep icon.png & icon.ico).
   "!apps/desktop/prod-resources/dmg",
   "!apps/desktop/prod-resources/dmg/**/*",
   "!apps/desktop/prod-resources/installer.nsh",
   "!apps/desktop/prod-resources/linux",
   "!apps/desktop/prod-resources/linux/**/*",
+  "!apps/desktop/prod-resources/{kde-capture,hyprland-capture,icons}",
+  "!apps/desktop/prod-resources/{kde-capture,hyprland-capture,icons}/**/*",
+  "!apps/desktop/prod-resources/icon.icns",
   // Native binaries for keyring and clerk passkeys are staged beside their loaders; skip duplicate subpackage copies.
   "!**/node_modules/@napi-rs/keyring-*/**/*.node",
   "!**/node_modules/@clerk/electron-passkeys-*/**/*.node",
@@ -1033,14 +1043,18 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!apps/desktop/gnome-extension",
   "!apps/desktop/gnome-extension/**/*",
 ] as const;
-// Windows terminal helpers cannot run on macOS and slow signing and notarization.
-export const MAC_FILE_EXCLUSIONS = [
+const WINDOWS_PTY_FILE_EXCLUSIONS = [
   "!**/node_modules/node-pty/prebuilds/win32-*/**/*",
   "!**/node_modules/node-pty/third_party/conpty/**/*",
 ] as const;
-// Linux builds node-pty from source; its prebuilds target other platforms.
+// Windows and Linux terminal helpers cannot run on macOS and slow signing and notarization.
+export const MAC_FILE_EXCLUSIONS = [
+  ...WINDOWS_PTY_FILE_EXCLUSIONS,
+  "!**/node_modules/node-pty/prebuilds/linux-*/**/*",
+] as const;
+// Linux builds use only the target Linux architecture; drop other platforms' prebuilds.
 export const LINUX_FILE_EXCLUSIONS = [
-  ...MAC_FILE_EXCLUSIONS,
+  ...WINDOWS_PTY_FILE_EXCLUSIONS,
   "!**/node_modules/node-pty/prebuilds/darwin-*/**/*",
 ] as const;
 
@@ -1053,6 +1067,15 @@ export function resolveMacFileExclusions(arch?: typeof BuildArch.Type) {
 
   const unusedArch = arch === "arm64" ? "x64" : "arm64";
   return [...MAC_FILE_EXCLUSIONS, `!**/node_modules/**/prebuilds/darwin-${unusedArch}/**/*`];
+}
+
+export function resolveLinuxFileExclusions(arch?: typeof BuildArch.Type) {
+  if (arch === undefined || arch === "universal") {
+    return [...LINUX_FILE_EXCLUSIONS];
+  }
+
+  const unusedArch = arch === "arm64" ? "x64" : "arm64";
+  return [...LINUX_FILE_EXCLUSIONS, `!**/node_modules/**/prebuilds/linux-${unusedArch}/**/*`];
 }
 // Large ASAR sidecars avoid NSIS extracting thousands of loose files during installs and updates.
 export const WINDOWS_SERVER_ASAR_RESOURCE = "server.asar";
@@ -1068,6 +1091,10 @@ export const WINDOWS_SERVER_ASAR_UNPACK_GLOBS = [
 ] as const;
 // Keep sidecar exclusions aligned with the app; .bin symlinks are unused and unsupported by ASAR extraction.
 export const WINDOWS_SERVER_ASAR_IGNORE_GLOBS = [
+  "patches",
+  "patches/**",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
   "**/node_modules/@cursor/sdk-*",
   "**/node_modules/@cursor/sdk-*/**",
   "**/node_modules/@anthropic-ai/claude-agent-sdk-*",
@@ -1075,20 +1102,23 @@ export const WINDOWS_SERVER_ASAR_IGNORE_GLOBS = [
   "**/node_modules/.bin",
   "**/node_modules/.bin/**",
   "**/*.map",
+  "**/*.pdb",
+  "**/*.d.{ts,cts,mts}",
+  "**/node_modules/node-pty/prebuilds/{darwin,linux}-*",
+  "**/node_modules/node-pty/prebuilds/{darwin,linux}-*/**",
+  "**/node_modules/node-pty/{third_party,build}",
+  "**/node_modules/node-pty/{third_party,build}/**",
 ] as const;
 
 export function resolveWindowsServerAsarIgnoreGlobs(arch: typeof BuildArch.Type) {
   const unusedArch = arch === "arm64" ? "x64" : "arm64";
   const unusedPrebuild = `**/node_modules/node-pty/prebuilds/win32-${unusedArch}`;
-  const unusedConpty = `**/node_modules/node-pty/third_party/conpty/*/win10-${unusedArch}`;
   const unusedIa32Ffi = "**/node_modules/@yuuang/ffi-rs-win32-ia32-msvc";
 
   return [
     ...WINDOWS_SERVER_ASAR_IGNORE_GLOBS,
     unusedPrebuild,
     `${unusedPrebuild}/**`,
-    unusedConpty,
-    `${unusedConpty}/**`,
     unusedIa32Ffi,
     `${unusedIa32Ffi}/**`,
   ];
@@ -1486,6 +1516,201 @@ export function resolveMergedStageDependencies(input: {
   };
 }
 
+export const assertStagedPathWithinStageDir = Effect.fn("assertStagedPathWithinStageDir")(
+  function* (stageDir: string, targetPath: string, operation: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const resolvedStageDir = yield* fs.realPath(stageDir);
+    const resolvedPath = yield* fs.realPath(targetPath);
+    const relativePath = path.relative(resolvedStageDir, resolvedPath);
+    if (
+      relativePath === "" ||
+      relativePath === ".." ||
+      relativePath.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relativePath)
+    ) {
+      return yield* new StagePackageMutationOutsideStageError({
+        stageDir: resolvedStageDir,
+        targetPath,
+        resolvedPath,
+        operation,
+      });
+    }
+    return resolvedPath;
+  },
+);
+
+// The server uses createRequire for both SDK entry points, even in the CLI archive.
+export const pruneCursorSdkBuilds = Effect.fn("pruneCursorSdkBuilds")(function* (
+  stageDir: string,
+  options?: { readonly failOnExternal?: boolean },
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const sdkDist = path.join(stageDir, "node_modules/@cursor/sdk/dist");
+  if (!(yield* fs.exists(path.join(sdkDist, "cjs/index.js")))) return;
+  const dist = yield* assertStagedPathWithinStageDir(
+    stageDir,
+    sdkDist,
+    "prune Cursor SDK builds",
+  ).pipe(
+    Effect.catchTags({
+      StagePackageMutationOutsideStageError: (error) =>
+        options?.failOnExternal ? Effect.fail(error) : Effect.succeed(null),
+    }),
+  );
+  if (dist === null) return;
+  for (const build of ["esm", "bundled"]) {
+    yield* fs.remove(path.join(dist, build), { recursive: true, force: true });
+  }
+});
+
+export const STAGED_INSTALL_ARTIFACTS = [
+  "patches",
+  "pnpm-workspace.yaml",
+  "pnpm-lock.yaml",
+  "node_modules/.modules.yaml",
+  "node_modules/.pnpm-workspace-state-v1.json",
+] as const;
+
+export const cleanStagedInstallArtifacts = Effect.fn("cleanStagedInstallArtifacts")(function* (
+  stageDir: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  for (const entry of STAGED_INSTALL_ARTIFACTS) {
+    yield* fs.remove(path.join(stageDir, entry), { recursive: true, force: true });
+  }
+});
+
+/** Copies only patch files referenced by staged dependencies instead of the entire patches/ tree. */
+export const stagePatchFiles = Effect.fn("stagePatchFiles")(function* (
+  repoRoot: string,
+  stageDir: string,
+  patchedDependencies: Readonly<Record<string, string>>,
+) {
+  const patchPaths = new Set(Object.values(patchedDependencies));
+  if (patchPaths.size === 0) return;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const resolvedRepoRoot = yield* fs.realPath(repoRoot);
+  const resolvedStageDir = yield* fs.realPath(stageDir);
+  for (const relativePatchPath of patchPaths) {
+    const sourcePath = path.resolve(resolvedRepoRoot, relativePatchPath);
+    const targetPath = path.resolve(resolvedStageDir, relativePatchPath);
+    const relativeTarget = path.relative(resolvedStageDir, targetPath);
+    if (
+      relativeTarget === "" ||
+      relativeTarget === ".." ||
+      relativeTarget.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relativeTarget)
+    ) {
+      return yield* new StagePackageMutationOutsideStageError({
+        stageDir: resolvedStageDir,
+        targetPath,
+        resolvedPath: targetPath,
+        operation: "stage patch file",
+      });
+    }
+    yield* fs.makeDirectory(path.dirname(targetPath), { recursive: true });
+    yield* fs.copyFile(sourcePath, targetPath);
+  }
+});
+
+const stagedRuntimeExtras = {
+  "node-pty": ["test", "tests"],
+  "playwright-core": ["lib/vite", "types"],
+  "speech-rule-engine": ["js", "mjs"],
+  undici: ["docs", "test", "tests"],
+  // Zod exports TypeScript sources. Its v3 benchmarks import a helper from tests.
+  zod: [
+    "src/v3/tests",
+    "src/v3/benchmarks",
+    "src/v4/classic/tests",
+    "src/v4/core/tests",
+    "src/v4/mini/tests",
+  ],
+};
+
+export const pruneStagedRuntime = Effect.fn("pruneStagedRuntime")(function* (
+  stageDir: string,
+  options?: {
+    readonly failOnExternal?: boolean;
+    readonly target?: {
+      readonly platform: typeof BuildPlatform.Type;
+      readonly arch: typeof BuildArch.Type;
+    };
+  },
+) {
+  yield* pruneCursorSdkBuilds(stageDir, options);
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fs.realPath(stageDir);
+  for (const [name, extras] of Object.entries(stagedRuntimeExtras)) {
+    const entry = path.join(root, "node_modules", name);
+    if (!(yield* fs.exists(entry))) continue;
+    const dir = yield* assertStagedPathWithinStageDir(
+      root,
+      entry,
+      `prune ${name} runtime files`,
+    ).pipe(
+      Effect.catchTags({
+        StagePackageMutationOutsideStageError: (error) =>
+          options?.failOnExternal ? Effect.fail(error) : Effect.succeed(null),
+      }),
+    );
+    if (
+      dir === null ||
+      path.basename(dir) !== name ||
+      path.basename(path.dirname(dir)) !== "node_modules"
+    ) {
+      continue;
+    }
+    for (const extra of extras) {
+      const target = path.join(dir, extra);
+      // A nested path may pass through a link even when the package root is local.
+      if (!(yield* fs.exists(target)) || (yield* fs.realPath(target)) !== target) continue;
+      yield* fs.remove(target, { recursive: true, force: true });
+    }
+    if (name !== "node-pty") continue;
+    const lib = path.join(dir, "lib");
+    if ((yield* fs.exists(lib)) && (yield* fs.realPath(lib)) === lib) {
+      for (const file of yield* fs.readDirectory(lib, { recursive: true })) {
+        if (!file.endsWith(".test.js")) continue;
+        const target = path.join(lib, file);
+        if ((yield* fs.realPath(target)) === target) yield* fs.remove(target);
+      }
+    }
+    const prebuilds = path.join(dir, "prebuilds");
+    if ((yield* fs.exists(prebuilds)) && (yield* fs.realPath(prebuilds)) === prebuilds) {
+      for (const file of yield* fs.readDirectory(prebuilds, { recursive: true })) {
+        if (!file.endsWith(".pdb")) continue;
+        const target = path.join(prebuilds, file);
+        if ((yield* fs.realPath(target)) === target) yield* fs.remove(target);
+      }
+    }
+    // Windows prebuilds bundle conpty.dll and OpenConsole.exe beside conpty.node, making source/third_party copies redundant.
+    if (options?.target?.platform === "win" && options.target.arch !== "universal") {
+      const conptyPrebuild = path.join(
+        dir,
+        "prebuilds",
+        `win32-${options.target.arch}`,
+        "conpty.node",
+      );
+      if (
+        (yield* fs.exists(conptyPrebuild)) &&
+        (yield* fs.realPath(conptyPrebuild)) === conptyPrebuild
+      ) {
+        for (const redundantConpty of ["third_party/conpty", "build/Release/conpty"]) {
+          const target = path.join(dir, redundantConpty);
+          if (!(yield* fs.exists(target)) || (yield* fs.realPath(target)) !== target) continue;
+          yield* fs.remove(target, { recursive: true, force: true });
+        }
+      }
+    }
+  }
+});
+
 /** Cursor's helper lookup falls through the archive to this real resources tree. */
 export const stageCursorSdkPlatformPackages = Effect.fn("stageCursorSdkPlatformPackages")(
   function* (nodeModulesDir: string, destination: string) {
@@ -1568,7 +1793,11 @@ const stageKeyringNativeBinaries = Effect.fn("stageKeyringNativeBinaries")(funct
   const packageEntryPath = yield* fs.realPath(
     path.join(stageAppDir, "node_modules", "@napi-rs", "keyring", "index.js"),
   );
-  const packageDir = path.dirname(packageEntryPath);
+  const packageDir = yield* assertStagedPathWithinStageDir(
+    stageAppDir,
+    path.dirname(packageEntryPath),
+    "stage keyring native binaries",
+  );
   const packageRequire = NodeModule.createRequire(packageEntryPath);
 
   for (const artifact of resolveKeyringNativeArtifacts(platform, arch)) {
@@ -1599,7 +1828,11 @@ const stageClerkPasskeyNativeBinaries = Effect.fn("stageClerkPasskeyNativeBinari
   const packageEntryPath = yield* fs.realPath(
     path.join(stageAppDir, "node_modules", "@clerk", "electron-passkeys", "index.js"),
   );
-  const packageDir = path.dirname(packageEntryPath);
+  const packageDir = yield* assertStagedPathWithinStageDir(
+    stageAppDir,
+    path.dirname(packageEntryPath),
+    "stage Clerk passkey native binaries",
+  );
   const packageRequire = NodeModule.createRequire(packageEntryPath);
 
   for (const artifact of resolveClerkPasskeyNativeArtifacts(platform, arch)) {
@@ -1643,6 +1876,8 @@ export function createStageWorkspaceConfig(input: {
         };
 
   return {
+    // Staging mutates installed packages in place; never link into a shared global virtual store.
+    enableGlobalVirtualStore: false,
     supportedArchitectures,
     ...(allowBuilds && Object.keys(allowBuilds).length > 0 ? { allowBuilds } : {}),
     ...(patchedDependencies && Object.keys(patchedDependencies).length > 0
@@ -2878,7 +3113,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       ...(platform === "mac"
         ? resolveMacFileExclusions(arch)
         : platform === "linux"
-          ? LINUX_FILE_EXCLUSIONS
+          ? resolveLinuxFileExclusions(arch)
           : []),
     ],
     directories: {
@@ -3264,9 +3499,7 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
     path.join(serverStageDir, "pnpm-workspace.yaml"),
     sidecarWorkspaceConfigString,
   );
-  if (Object.keys(sidecarPatchedDependencies).length > 0) {
-    yield* fs.copy(path.join(input.repoRoot, "patches"), path.join(serverStageDir, "patches"));
-  }
+  yield* stagePatchFiles(input.repoRoot, serverStageDir, sidecarPatchedDependencies);
 
   yield* Effect.log("[desktop-artifact] Installing server sidecar runtime externals...");
   const installCommand = yield* resolveSpawnCommand("vp", [...STAGE_INSTALL_ARGS]);
@@ -3277,7 +3510,12 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
     }),
     { label: "vp install --prod (server sidecar)", verbose: input.verbose },
   );
+  yield* cleanStagedInstallArtifacts(serverStageDir);
 
+  yield* pruneStagedRuntime(serverStageDir, {
+    failOnExternal: true,
+    target: { platform: "win", arch: input.arch },
+  });
   yield* Effect.log("[desktop-artifact] Packing server.asar...");
   yield* fs.makeDirectory(path.dirname(input.asarPath), { recursive: true });
   yield* packWindowsServerAsar({
@@ -4198,9 +4436,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     stageWorkspaceConfigString,
   );
 
-  if (Object.keys(stagePatchedDependencies).length > 0) {
-    yield* fs.copy(path.join(repoRoot, "patches"), path.join(stageAppDir, "patches"));
-  }
+  yield* stagePatchFiles(repoRoot, stageAppDir, stagePatchedDependencies);
 
   yield* Effect.log("[desktop-artifact] Installing staged production dependencies...");
   const installCommand = yield* resolveSpawnCommand("vp", [...STAGE_INSTALL_ARGS]);
@@ -4211,8 +4447,15 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     }),
     { label: "vp install --prod", verbose: options.verbose },
   );
+  yield* cleanStagedInstallArtifacts(stageAppDir);
   yield* stageClerkPasskeyNativeBinaries(stageAppDir, options.platform, options.arch);
   yield* stageKeyringNativeBinaries(stageAppDir, options.platform, options.arch);
+  if (options.platform !== "win") {
+    yield* pruneStagedRuntime(stageAppDir, {
+      failOnExternal: true,
+      target: { platform: options.platform, arch: options.arch },
+    });
+  }
 
   if (options.platform === "win" && windowsServerAsarPath) {
     yield* stageWindowsServerSidecar({

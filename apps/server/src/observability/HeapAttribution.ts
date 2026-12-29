@@ -1,11 +1,20 @@
 // @effect-diagnostics nodeBuiltinImport:off - only node:v8 exposes a heap reading cheap enough to take per span.
 import * as NodeV8 from "node:v8";
 
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import * as References from "effect/References";
 import type * as Scope from "effect/Scope";
 import * as Tracer from "effect/Tracer";
+
+/** Opt a root span out of heap-growth sampling via Effect span `annotations`. */
+export const SkipHeapAttribution = Context.Reference<boolean>(
+  "che/server/observability/HeapAttribution/SkipHeapAttribution",
+  { defaultValue: () => false },
+);
+
+const hasActiveLocalParent = (parent: Option.Option<Tracer.AnySpan>): boolean =>
+  Option.isSome(parent) && parent.value._tag === "Span" && parent.value.status._tag === "Started";
 
 const MB = 1024 * 1024;
 // Smaller growth is noise from concurrent fibers; an attribute on every span would bloat exports.
@@ -42,13 +51,13 @@ export const make = (tracer: Tracer.Tracer, heapUsed: () => number = readHeapUse
       ...(tracer.context === undefined ? {} : { context: tracer.context }),
       span(options) {
         const span = tracer.span(options);
-        // Skip per-query sqlite and routine child spans; root/parent spans already capture their heap growth.
+        // Active root spans already capture child growth; skip child, sqlite, spike, and opted-out spans.
         if (
           options.name === "sqlite" ||
-          (Option.isSome(options.parent) &&
-            options.annotations.mapUnsafe.get(References.TracerSpanAnnotations.key)?.[
-              "che.trace.routine"
-            ] === true)
+          options.name === "BATCH sqlite" ||
+          options.name === "server.heap.spike" ||
+          hasActiveLocalParent(options.parent) ||
+          Context.get(options.annotations, SkipHeapAttribution)
         ) {
           return span;
         }

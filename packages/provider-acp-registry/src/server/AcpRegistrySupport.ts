@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Streaming gunzip tar validation uses Node zlib.
+import * as NodeZlib from "node:zlib";
+
 import {
   ACP_REGISTRY_MAX_AGENTS,
   AcpRegistryOperationError,
@@ -20,6 +23,7 @@ import {
   resolveSpawnCommand,
   SpawnExecutableResolution,
 } from "@cheche/shared/shell";
+import { isProcessAlive } from "@cheche/provider-core/server/processGroup";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -54,6 +58,10 @@ const ACP_REGISTRY_URL = "https://cdn.agentclientprotocol.com/registry/v1/latest
 
 const MAX_REGISTRY_BYTES = 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES = 10_000;
+const MAX_ARCHIVE_NESTING_DEPTH = 32;
+const MAX_EXTRACTED_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
+const MAX_TAR_META_BYTES = 1024 * 1024;
 const MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024;
 // Install errors become the provider status message; npm and uv print the actionable error last.
 const MAX_COMMAND_ERROR_TAIL_CHARS = 1_000;
@@ -64,6 +72,16 @@ const MAX_PACKAGE_MANIFEST_BYTES = 1024 * 1024;
 const DEFAULT_SEARCH_LIMIT = 20;
 const REGISTRY_REQUEST_TIMEOUT = "30 seconds";
 // Searches reuse an index fetched this recently; prepare always fetches the latest.
+const InstallLockPayload = Schema.fromJsonString(
+  Schema.Struct({
+    pid: Schema.Number,
+    nonce: Schema.String,
+    createdAtMs: Schema.Number,
+  }),
+);
+const encodeInstallLockPayload = Schema.encodeSync(InstallLockPayload);
+const decodeInstallLockPayload = Schema.decodeUnknownOption(InstallLockPayload);
+
 const REGISTRY_SEARCH_MAX_AGE_MS = 5 * 60 * 1_000;
 const ARCHIVE_REQUEST_TIMEOUT = "20 minutes";
 const PACKAGE_INSTALL_TIMEOUT = "20 minutes";
@@ -578,6 +596,7 @@ export interface AcpRegistryCatalogOptions {
   /** Owns the temp files of agents whose unpacker cannot clean up after a kill. */
   readonly runtimeTempDir?: string;
   readonly registryUrl?: string;
+  readonly maxExtractedBytes?: number;
 }
 
 // Unpacks about 140 MB into TEMP on every launch and cannot remove it when the process is killed.
@@ -587,6 +606,8 @@ const INSTALL_LOCK_RETRY_COUNT = 300;
 const INSTALL_LOCK_RETRY_DELAY = "100 millis";
 const INSTALL_LOCK_STALE_MS = 5 * 60 * 1_000;
 const PREPARED_BINARY_RESERVATION_MS = 30 * 1_000;
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [25, 75, 150, 300, 500] as const;
+const wallClock = Clock.Clock.defaultValue();
 
 function registryLaunchIdentity(input: {
   readonly version: string | null;
@@ -631,12 +652,583 @@ function normalizeRegistryCommandPath(command: string): ReadonlyArray<string> | 
   return segments;
 }
 
-function validateArchiveEntries(output: string): boolean {
-  return output
-    .split(/\r?\n/u)
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0)
-    .every((entry) => entry === "./" || normalizeRegistryCommandPath(entry) !== undefined);
+function isSafeArchiveEntryPath(rawEntryName: string): boolean {
+  if (rawEntryName.length === 0 || rawEntryName.includes("\0")) return false;
+  const normalized = rawEntryName.replaceAll("\\", "/");
+  if (normalized === "." || normalized === "./") return true;
+  if (normalized.startsWith("/") || /^[A-Za-z]:/u.test(normalized)) return false;
+  const segments = normalized.split("/");
+  if (segments.length > MAX_ARCHIVE_NESTING_DEPTH) return false;
+  return !segments.some((segment) => segment === "..");
+}
+
+function isTransientWindowsRenameError(error: PlatformError.PlatformError): boolean {
+  if (
+    error.reason._tag === "PermissionDenied" ||
+    error.reason._tag === "Busy" ||
+    error.reason._tag === "Unknown"
+  ) {
+    return true;
+  }
+  const cause = error.reason.cause as NodeJS.ErrnoException | undefined;
+  return cause?.code === "EPERM" || cause?.code === "EBUSY" || cause?.code === "EACCES";
+}
+
+function readTarOctalOrBase256(header: Uint8Array, start: number, length: number): number | null {
+  const first = header[start];
+  if (first === undefined) return null;
+  if ((first & 0x80) !== 0) {
+    let value = BigInt(first & 0x7f);
+    for (let index = start + 1; index < start + length; index += 1) {
+      value = (value << 8n) | BigInt(header[index] ?? 0);
+    }
+    return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null;
+  }
+  const raw = Buffer.from(header.subarray(start, start + length))
+    .toString("ascii")
+    .replace(/\0.*$/u, "")
+    .trim();
+  if (raw.length === 0) return 0;
+  if (!/^[0-7]+$/u.test(raw)) return null;
+  const parsed = Number.parseInt(raw, 8);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function readTarString(header: Uint8Array, start: number, length: number): string {
+  let end = start;
+  const limit = start + length;
+  while (end < limit && header[end] !== 0) end += 1;
+  return Buffer.from(header.subarray(start, end)).toString("utf8");
+}
+
+function verifyTarHeaderChecksum(header: Uint8Array): boolean {
+  const stored = readTarOctalOrBase256(header, 148, 8);
+  if (stored === null) return false;
+  let unsignedSum = 0;
+  let signedSum = 0;
+  for (let index = 0; index < 512; index += 1) {
+    const byte = index >= 148 && index < 156 ? 0x20 : header[index]!;
+    unsignedSum += byte;
+    signedSum += byte < 128 ? byte : byte - 256;
+  }
+  return stored === unsignedSum || stored === signedSum;
+}
+
+function parsePaxRecords(payload: Uint8Array): {
+  readonly path?: string;
+  readonly size?: number;
+  readonly hasLinkPath: boolean;
+} | null {
+  const text = Buffer.from(payload).toString("utf8");
+  let offset = 0;
+  let pathOverride: string | undefined;
+  let sizeOverride: number | undefined;
+  let hasLinkPath = false;
+  while (offset < text.length) {
+    const space = text.indexOf(" ", offset);
+    if (space === -1) return null;
+    const recordLen = Number.parseInt(text.slice(offset, space), 10);
+    if (!Number.isSafeInteger(recordLen) || recordLen <= 0) return null;
+    // PAX lengths are in UTF-8 bytes, but ASCII keys/lengths suffice for header splitting;
+    // advance by byte count accurately via Buffer.
+    const recordStartBytes = Buffer.byteLength(text.slice(0, offset), "utf8");
+    const recordBuf = payload.subarray(recordStartBytes, recordStartBytes + recordLen);
+    if (recordBuf.length < recordLen) return null;
+    const recordText = Buffer.from(recordBuf).toString("utf8");
+    const eq = recordText.indexOf("=");
+    if (eq === -1) return null;
+    const sp = recordText.indexOf(" ");
+    const key = recordText.slice(sp + 1, eq);
+    const value = recordText.slice(eq + 1).replace(/\n$/u, "");
+    if (key === "path") pathOverride = value;
+    else if (key === "linkpath") hasLinkPath = true;
+    else if (key === "size") {
+      const parsedSize = Number(value);
+      if (!Number.isSafeInteger(parsedSize) || parsedSize < 0) return null;
+      sizeOverride = parsedSize;
+    }
+    offset += recordText.length;
+  }
+  return {
+    ...(pathOverride === undefined ? {} : { path: pathOverride }),
+    ...(sizeOverride === undefined ? {} : { size: sizeOverride }),
+    hasLinkPath,
+  };
+}
+
+/**
+ * Stream-decompresses a `.tar.gz` archive in memory without writing to disk, enforcing entry
+ * count, uncompressed byte cap, safe paths, and an allowlist of regular files and directories.
+ */
+const inspectTarGzArchive = Effect.fn("AcpRegistryCatalog.inspectTarGzArchive")(function* (
+  fileSystem: FileSystem.FileSystem,
+  archivePath: string,
+  maxExtractedBytes: number,
+  agentId: string,
+) {
+  const invalid = (detail: string) => new AcpRegistryError({ reason: "archive_invalid", detail });
+  let expandedBytes = 0;
+  let extractedFileBytes = 0;
+  let entries = 0;
+  let metaHeaders = 0;
+  let zeroBlocks = 0;
+  let remainder: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+  let skipBytes = 0;
+  let collectingMeta: {
+    readonly kind: "pax" | "gnu-longname";
+    readonly remaining: number;
+    readonly chunks: Array<Buffer>;
+  } | null = null;
+  let pendingPax: {
+    readonly path?: string;
+    readonly size?: number;
+    readonly hasLinkPath: boolean;
+  } | null = null;
+  let pendingLongName: string | null = null;
+
+  const processHeader = (block: Uint8Array) => {
+    if (block.every((byte) => byte === 0)) {
+      zeroBlocks += 1;
+      return;
+    }
+    zeroBlocks = 0;
+    if (!verifyTarHeaderChecksum(block)) {
+      throw invalid(`ACP Registry agent ${agentId} tar archive has a corrupt header.`);
+    }
+    const typeCode = block[156]!;
+    const typeChar = String.fromCharCode(typeCode);
+    const rawSize = readTarOctalOrBase256(block, 124, 12);
+    if (rawSize === null || rawSize < 0) {
+      throw invalid(`ACP Registry agent ${agentId} tar archive has an invalid entry size.`);
+    }
+    const paddedBytes = Math.ceil(rawSize / 512) * 512;
+
+    if (typeChar === "x" || typeChar === "g" || typeChar === "L") {
+      metaHeaders += 1;
+      if (metaHeaders > MAX_ARCHIVE_ENTRIES * 2) {
+        throw invalid(
+          `ACP Registry agent ${agentId} tar archive metadata headers exceed safety limit.`,
+        );
+      }
+      if (rawSize > MAX_TAR_META_BYTES) {
+        throw invalid(`ACP Registry agent ${agentId} tar archive metadata exceeds safety limit.`);
+      }
+      if (typeChar === "g") {
+        skipBytes = paddedBytes;
+      } else {
+        collectingMeta = {
+          kind: typeChar === "x" ? "pax" : "gnu-longname",
+          remaining: rawSize,
+          chunks: [],
+        };
+        skipBytes = paddedBytes - rawSize;
+      }
+      return;
+    }
+
+    entries += 1;
+    if (entries > MAX_ARCHIVE_ENTRIES) {
+      throw invalid(
+        `ACP Registry agent ${agentId} archive exceeds ${MAX_ARCHIVE_ENTRIES} entries.`,
+      );
+    }
+
+    // Only regular files ('0', '\0') and directories ('5') are allowed; symlinks/hardlinks/devices fail.
+    const isRegularFile = typeChar === "0" || typeCode === 0;
+    const isDirectory = typeChar === "5";
+    if (!isRegularFile && !isDirectory) {
+      throw invalid(
+        `ACP Registry agent ${agentId} archive contains an unsafe entry type '${typeChar}'.`,
+      );
+    }
+
+    const pax = pendingPax;
+    const longName = pendingLongName;
+    pendingPax = null;
+    pendingLongName = null;
+    if (pax?.hasLinkPath) {
+      throw invalid(`ACP Registry agent ${agentId} archive contains a symbolic or hard link.`);
+    }
+
+    const rawName = readTarString(block, 0, 100);
+    const magic = readTarString(block, 257, 6);
+    const prefix = magic.startsWith("ustar") ? readTarString(block, 345, 155) : "";
+    const entryName =
+      pax?.path ?? longName ?? (prefix.length > 0 ? `${prefix}/${rawName}` : rawName);
+    if (!isSafeArchiveEntryPath(entryName)) {
+      throw invalid(
+        `ACP Registry agent ${agentId} archive contains an unsafe path '${entryName}'.`,
+      );
+    }
+
+    const effectiveSize = pax?.size ?? rawSize;
+    if (isRegularFile) {
+      extractedFileBytes += effectiveSize;
+      if (extractedFileBytes > maxExtractedBytes) {
+        throw invalid(
+          `ACP Registry agent ${agentId} archive exceeds extracted size cap (${maxExtractedBytes} bytes).`,
+        );
+      }
+    }
+    skipBytes = Math.ceil(effectiveSize / 512) * 512;
+  };
+
+  const processDecompressedChunk = (chunk: Buffer) => {
+    expandedBytes += chunk.byteLength;
+    if (expandedBytes > maxExtractedBytes + 1024 * 1024) {
+      throw invalid(
+        `ACP Registry agent ${agentId} archive exceeds decompressed size cap (${maxExtractedBytes} bytes).`,
+      );
+    }
+    const data = remainder.length > 0 ? Buffer.concat([remainder, chunk]) : chunk;
+    remainder = Buffer.alloc(0);
+    let offset = 0;
+
+    while (offset < data.length) {
+      if (collectingMeta !== null) {
+        const take = Math.min(collectingMeta.remaining, data.length - offset);
+        collectingMeta.chunks.push(Buffer.from(data.subarray(offset, offset + take)));
+        offset += take;
+        const left = collectingMeta.remaining - take;
+        if (left > 0) {
+          collectingMeta = { ...collectingMeta, remaining: left };
+          break;
+        }
+        const payload = Buffer.concat(collectingMeta.chunks);
+        if (collectingMeta.kind === "pax") {
+          const parsed = parsePaxRecords(payload);
+          if (parsed === null) {
+            throw invalid(`ACP Registry agent ${agentId} tar archive has malformed PAX header.`);
+          }
+          pendingPax = parsed;
+        } else {
+          pendingLongName = payload.toString("utf8").replace(/\0+$/u, "");
+        }
+        collectingMeta = null;
+        continue;
+      }
+      if (skipBytes > 0) {
+        const skip = Math.min(skipBytes, data.length - offset);
+        offset += skip;
+        skipBytes -= skip;
+        continue;
+      }
+      if (data.length - offset < 512) {
+        remainder = Buffer.from(data.subarray(offset));
+        break;
+      }
+      const block = data.subarray(offset, offset + 512);
+      offset += 512;
+      if (zeroBlocks >= 2) continue;
+      processHeader(block);
+    }
+  };
+
+  const gunzip = NodeZlib.createGunzip();
+  let failure: unknown;
+  const completed = new Promise<
+    { readonly ok: true } | { readonly ok: false; readonly error: unknown }
+  >((resolve) => {
+    let settled = false;
+    const done = (
+      result: { readonly ok: true } | { readonly ok: false; readonly error: unknown },
+    ) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    gunzip.on("data", (chunk: Buffer) => {
+      if (failure !== undefined) return;
+      try {
+        processDecompressedChunk(chunk);
+      } catch (error) {
+        failure = error;
+        gunzip.destroy();
+        done({ ok: false, error });
+      }
+    });
+    gunzip.once("error", (error) => {
+      failure ??= error;
+      done({ ok: false, error: failure });
+    });
+    gunzip.once("end", () => {
+      if (failure !== undefined) {
+        done({ ok: false, error: failure });
+        return;
+      }
+      if (remainder.length > 0 || skipBytes > 0 || collectingMeta !== null) {
+        done({
+          ok: false,
+          error: invalid(`ACP Registry agent ${agentId} tar archive is truncated.`),
+        });
+        return;
+      }
+      done({ ok: true });
+    });
+    gunzip.once("close", () => {
+      if (failure !== undefined) done({ ok: false, error: failure });
+    });
+  });
+
+  const feed = fileSystem.stream(archivePath).pipe(
+    Stream.runForEach((chunk) =>
+      Effect.tryPromise({
+        try: () =>
+          new Promise<void>((resolve, reject) => {
+            if (failure !== undefined) {
+              reject(failure);
+              return;
+            }
+            if (gunzip.write(chunk)) {
+              resolve();
+              return;
+            }
+            const onDrain = () => {
+              cleanup();
+              resolve();
+            };
+            const onError = (error: Error) => {
+              cleanup();
+              reject(failure ?? error);
+            };
+            const onClose = () => {
+              cleanup();
+              if (failure !== undefined) reject(failure);
+              else resolve();
+            };
+            const cleanup = () => {
+              gunzip.off("drain", onDrain);
+              gunzip.off("error", onError);
+              gunzip.off("close", onClose);
+            };
+            gunzip.once("drain", onDrain);
+            gunzip.once("error", onError);
+            gunzip.once("close", onClose);
+          }),
+        catch: (cause) =>
+          isAcpRegistryError(cause)
+            ? cause
+            : invalid(`ACP Registry agent ${agentId} tar.gz archive could not be verified.`),
+      }),
+    ),
+    Effect.tap(() => Effect.sync(() => gunzip.end())),
+    Effect.mapError((cause) =>
+      isAcpRegistryError(cause)
+        ? cause
+        : invalid(`ACP Registry agent ${agentId} tar.gz archive could not be verified.`),
+    ),
+  );
+
+  const result = yield* feed.pipe(
+    Effect.andThen(Effect.promise(() => completed)),
+    Effect.ensuring(
+      Effect.sync(() => {
+        gunzip.destroy();
+      }),
+    ),
+  );
+  if (!result.ok) {
+    return yield* isAcpRegistryError(result.error)
+      ? result.error
+      : invalid(`ACP Registry agent ${agentId} tar.gz archive could not be verified.`);
+  }
+});
+
+function inspectZipCentralDirectory(
+  cdBuf: Buffer,
+  totalEntries: number,
+  maxExtractedBytes: number,
+  agentId: string,
+): void {
+  const invalid = (detail: string) => new AcpRegistryError({ reason: "archive_invalid", detail });
+  let cursor = 0;
+  let totalUncompressed = 0;
+  for (let idx = 0; idx < totalEntries; idx += 1) {
+    if (cursor + 46 > cdBuf.length || cdBuf.readUInt32LE(cursor) !== 0x02014b50) {
+      throw invalid(`ACP Registry agent ${agentId} zip archive has a corrupt central directory.`);
+    }
+    const versionMadeBy = cdBuf.readUInt16LE(cursor + 4);
+    const uncompressedSize = cdBuf.readUInt32LE(cursor + 24);
+    const fileNameLen = cdBuf.readUInt16LE(cursor + 28);
+    const extraLen = cdBuf.readUInt16LE(cursor + 30);
+    const commentLen = cdBuf.readUInt16LE(cursor + 32);
+    const externalAttrs = cdBuf.readUInt32LE(cursor + 38);
+    const nameStart = cursor + 46;
+    const nameEnd = nameStart + fileNameLen;
+    if (nameEnd + extraLen + commentLen > cdBuf.length) {
+      throw invalid(`ACP Registry agent ${agentId} zip archive central directory is truncated.`);
+    }
+    const entryName = cdBuf.subarray(nameStart, nameEnd).toString("utf8");
+    if (!isSafeArchiveEntryPath(entryName)) {
+      throw invalid(
+        `ACP Registry agent ${agentId} zip archive contains an unsafe path '${entryName}'.`,
+      );
+    }
+    const creatorOs = versionMadeBy >> 8;
+    if (creatorOs === 3) {
+      const unixMode = (externalAttrs >>> 16) & 0o170000;
+      if (
+        unixMode === 0o120000 ||
+        (unixMode !== 0 && unixMode !== 0o100000 && unixMode !== 0o040000)
+      ) {
+        throw invalid(
+          `ACP Registry agent ${agentId} zip archive contains a symbolic link or unsafe entry '${entryName}'.`,
+        );
+      }
+    }
+    if (uncompressedSize === 0xffffffff) {
+      throw invalid(`ACP Registry agent ${agentId} zip archive entry exceeds Zip64 safety cap.`);
+    }
+    totalUncompressed += uncompressedSize;
+    if (totalUncompressed > maxExtractedBytes) {
+      throw invalid(
+        `ACP Registry agent ${agentId} zip archive exceeds extracted size cap (${maxExtractedBytes} bytes).`,
+      );
+    }
+    cursor = nameEnd + extraLen + commentLen;
+  }
+}
+
+const inspectZipArchive = Effect.fn("AcpRegistryCatalog.inspectZipArchive")(function* (
+  fileSystem: FileSystem.FileSystem,
+  archivePath: string,
+  maxExtractedBytes: number,
+  agentId: string,
+) {
+  const invalid = (detail: string) => new AcpRegistryError({ reason: "archive_invalid", detail });
+  const stat = yield* fileSystem.stat(archivePath).pipe(
+    Effect.mapError(
+      (cause) =>
+        new AcpRegistryError({
+          reason: "archive_invalid",
+          detail: `ACP Registry agent ${agentId} zip archive could not be read.`,
+          cause,
+        }),
+    ),
+  );
+  const totalLength = Number(stat.size);
+  if (totalLength < 22) {
+    return yield* invalid(`ACP Registry agent ${agentId} zip archive is malformed.`);
+  }
+  const readRange = (offset: number, length: number) =>
+    fileSystem.stream(archivePath, { offset, bytesToRead: length }).pipe(
+      Stream.runCollect,
+      Effect.map((chunks) => Buffer.concat(chunks)),
+      Effect.mapError(
+        (cause) =>
+          new AcpRegistryError({
+            reason: "archive_invalid",
+            detail: `ACP Registry agent ${agentId} zip archive could not be read.`,
+            cause,
+          }),
+      ),
+    );
+  const tailLen = Math.min(totalLength, 65_557);
+  const tailOffset = totalLength - tailLen;
+  const tail = yield* readRange(tailOffset, tailLen);
+  let eocdOffset = -1;
+  for (let i = tail.length - 22; i >= 0; i -= 1) {
+    if (tail.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    return yield* invalid(
+      `ACP Registry agent ${agentId} zip archive is missing its central directory.`,
+    );
+  }
+  const totalEntries = tail.readUInt16LE(eocdOffset + 10);
+  if (totalEntries > MAX_ARCHIVE_ENTRIES) {
+    return yield* invalid(
+      `ACP Registry agent ${agentId} zip archive exceeds ${MAX_ARCHIVE_ENTRIES} entries.`,
+    );
+  }
+  const cdSize = tail.readUInt32LE(eocdOffset + 12);
+  const cdOffset = tail.readUInt32LE(eocdOffset + 16);
+  if (cdOffset + cdSize > totalLength) {
+    return yield* invalid(
+      `ACP Registry agent ${agentId} zip archive has invalid central directory bounds.`,
+    );
+  }
+  const cdBuf =
+    cdOffset >= tailOffset && cdOffset + cdSize <= totalLength
+      ? tail.subarray(cdOffset - tailOffset, cdOffset - tailOffset + cdSize)
+      : yield* readRange(cdOffset, cdSize);
+  if (cdBuf.length < cdSize) {
+    return yield* invalid(
+      `ACP Registry agent ${agentId} zip archive central directory is truncated.`,
+    );
+  }
+  yield* Effect.try({
+    try: () => inspectZipCentralDirectory(cdBuf, totalEntries, maxExtractedBytes, agentId),
+    catch: (cause) =>
+      isAcpRegistryError(cause)
+        ? cause
+        : invalid(`ACP Registry agent ${agentId} zip archive could not be verified.`),
+  });
+});
+
+function validateVerboseTarListing(
+  output: string,
+  maxExtractedBytes: number,
+  agentId: string,
+): AcpRegistryError | undefined {
+  let entries = 0;
+  let totalBytes = 0;
+  for (const rawLine of output.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    entries += 1;
+    if (entries > MAX_ARCHIVE_ENTRIES) {
+      return new AcpRegistryError({
+        reason: "archive_invalid",
+        detail: `ACP Registry agent ${agentId} archive exceeds ${MAX_ARCHIVE_ENTRIES} entries.`,
+      });
+    }
+    const typeChar = line[0];
+    if (typeChar !== "-" && typeChar !== "d") {
+      return new AcpRegistryError({
+        reason: "archive_invalid",
+        detail: `ACP Registry agent ${agentId} archive contains an unsafe entry type '${typeChar ?? ""}'.`,
+      });
+    }
+    if (line.includes(" -> ") || line.includes(" link to ")) {
+      return new AcpRegistryError({
+        reason: "archive_invalid",
+        detail: `ACP Registry agent ${agentId} archive contains a symbolic or hard link.`,
+      });
+    }
+    // Parse verbose tar fields (GNU & BSD tar both put size before date/time and path last).
+    const match =
+      /^[-d]\S+\s+\S+\s+(?:(\d+)|(\S+)\s+(\d+))\s+(?:\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?|[A-Z][a-z]{2}\s+\d+\s+(?:\d{2}:\d{2}|\d{4}))\s+(.+)$/u.exec(
+        line,
+      );
+    if (!match) {
+      return new AcpRegistryError({
+        reason: "archive_invalid",
+        detail: `ACP Registry agent ${agentId} archive listing could not be verified.`,
+      });
+    }
+    const size = Number(match[1] ?? match[3] ?? "0");
+    const entryPath = match[4]!;
+    if (!Number.isSafeInteger(size) || size < 0 || !isSafeArchiveEntryPath(entryPath)) {
+      return new AcpRegistryError({
+        reason: "archive_invalid",
+        detail: `ACP Registry agent ${agentId} archive contains an unsafe entry '${entryPath}'.`,
+      });
+    }
+    if (typeChar === "-") {
+      totalBytes += size;
+      if (totalBytes > maxExtractedBytes) {
+        return new AcpRegistryError({
+          reason: "archive_invalid",
+          detail: `ACP Registry agent ${agentId} archive exceeds extracted size cap (${maxExtractedBytes} bytes).`,
+        });
+      }
+    }
+  }
+  return undefined;
 }
 
 type ArchiveKind = "raw" | "tar_bz2" | "tar_gz" | "zip";
@@ -1351,12 +1943,18 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         receipt.distribution,
         receipt.managerPath,
       );
-      const temporaryPath = `${receiptPath}.${process.pid}.tmp`;
+      const nonce = (yield* random.uuidV4()).slice(0, 8);
+      const temporaryPath = `${receiptPath}.${process.pid}-${nonce}.tmp`;
       yield* fileSystem.makeDirectory(packageReceiptsDirectory, { recursive: true });
-      yield* fileSystem.remove(temporaryPath, { force: true });
-      yield* fileSystem.writeFileString(temporaryPath, `${encodePackageInstallReceipt(receipt)}\n`);
-      yield* fileSystem.remove(receiptPath, { force: true });
-      yield* fileSystem.rename(temporaryPath, receiptPath);
+      yield* Effect.gen(function* () {
+        yield* fileSystem.writeFileString(
+          temporaryPath,
+          `${encodePackageInstallReceipt(receipt)}\n`,
+        );
+        yield* renameWithWindowsRetry(temporaryPath, receiptPath);
+      }).pipe(
+        Effect.ensuring(fileSystem.remove(temporaryPath, { force: true }).pipe(Effect.ignore)),
+      );
     },
     Effect.mapError((cause) =>
       isAcpRegistryError(cause)
@@ -1418,16 +2016,17 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         truncatedOutputReason: "install_failed" as const,
       } as const;
       const prefixArgs = ["--prefix", managedPrefix];
-      const globalRoot = yield* runCommand(
-        managerPath,
-        ["root", "--global", ...prefixArgs],
-        commandOptions,
-      ).pipe(Effect.flatMap((output) => parsePackageManagerPath(managerPath, output)));
-      const globalPrefix = yield* runCommand(
-        managerPath,
-        ["prefix", "--global", ...prefixArgs],
-        commandOptions,
-      ).pipe(Effect.flatMap((output) => parsePackageManagerPath(managerPath, output)));
+      const [globalRoot, globalPrefix] = yield* Effect.all(
+        [
+          runCommand(managerPath, ["root", "--global", ...prefixArgs], commandOptions).pipe(
+            Effect.flatMap((output) => parsePackageManagerPath(managerPath, output)),
+          ),
+          runCommand(managerPath, ["prefix", "--global", ...prefixArgs], commandOptions).pipe(
+            Effect.flatMap((output) => parsePackageManagerPath(managerPath, output)),
+          ),
+        ],
+        { concurrency: 2 },
+      );
       if (!(yield* isSamePath(globalPrefix, managedPrefix))) {
         return yield* new AcpRegistryError({
           reason: "install_failed",
@@ -1536,7 +2135,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       });
     }
     const receipt = yield* readPackageReceipt(agent, distribution, packageSpec, managerPath);
-    if (Option.isSome(receipt) && distribution === "npx") return receipt.value;
+    if (Option.isSome(receipt)) return receipt.value;
 
     const packageRoot = packageInstallRoot(agent, distribution);
     yield* fileSystem.makeDirectory(packageRoot, { recursive: true }).pipe(
@@ -1562,15 +2161,6 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             UV_TOOL_BIN_DIR: packageBinDirectory(agent, distribution),
             UV_CACHE_DIR: path.join(registryDirectory, "uv-cache"),
           };
-    if (Option.isSome(receipt)) {
-      const installed = yield* discoverUvGlobalPackage(
-        agent,
-        packageSpec,
-        managerPath,
-        packageEnvironment,
-      );
-      if (Option.isSome(installed)) return installed.value;
-    }
 
     const discover =
       distribution === "npx"
@@ -1643,13 +2233,65 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     return installed.value;
   });
 
+  const renameWithWindowsRetry = Effect.fn("AcpRegistryCatalog.renameWithWindowsRetry")(function* (
+    fromPath: string,
+    toPath: string,
+  ) {
+    const delays = platform === "win32" ? WINDOWS_RENAME_RETRY_DELAYS_MS : [];
+    for (let attempt = 0; ; attempt += 1) {
+      const exit = yield* Effect.exit(fileSystem.rename(fromPath, toPath));
+      if (exit._tag === "Success") return;
+      const error =
+        exit.cause.reasons[0]?._tag === "Fail" ? exit.cause.reasons[0].error : undefined;
+      const delay = delays[attempt];
+      if (delay === undefined || error === undefined || !isTransientWindowsRenameError(error)) {
+        return yield* Effect.failCause(exit.cause);
+      }
+      yield* Effect.sleep(`${delay} millis`).pipe(Effect.provideService(Clock.Clock, wallClock));
+    }
+  });
+
+  const tryReapStaleInstallLock = Effect.fn("AcpRegistryCatalog.tryReapStaleInstallLock")(
+    function* (lockPath: string, expectedText: string) {
+      const reapPath = `${lockPath}.reap`;
+      const claimed = yield* fileSystem
+        .writeFileString(reapPath, String(process.pid), { flag: "wx" })
+        .pipe(
+          Effect.as(true),
+          Effect.catchIf(isAlreadyExists, () => Effect.succeed(false)),
+          Effect.orElseSucceed(() => false),
+        );
+      if (!claimed) return false;
+      return yield* Effect.gen(function* () {
+        const current = yield* fileSystem
+          .readFileString(lockPath)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (current !== expectedText) return false;
+        yield* fileSystem.remove(lockPath, { force: true }).pipe(Effect.ignore);
+        return true;
+      }).pipe(Effect.ensuring(fileSystem.remove(reapPath, { force: true }).pipe(Effect.ignore)));
+    },
+  );
+
   const acquireInstallLock = Effect.fn("AcpRegistryCatalog.acquireInstallLock")(function* (
     lockPath: string,
   ) {
+    const nonce = yield* random.uuidV4();
     for (let attempt = 0; attempt < INSTALL_LOCK_RETRY_COUNT; attempt += 1) {
+      const createdAtMs = yield* Clock.currentTimeMillis;
+      const payload = encodeInstallLockPayload({ pid: process.pid, nonce, createdAtMs });
       const acquired = yield* Effect.acquireRelease(
-        fileSystem.writeFileString(lockPath, "", { flag: "wx" }),
-        () => fileSystem.remove(lockPath, { force: true }).pipe(Effect.ignore),
+        fileSystem.writeFileString(lockPath, payload, { flag: "wx" }),
+        () =>
+          fileSystem.readFileString(lockPath).pipe(
+            Effect.orElseSucceed(() => undefined),
+            Effect.flatMap((text) =>
+              text === undefined || text.includes(nonce)
+                ? fileSystem.remove(lockPath, { force: true })
+                : Effect.void,
+            ),
+            Effect.ignore,
+          ),
       ).pipe(
         Effect.as(true),
         Effect.catchIf(
@@ -1659,11 +2301,28 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       );
       if (acquired) return;
       const now = yield* Clock.currentTimeMillis;
-      const lockInfo = yield* fileSystem.stat(lockPath).pipe(Effect.option);
-      const mtime = Option.flatMap(lockInfo, (info) => info.mtime);
-      if (Option.isSome(mtime) && now - mtime.value.getTime() > INSTALL_LOCK_STALE_MS) {
-        yield* fileSystem.remove(lockPath, { force: true });
-        continue;
+      const existingText = yield* fileSystem
+        .readFileString(lockPath)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (existingText !== undefined) {
+        const parsedLock = decodeInstallLockPayload(existingText);
+        const ownerPid =
+          Option.isSome(parsedLock) &&
+          Number.isSafeInteger(parsedLock.value.pid) &&
+          parsedLock.value.pid > 0
+            ? parsedLock.value.pid
+            : undefined;
+        if (ownerPid !== undefined) {
+          if (ownerPid !== process.pid && !isProcessAlive(ownerPid)) {
+            if (yield* tryReapStaleInstallLock(lockPath, existingText)) continue;
+          }
+        } else {
+          const lockInfo = yield* fileSystem.stat(lockPath).pipe(Effect.option);
+          const mtime = Option.flatMap(lockInfo, (info) => info.mtime);
+          if (Option.isSome(mtime) && now - mtime.value.getTime() > INSTALL_LOCK_STALE_MS) {
+            if (yield* tryReapStaleInstallLock(lockPath, existingText)) continue;
+          }
+        }
       }
       yield* Effect.sleep(INSTALL_LOCK_RETRY_DELAY);
     }
@@ -1672,6 +2331,78 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       detail: `Timed out waiting for ACP Registry install lock ${lockPath}.`,
     });
   });
+
+  const validateExtractedStagingTree = Effect.fn("AcpRegistryCatalog.validateExtractedStagingTree")(
+    function* (stagingRoot: string, maxExtractedBytes: number, agentId: string) {
+      const rootReal = yield* fileSystem.realPath(stagingRoot);
+      let totalEntries = 0;
+      let totalBytes = 0;
+      const queue: Array<{ readonly dir: string; readonly depth: number }> = [
+        { dir: stagingRoot, depth: 0 },
+      ];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        if (current.depth > MAX_ARCHIVE_NESTING_DEPTH) {
+          return yield* new AcpRegistryError({
+            reason: "archive_invalid",
+            detail: `ACP Registry agent ${agentId} archive directory nesting exceeds safety limit.`,
+          });
+        }
+        const entries = yield* fileSystem.readDirectory(current.dir);
+        for (const entry of entries) {
+          if (entry === "." || entry === ".." || entry.includes("/") || entry.includes("\\")) {
+            return yield* new AcpRegistryError({
+              reason: "archive_invalid",
+              detail: `ACP Registry agent ${agentId} archive contains an unsafe entry name '${entry}'.`,
+            });
+          }
+          totalEntries += 1;
+          if (totalEntries > MAX_ARCHIVE_ENTRIES) {
+            return yield* new AcpRegistryError({
+              reason: "archive_invalid",
+              detail: `ACP Registry agent ${agentId} archive exceeds ${MAX_ARCHIVE_ENTRIES} entries.`,
+            });
+          }
+          const full = path.join(current.dir, entry);
+          const info = yield* fileSystem.lstat(full);
+          if (info.type === "SymbolicLink") {
+            return yield* new AcpRegistryError({
+              reason: "archive_invalid",
+              detail: `ACP Registry agent ${agentId} archive contains a symbolic link '${entry}'.`,
+            });
+          }
+          const resolved = yield* fileSystem.realPath(full);
+          const relative = path.relative(rootReal, resolved);
+          if (
+            relative === ".." ||
+            relative.startsWith(`..${path.sep}`) ||
+            path.isAbsolute(relative)
+          ) {
+            return yield* new AcpRegistryError({
+              reason: "archive_invalid",
+              detail: `ACP Registry agent ${agentId} archive entry escaped its staging directory.`,
+            });
+          }
+          if (info.type === "File") {
+            totalBytes += Number(info.size);
+            if (totalBytes > maxExtractedBytes) {
+              return yield* new AcpRegistryError({
+                reason: "archive_invalid",
+                detail: `ACP Registry agent ${agentId} extracted archive exceeds size cap (${maxExtractedBytes} bytes).`,
+              });
+            }
+          } else if (info.type === "Directory") {
+            queue.push({ dir: full, depth: current.depth + 1 });
+          } else {
+            return yield* new AcpRegistryError({
+              reason: "archive_invalid",
+              detail: `ACP Registry agent ${agentId} archive contains an unsafe entry type '${info.type}'.`,
+            });
+          }
+        }
+      }
+    },
+  );
 
   const assertExecutableInRoot = Effect.fn("AcpRegistryCatalog.assertExecutableInRoot")(function* (
     root: string,
@@ -1875,10 +2606,11 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         }
       }
 
+      const maxExtractedBytes = input.maxExtractedBytes ?? MAX_EXTRACTED_ARCHIVE_BYTES;
       if (kind === "raw") {
         const targetPath = path.join(extractionRoot, ...commandSegments);
         yield* fileSystem.makeDirectory(path.dirname(targetPath), { recursive: true });
-        yield* fileSystem.rename(archivePath, targetPath);
+        yield* renameWithWindowsRetry(archivePath, targetPath);
       } else {
         const tarCommand =
           platformTarget === "windows-aarch64" &&
@@ -1886,31 +2618,24 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           kind === "zip"
             ? cliArchiveTarCommand(platform, hostEnvironment)
             : "tar";
-        const listArgs =
-          kind === "tar_gz"
-            ? ["-tzf", archivePath]
-            : kind === "tar_bz2"
-              ? ["-tjf", archivePath]
-              : platform === "win32"
-                ? ["-tf", archivePath]
-                : undefined;
-        const listingOptions = { maxStdoutBytes: MAX_ARCHIVE_LISTING_BYTES };
-        const entries =
-          listArgs === undefined
-            ? yield* runCommand("unzip", ["-Z1", archivePath], listingOptions)
-            : yield* runCommand(tarCommand, listArgs, listingOptions);
-        if (!validateArchiveEntries(entries)) {
-          return yield* new AcpRegistryError({
-            reason: "archive_invalid",
-            detail: `ACP Registry agent ${agent.id} archive contains an unsafe path.`,
+        if (kind === "tar_gz") {
+          yield* inspectTarGzArchive(fileSystem, archivePath, maxExtractedBytes, agent.id);
+        } else if (kind === "zip") {
+          yield* inspectZipArchive(fileSystem, archivePath, maxExtractedBytes, agent.id);
+        } else {
+          const listing = yield* runCommand(tarCommand, ["-tvjf", archivePath], {
+            maxStdoutBytes: MAX_ARCHIVE_LISTING_BYTES,
           });
+          const listingError = validateVerboseTarListing(listing, maxExtractedBytes, agent.id);
+          if (listingError !== undefined) return yield* listingError;
         }
         if (kind === "zip" && platform !== "win32") {
-          yield* runCommand("unzip", ["-q", archivePath, "-d", extractionRoot]);
+          yield* runCommand("unzip", ["-oq", archivePath, "-d", extractionRoot]);
         } else {
           const extractFlag = kind === "tar_gz" ? "-xzf" : kind === "tar_bz2" ? "-xjf" : "-xf";
           yield* runCommand(tarCommand, [extractFlag, archivePath, "-C", extractionRoot]);
         }
+        yield* validateExtractedStagingTree(extractionRoot, maxExtractedBytes, agent.id);
       }
 
       const stagedExecutable = path.join(extractionRoot, ...commandSegments);
@@ -1921,9 +2646,44 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         });
       }
       yield* assertExecutableInRoot(extractionRoot, stagedExecutable, { makeExecutable: true });
-      yield* fileSystem.remove(installRoot, { recursive: true, force: true });
-      yield* fileSystem.rename(extractionRoot, installRoot);
-      return yield* assertExecutableInRoot(installRoot, executablePath);
+
+      const nonce = (yield* random.uuidV4()).slice(0, 8);
+      const rollbackRoot = `${installRoot}.rollback-${process.pid}-${nonce}`;
+      const hadExistingInstall = yield* fileSystem
+        .exists(installRoot)
+        .pipe(Effect.orElseSucceed(() => false));
+      let movedToRollback = false;
+      let committedTarget = false;
+      return yield* Effect.gen(function* () {
+        if (hadExistingInstall) {
+          yield* fileSystem
+            .remove(rollbackRoot, { recursive: true, force: true })
+            .pipe(Effect.ignore);
+          yield* renameWithWindowsRetry(installRoot, rollbackRoot);
+          movedToRollback = true;
+        }
+        yield* renameWithWindowsRetry(extractionRoot, installRoot);
+        committedTarget = true;
+        const verified = yield* assertExecutableInRoot(installRoot, executablePath);
+        if (movedToRollback) {
+          yield* fileSystem
+            .remove(rollbackRoot, { recursive: true, force: true })
+            .pipe(Effect.ignore);
+        }
+        return verified;
+      }).pipe(
+        Effect.onError(() =>
+          Effect.gen(function* () {
+            if (!movedToRollback) return;
+            if (committedTarget) {
+              yield* fileSystem
+                .remove(installRoot, { recursive: true, force: true })
+                .pipe(Effect.ignore);
+            }
+            yield* renameWithWindowsRetry(rollbackRoot, installRoot).pipe(Effect.ignore);
+          }),
+        ),
+      );
     }).pipe(
       Effect.scoped,
       Effect.mapError((cause) =>
