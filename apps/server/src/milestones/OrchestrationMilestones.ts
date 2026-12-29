@@ -227,11 +227,26 @@ const make = Effect.gen(function* () {
       ),
   );
 
+  const MILESTONE_EVENT_TYPES = [
+    "run.updated",
+    "runtime-request.updated",
+    "thread.guest-share-updated",
+    "message.updated",
+  ] as const satisfies ReadonlyArray<OrchestrationV2DomainEvent["type"]>;
+
   const start: OrchestrationMilestones["Service"]["start"] = Effect.fn(
     "OrchestrationMilestones.start",
   )(function* () {
     yield* forkParked(
-      Stream.runForEach(engine.streamDomainEvents, handle).pipe(
+      Stream.runForEach(
+        Orchestrator.streamDomainEventsFor(engine, MILESTONE_EVENT_TYPES, {
+          filter: (event) =>
+            event.type !== "message.updated" ||
+            (event.payload.notification?.source?.kind === "monitor" &&
+              event.payload.notification.source.pullRequest !== undefined),
+        }),
+        handle,
+      ).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("orchestration milestone stream failed", { cause }),
         ),
