@@ -9,7 +9,13 @@ export default defineRule({
       description: "Require `Effect.catchTags` over `Effect.catchTag`.",
     },
   },
-  create(context) {
+  createOnce(context) {
+    const effectNamespaces = new Set<string>();
+
+    const resetFileState = () => {
+      effectNamespaces.clear();
+    };
+
     const isEffectNamespace = (identifier: ESTree.IdentifierReference) => {
       let scope = context.sourceCode.getScope(identifier);
       while (true) {
@@ -29,25 +35,33 @@ export default defineRule({
     };
 
     return {
-      ImportDeclaration(node) {
-        if (node.source.value !== "effect/Effect") return;
-        for (const specifier of node.specifiers) {
-          if (
-            specifier.type === "ImportSpecifier" &&
-            (specifier.imported.type === "Identifier"
-              ? specifier.imported.name
-              : specifier.imported.value) === "catchTag"
-          ) {
-            context.report({ node: specifier, message: MESSAGE });
+      before: resetFileState,
+      Program(node) {
+        for (const statement of node.body) {
+          if (statement.type !== "ImportDeclaration") continue;
+          if (statement.source.value !== "effect/Effect") continue;
+          for (const specifier of statement.specifiers) {
+            if (specifier.type === "ImportNamespaceSpecifier") {
+              effectNamespaces.add(specifier.local.name);
+            } else if (
+              specifier.type === "ImportSpecifier" &&
+              (specifier.imported.type === "Identifier"
+                ? specifier.imported.name
+                : specifier.imported.value) === "catchTag"
+            ) {
+              context.report({ node: specifier, message: MESSAGE });
+            }
           }
         }
       },
       MemberExpression(node) {
         if (
+          effectNamespaces.size > 0 &&
           !node.computed &&
           node.object.type === "Identifier" &&
           node.property.type === "Identifier" &&
           node.property.name === "catchTag" &&
+          effectNamespaces.has(node.object.name) &&
           isEffectNamespace(node.object)
         ) {
           context.report({ node, message: MESSAGE });

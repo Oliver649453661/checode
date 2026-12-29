@@ -70,6 +70,10 @@ const buildCmd = Command.make(
   "build",
   {
     verbose: Flag.Boolean("verbose").pipe(Flag.withDefault(false)),
+    skipBundle: Flag.Boolean("skip-bundle").pipe(
+      Flag.withDescription("Skip tsdown when che#build:bundle already built apps/server/dist."),
+      Flag.withDefault(false),
+    ),
   },
   (config) =>
     Effect.gen(function* () {
@@ -78,15 +82,22 @@ const buildCmd = Command.make(
       const repoRoot = yield* RepoRoot;
       const serverDir = path.join(repoRoot, "apps/server");
 
-      yield* Effect.log("[cli] Running tsdown...");
-      yield* runCommand(
-        ChildProcess.make(process.execPath, ["--run", "build:bundle"], {
-          cwd: serverDir,
-          stdout: config.verbose ? "inherit" : "ignore",
-          stderr: "inherit",
-          shell: false,
-        }),
-      );
+      if (!config.skipBundle) {
+        yield* Effect.log("[cli] Running tsdown...");
+        yield* runCommand(
+          ChildProcess.make(process.execPath, ["--run", "build:bundle"], {
+            cwd: serverDir,
+            stdout: config.verbose ? "inherit" : "ignore",
+            stderr: "inherit",
+            shell: false,
+          }),
+        );
+      } else {
+        const bundleEntry = path.join(serverDir, "dist/bin.mjs");
+        if (!(yield* fs.exists(bundleEntry))) {
+          return yield* new ServerCliBuildAssetMissingError({ assetPath: bundleEntry });
+        }
+      }
 
       const webDist = path.join(repoRoot, "apps/web/dist");
       const clientTarget = path.join(serverDir, "dist/client");

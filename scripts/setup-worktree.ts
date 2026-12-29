@@ -99,6 +99,23 @@ if (
   );
 }
 
+const hasErrnoCode = (error: unknown, code: string): boolean =>
+  typeof error === "object" && error !== null && "code" in error && error.code === code;
+
+function linkEnvFile(source: string, target: string): void {
+  try {
+    NodeFS.symlinkSync(source, target);
+  } catch (error) {
+    // Windows without Developer Mode raises EPERM for symlinks; fall back to hardlink, then copy.
+    if (!hasErrnoCode(error, "EPERM")) throw error;
+    try {
+      NodeFS.linkSync(source, target);
+    } catch {
+      NodeFS.copyFileSync(source, target);
+    }
+  }
+}
+
 // Worktrees link main-checkout env files; replace only symlinks so real files always survive.
 for (const file of ENV_FILES) {
   const source = NodePath.join(projectRoot, file);
@@ -112,5 +129,5 @@ for (const file of ENV_FILES) {
   const existing = NodeFS.lstatSync(target, { throwIfNoEntry: false });
   if (existing && !existing.isSymbolicLink()) continue;
   if (existing) NodeFS.rmSync(target);
-  NodeFS.symlinkSync(source, target);
+  linkEnvFile(source, target);
 }

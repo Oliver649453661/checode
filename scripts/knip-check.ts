@@ -29,6 +29,7 @@ const EXPORT_WORKSPACES = [
   "packages/ssh",
   "packages/tailscale",
   "packages/provider-core",
+  "packages/provider-setup",
   "packages/provider-acp",
   "packages/provider-acp-registry",
   "packages/provider-testing",

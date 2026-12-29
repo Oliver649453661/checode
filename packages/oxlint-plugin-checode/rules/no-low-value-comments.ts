@@ -50,82 +50,87 @@ export default defineRule({
       description: "Reject comments that only repeat the code, divide sections, or narrate tests.",
     },
   },
-  create(context) {
-    const { sourceCode } = context;
-    const isTypeScript = TS_FILE_PATTERN.test(context.filename);
-
-    // Consecutive `//` lines at one indent read as one comment.
-    const groups: Array<{ comments: Array<ESTree.Comment>; lines: Array<string> }> = [];
-    for (const comment of sourceCode.getAllComments()) {
-      const previous = groups.at(-1)?.comments.at(-1);
-      const continues =
-        comment.type === "Line" &&
-        previous?.type === "Line" &&
-        previous.loc.end.line === comment.loc.start.line - 1 &&
-        previous.loc.start.column === comment.loc.start.column;
-      if (continues) {
-        groups.at(-1)!.comments.push(comment);
-        groups.at(-1)!.lines.push(...commentLines(comment));
-      } else {
-        groups.push({ comments: [comment], lines: commentLines(comment) });
-      }
-    }
-
-    const restatesNextName = (lastLine: number, lines: ReadonlyArray<string>) => {
-      if (lines.some((line) => line.startsWith("@"))) return false;
-      const name = DECLARATION_PATTERN.exec(sourceCode.lines[lastLine] ?? "")?.[1];
-      if (name === undefined) return false;
-      const content = words(lines.join(" "));
-      if (content.length === 0 || content.length > 6) return false;
-      const nameWords = new Set(identifierWords(name));
-      return content.every((word) => nameWords.has(word));
-    };
-
-    const problem = (comments: ReadonlyArray<ESTree.Comment>, lines: ReadonlyArray<string>) => {
-      const text = comments.map((comment) => comment.value).join("\n");
-      if (lines.length === 0 || comments.some((comment) => DIRECTIVE_PATTERN.test(comment.value))) {
-        return undefined;
-      }
-      const isLine = comments[0]!.type === "Line";
-      if (lines.some((line) => DIVIDER_LINE_PATTERN.test(line))) {
-        return "Drop the section divider; split the file or let the code's structure show the grouping.";
-      }
-      if (isLine && lines.length === 1 && TEST_STEP_PATTERN.test(lines[0]!)) {
-        return "Drop the test step label.";
-      }
-      if (TASK_MARKER_PATTERN.test(text) && !TASK_LINK_PATTERN.test(text)) {
-        return "Link the issue that tracks this, or drop the marker.";
-      }
-      if (
-        !TASK_MARKER_PATTERN.test(text) &&
-        !TEST_MARKER_PATTERN.test(text) &&
-        BARE_ISSUE_REF_PATTERN.test(text.replace(CODE_SPAN_PATTERN, ""))
-      ) {
-        return "Drop the PR or issue number; git history records it. Keep the reason.";
-      }
-      if (isTypeScript && lines.some((line) => JSDOC_TYPE_PATTERN.test(line))) {
-        return "Drop the JSDoc type; TypeScript already has it.";
-      }
-      if (lines.some((line) => PUBLIC_BOILERPLATE_PATTERN.test(line))) {
-        return "Keep `@public` alone; the boilerplate after it says nothing about this export.";
-      }
-      if (lines.some((line) => EMPTY_JSDOC_TAG_PATTERN.test(line))) {
-        return "Drop the JSDoc tag that has no description.";
-      }
-      if (isLine && lines.every((line) => COMMENTED_CODE_PATTERN.test(line))) {
-        return "Delete commented-out code; git keeps the history.";
-      }
-      if (restatesNextName(comments.at(-1)!.loc.end.line, lines)) {
-        return "Drop the comment; it only repeats the name below it. Say why, or say nothing.";
-      }
-      if (lines.length > MAX_COMMENT_LINES && !LICENSE_PATTERN.test(text)) {
-        return `Cut this to ${MAX_COMMENT_LINES} lines or fewer: keep the constraint, drop the background.`;
-      }
-      return undefined;
-    };
-
+  createOnce(context) {
     return {
       Program() {
+        const { sourceCode } = context;
+        const allComments = sourceCode.getAllComments();
+        if (allComments.length === 0) return;
+        const isTypeScript = TS_FILE_PATTERN.test(context.filename);
+
+        // Consecutive `//` lines at one indent read as one comment.
+        const groups: Array<{ comments: Array<ESTree.Comment>; lines: Array<string> }> = [];
+        for (const comment of allComments) {
+          const previous = groups.at(-1)?.comments.at(-1);
+          const continues =
+            comment.type === "Line" &&
+            previous?.type === "Line" &&
+            previous.loc.end.line === comment.loc.start.line - 1 &&
+            previous.loc.start.column === comment.loc.start.column;
+          if (continues) {
+            groups.at(-1)!.comments.push(comment);
+            groups.at(-1)!.lines.push(...commentLines(comment));
+          } else {
+            groups.push({ comments: [comment], lines: commentLines(comment) });
+          }
+        }
+
+        const restatesNextName = (lastLine: number, lines: ReadonlyArray<string>) => {
+          if (lines.some((line) => line.startsWith("@"))) return false;
+          const name = DECLARATION_PATTERN.exec(sourceCode.lines[lastLine] ?? "")?.[1];
+          if (name === undefined) return false;
+          const content = words(lines.join(" "));
+          if (content.length === 0 || content.length > 6) return false;
+          const nameWords = new Set(identifierWords(name));
+          return content.every((word) => nameWords.has(word));
+        };
+
+        const problem = (comments: ReadonlyArray<ESTree.Comment>, lines: ReadonlyArray<string>) => {
+          const text = comments.map((comment) => comment.value).join("\n");
+          if (
+            lines.length === 0 ||
+            comments.some((comment) => DIRECTIVE_PATTERN.test(comment.value))
+          ) {
+            return undefined;
+          }
+          const isLine = comments[0]!.type === "Line";
+          if (lines.some((line) => DIVIDER_LINE_PATTERN.test(line))) {
+            return "Drop the section divider; split the file or let the code's structure show the grouping.";
+          }
+          if (isLine && lines.length === 1 && TEST_STEP_PATTERN.test(lines[0]!)) {
+            return "Drop the test step label.";
+          }
+          if (TASK_MARKER_PATTERN.test(text) && !TASK_LINK_PATTERN.test(text)) {
+            return "Link the issue that tracks this, or drop the marker.";
+          }
+          if (
+            !TASK_MARKER_PATTERN.test(text) &&
+            !TEST_MARKER_PATTERN.test(text) &&
+            BARE_ISSUE_REF_PATTERN.test(text.replace(CODE_SPAN_PATTERN, ""))
+          ) {
+            return "Drop the PR or issue number; git history records it. Keep the reason.";
+          }
+          if (isTypeScript && lines.some((line) => JSDOC_TYPE_PATTERN.test(line))) {
+            return "Drop the JSDoc type; TypeScript already has it.";
+          }
+          if (lines.some((line) => PUBLIC_BOILERPLATE_PATTERN.test(line))) {
+            return "Keep `@public` alone; the boilerplate after it says nothing about this export.";
+          }
+          if (lines.some((line) => EMPTY_JSDOC_TAG_PATTERN.test(line))) {
+            return "Drop the JSDoc tag that has no description.";
+          }
+          if (isLine && lines.every((line) => COMMENTED_CODE_PATTERN.test(line))) {
+            return "Delete commented-out code; git keeps the history.";
+          }
+          if (restatesNextName(comments.at(-1)!.loc.end.line, lines)) {
+            return "Drop the comment; it only repeats the name below it. Say why, or say nothing.";
+          }
+          if (lines.length > MAX_COMMENT_LINES && !LICENSE_PATTERN.test(text)) {
+            return `Cut this to ${MAX_COMMENT_LINES} lines or fewer: keep the constraint, drop the background.`;
+          }
+          return undefined;
+        };
+
         for (const { comments, lines } of groups) {
           const message = problem(comments, lines);
           if (message === undefined) continue;

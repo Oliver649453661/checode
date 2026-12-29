@@ -14,6 +14,7 @@ const ATTRIBUTE_PREFIX_PATTERN = /(?:^|:)(?:data|aria)-$/u;
 const QUOTED_PATTERN = /(["'])(?:\\.|(?!\1).)*\1/gu;
 
 const VARIANT_END_PATTERN = /^(?:\/[\w-]+)?:/u;
+const HAS_PSEUDO_PATTERN = /:has\(/iu;
 
 function variantGroups(token: string): { prefix: string; group: string }[] {
   const groups: { prefix: string; group: string }[] = [];
@@ -116,7 +117,7 @@ function withoutNegations(compound: string): string {
 }
 
 function findUnscopedHasVariants(text: string): string[] {
-  if (!text.toLowerCase().includes(":has(")) return [];
+  if (!HAS_PSEUDO_PATTERN.test(text)) return [];
   const offenders: string[] = [];
   for (const token of text.split(/\s+/u)) {
     for (const { prefix, group } of variantGroups(token)) {
@@ -140,6 +141,9 @@ function findUnscopedHasVariants(text: string): string[] {
   return offenders;
 }
 
+const unscopedHasMessage = (variant: string) =>
+  `Anchor the :has() in ${variant} to a class, attribute, or tag below the document root, e.g. [&+[data-x]_…] or a has-* variant. Chrome evaluates an unanchored :has() on every ancestor, so any DOM change then restyles the whole page.`;
+
 export default defineRule({
   meta: {
     type: "problem",
@@ -148,19 +152,17 @@ export default defineRule({
         "Disallow Tailwind arbitrary variants with a :has() that is not anchored to a class, attribute, id, or tag.",
     },
   },
-  create(context) {
-    const message = (variant: string) =>
-      `Anchor the :has() in ${variant} to a class, attribute, or tag below the document root, e.g. [&+[data-x]_…] or a has-* variant. Chrome evaluates an unanchored :has() on every ancestor, so any DOM change then restyles the whole page.`;
+  createOnce(context) {
     return {
       Literal(node) {
         if (typeof node.value !== "string") return;
         for (const variant of findUnscopedHasVariants(node.value)) {
-          context.report({ node, message: message(variant) });
+          context.report({ node, message: unscopedHasMessage(variant) });
         }
       },
       TemplateElement(node) {
         for (const variant of findUnscopedHasVariants(node.value.cooked ?? node.value.raw)) {
-          context.report({ node, message: message(variant) });
+          context.report({ node, message: unscopedHasMessage(variant) });
         }
       },
     };

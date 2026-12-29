@@ -7,8 +7,21 @@ export default defineRule({
       description: "Use Effect.fn for reusable generator-based Effect functions.",
     },
   },
-  create(context) {
+  createOnce(context) {
+    const effectNamespaces = new Set<string>();
+    const effectGenLocals = new Set<string>();
+
+    const resetFileState = () => {
+      effectNamespaces.clear();
+      effectGenLocals.clear();
+    };
+
     const isEffectImport = (identifier: ESTree.IdentifierReference, member: string) => {
+      if (member === "") {
+        if (!effectGenLocals.has(identifier.name)) return false;
+      } else if (!effectNamespaces.has(identifier.name)) {
+        return false;
+      }
       let scope = context.sourceCode.getScope(identifier);
       while (true) {
         const variable = scope.set.get(identifier.name);
@@ -58,6 +71,7 @@ export default defineRule({
     };
 
     const check = (node: ESTree.ArrowFunctionExpression | ESTree.Function) => {
+      if (effectNamespaces.size === 0 && effectGenLocals.size === 0) return;
       if (node.async || node.generator) return;
       const parent = node.parent;
       if (node.type !== "FunctionDeclaration") {
@@ -108,6 +122,35 @@ export default defineRule({
     };
 
     return {
+      before: resetFileState,
+      Program(node) {
+        for (const statement of node.body) {
+          if (statement.type !== "ImportDeclaration") continue;
+          const source = statement.source.value;
+          if (source !== "effect/Effect" && source !== "effect") continue;
+          for (const specifier of statement.specifiers) {
+            if (source === "effect/Effect") {
+              if (specifier.type === "ImportNamespaceSpecifier") {
+                effectNamespaces.add(specifier.local.name);
+              } else if (
+                specifier.type === "ImportSpecifier" &&
+                (specifier.imported.type === "Identifier"
+                  ? specifier.imported.name
+                  : specifier.imported.value) === "gen"
+              ) {
+                effectGenLocals.add(specifier.local.name);
+              }
+            } else if (
+              specifier.type === "ImportSpecifier" &&
+              (specifier.imported.type === "Identifier"
+                ? specifier.imported.name
+                : specifier.imported.value) === "Effect"
+            ) {
+              effectNamespaces.add(specifier.local.name);
+            }
+          }
+        }
+      },
       ArrowFunctionExpression: check,
       FunctionExpression: check,
       FunctionDeclaration: check,

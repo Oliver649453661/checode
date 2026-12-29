@@ -130,18 +130,16 @@ export default defineRule({
         }
       },
       MemberExpression(node) {
+        if (uniwindNamespaces.size === 0) return;
+
+        const property = getPropertyName(node.property);
+        if (Option.isNone(property) || property.value !== "useCSSVariable") return;
+
         const object = unwrapExpression(node.object);
         if (Option.isNone(object) || object.value.type !== "Identifier") return;
 
-        const property = getPropertyName(node.property);
-        if (Option.isNone(property)) return;
-
         const namespace = resolveVariable(object.value);
-        if (
-          namespace !== undefined &&
-          uniwindNamespaces.has(namespace) &&
-          property.value === "useCSSVariable"
-        ) {
+        if (namespace !== undefined && uniwindNamespaces.has(namespace)) {
           context.report({
             node,
             message:
@@ -150,6 +148,8 @@ export default defineRule({
         }
       },
       VariableDeclarator(node) {
+        if (uniwindNamespaces.size === 0) return;
+
         const initializer = unwrapExpression(node.init);
         const binding = unwrapExpression(node.id);
         if (

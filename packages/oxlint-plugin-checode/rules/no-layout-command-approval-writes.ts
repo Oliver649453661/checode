@@ -20,7 +20,7 @@ export default defineRule({
         "Keep the module that records worktree layout command approvals out of everything but the client RPC.",
     },
   },
-  create(context) {
+  createOnce(context) {
     return {
       ImportDeclaration(node) {
         if (importsWrites(node.source)) context.report({ node, message });

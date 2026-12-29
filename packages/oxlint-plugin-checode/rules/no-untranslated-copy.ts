@@ -359,7 +359,7 @@ export default defineRule({
         "Flag user-facing English that is not wrapped for translation: JSX text, copy props, and copy keys.",
     },
   },
-  create(context) {
+  createOnce(context) {
     const report = (node: ESTree.Node) => context.report({ node, message: MESSAGE });
     const reportLeaves = (expression: unknown) => {
       for (const leaf of literalLeaves(expression)) report(leaf);
@@ -367,6 +367,9 @@ export default defineRule({
     // Type aliases in this file that are unions of literals: returning a member is not copy.
     const literalUnionAliases = new Set<string>();
     return {
+      before() {
+        literalUnionAliases.clear();
+      },
       Program(node) {
         for (const statement of node.body) {
           const declaration =

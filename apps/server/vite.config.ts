@@ -82,8 +82,8 @@ export default mergeConfig(
     run: {
       tasks: {
         build: {
-          command: "node scripts/cli.ts build",
-          dependsOn: ["@cheche/web#build"],
+          command: "node scripts/cli.ts build --skip-bundle",
+          dependsOn: ["@cheche/web#build", "che#build:bundle"],
           cache: false,
         },
         // A local tsbuildinfo is leftover build state, not a typecheck input.
