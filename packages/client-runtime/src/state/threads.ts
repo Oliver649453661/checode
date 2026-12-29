@@ -206,6 +206,7 @@ interface ThreadResumeSnapshot {
 interface ThreadResumeCache {
   snapshot: ThreadResumeSnapshot | undefined;
   owner: object | undefined;
+  wasRegistered?: boolean | undefined;
 }
 
 function matchesThreadSnapshot(
@@ -709,6 +710,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         let visibleReplaced: number | null | undefined;
         let turnItemsReplaced: number | null | undefined;
         let messagesReplaced: number | null | undefined;
+        let plansReplaced: number | null | undefined;
         const trackSingleIndex = <T>(
           tracked: number | null | undefined,
           before: ReadonlyArray<T>,
@@ -754,6 +756,11 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
                 beforeProjection.messages,
                 afterProjection.messages,
               );
+              plansReplaced = trackSingleIndex(
+                plansReplaced,
+                beforeProjection.plans,
+                afterProjection.plans,
+              );
             }
             committedSequence = item.sequence;
             applied = true;
@@ -777,6 +784,11 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               messagesReplaced,
               beforeProjection.messages,
               afterProjection.messages,
+            );
+            plansReplaced = trackSingleIndex(
+              plansReplaced,
+              beforeProjection.plans,
+              afterProjection.plans,
             );
           }
           committedSequence = item.sequence;
@@ -836,6 +848,16 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               initialProjection.messages,
               finalProjection.messages,
               messagesReplaced,
+            );
+          }
+          if (
+            typeof plansReplaced === "number" &&
+            initialProjection.plans !== finalProjection.plans
+          ) {
+            linkProjectionArrayReplacement(
+              initialProjection.plans,
+              finalProjection.plans,
+              plansReplaced,
             );
           }
         }
@@ -1751,13 +1773,16 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
 });
 
 // Following stops at removal but leaves the last value, so an open screen would keep the thread.
-const environmentRemovals = (environmentId: EnvironmentIdType) =>
+const environmentRemovals = (environmentId: EnvironmentIdType, onRegistered?: () => void) =>
   Stream.unwrap(
     EnvironmentRegistry.EnvironmentRegistry.pipe(
       Effect.map((registry) =>
         SubscriptionRef.changes(registry.entries).pipe(
           Stream.map((entries) => entries.has(environmentId)),
           Stream.changes,
+          Stream.tap((registered) =>
+            registered && onRegistered !== undefined ? Effect.sync(onRegistered) : Effect.void,
+          ),
           Stream.dropWhile((registered) => !registered),
           Stream.filter((registered) => !registered),
         ),
@@ -1769,6 +1794,7 @@ function threadStateChanges(
   environmentId: EnvironmentIdType,
   threadId: ThreadIdType,
   resumeCache?: ThreadResumeCache,
+  onEnvironmentRemoved?: (environmentId: EnvironmentIdType) => void,
 ) {
   return Stream.merge(
     followStreamInEnvironment(
@@ -1777,7 +1803,20 @@ function threadStateChanges(
         makeEnvironmentThreadState(threadId, resumeCache).pipe(Effect.map(SubscriptionRef.changes)),
       ),
     ),
-    environmentRemovals(environmentId).pipe(Stream.as(EMPTY_ENVIRONMENT_THREAD_STATE)),
+    environmentRemovals(environmentId, () => {
+      if (resumeCache !== undefined) resumeCache.wasRegistered = true;
+    }).pipe(
+      Stream.tap(() =>
+        Effect.sync(() => {
+          if (resumeCache !== undefined) {
+            resumeCache.snapshot = undefined;
+            resumeCache.owner = undefined;
+          }
+          onEnvironmentRemoved?.(environmentId);
+        }),
+      ),
+      Stream.as(EMPTY_ENVIRONMENT_THREAD_STATE),
+    ),
   );
 }
 
@@ -1793,6 +1832,14 @@ export function createEnvironmentThreadStateAtoms<R, E>(
   // Bound how many recently visited inactive thread snapshots stay warm in memory at once.
   const MAX_RETAINED_THREAD_RESUMES = 8;
   const recentResumes = new Map<string, ThreadResumeCache>();
+  const purgeEnvironmentResumes = (environmentId: EnvironmentIdType) => {
+    for (const [candidateKey, candidate] of recentResumes) {
+      if (parseThreadKey(candidateKey).environmentId !== environmentId) continue;
+      candidate.snapshot = undefined;
+      candidate.owner = undefined;
+      recentResumes.delete(candidateKey);
+    }
+  };
   const touchResume = (key: string, resume: ThreadResumeCache) => {
     recentResumes.delete(key);
     recentResumes.set(key, resume);
@@ -1808,10 +1855,20 @@ export function createEnvironmentThreadStateAtoms<R, E>(
   // Cache definitions must outlive collectible live-atom definitions. The
   // registry retains these nodes without retaining environment or RPC scopes.
   const resumeFamily = Atom.family((key: string) =>
-    Atom.make((): ThreadResumeCache => ({
-      snapshot: undefined,
-      owner: undefined,
-    })).pipe(
+    Atom.make((get): ThreadResumeCache => {
+      const resume: ThreadResumeCache = {
+        snapshot: undefined,
+        owner: undefined,
+      };
+      get.addFinalizer(() => {
+        resume.snapshot = undefined;
+        resume.owner = undefined;
+        if (recentResumes.get(key) === resume) {
+          recentResumes.delete(key);
+        }
+      });
+      return resume;
+    }).pipe(
       Atom.setIdleTTL(THREAD_SNAPSHOT_IDLE_TTL_MS),
       Atom.withLabel(`environment-thread-resume:${key}`),
     ),
@@ -1825,10 +1882,29 @@ export function createEnvironmentThreadStateAtoms<R, E>(
           get.mount(resumeAtom);
           const resume = get.once(resumeAtom);
           touchResume(key, resume);
-          const live = threadStateChanges(environmentId, threadId, resume);
-          return resume.snapshot === undefined
-            ? live
-            : Stream.concat(Stream.succeed(cachedThreadState(resume.snapshot.state)), live);
+          const live = threadStateChanges(environmentId, threadId, resume, purgeEnvironmentResumes);
+          if (resume.snapshot === undefined) return live;
+          if (resume.wasRegistered !== true) {
+            return Stream.concat(Stream.succeed(cachedThreadState(resume.snapshot.state)), live);
+          }
+          // An environment removed while every thread was unmounted must not re-emit stale data.
+          const cached = Stream.unwrap(
+            EnvironmentRegistry.EnvironmentRegistry.pipe(
+              Effect.flatMap((registry) => SubscriptionRef.get(registry.entries)),
+              Effect.map((entries) => {
+                if (!entries.has(environmentId)) {
+                  resume.snapshot = undefined;
+                  resume.owner = undefined;
+                  purgeEnvironmentResumes(environmentId);
+                  return Stream.empty;
+                }
+                return resume.snapshot === undefined
+                  ? Stream.empty
+                  : Stream.succeed(cachedThreadState(resume.snapshot.state));
+              }),
+            ),
+          );
+          return Stream.concat(cached, live);
         },
         {
           initialValue: EMPTY_ENVIRONMENT_THREAD_STATE,

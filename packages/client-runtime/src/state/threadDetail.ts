@@ -90,6 +90,7 @@ export function deriveWorkspaceMutationId(
 type TurnItem = OrchestrationV2ThreadProjection["turnItems"][number];
 type VisibleTurnItem = OrchestrationV2ThreadProjection["visibleTurnItems"][number];
 type AppThread = OrchestrationV2ThreadProjection["thread"];
+type PlanArtifact = OrchestrationV2ThreadProjection["plans"][number];
 
 // Items are stripped once each: unchanged items keep their identity across
 // structure changes, which the incremental timeline relies on.
@@ -119,14 +120,25 @@ function queueWorkflowStatesEqual(
 }
 
 function toThreadStructureTurnItem(item: TurnItem): ThreadStructureTurnItem {
-  if (item.type !== "assistant_message" && item.type !== "reasoning") return item;
-  let structure = structureTurnItems.get(item);
-  if (structure === undefined) {
-    const { text: _text, updatedAt: _updatedAt, ...rest } = item;
-    structure = rest;
-    structureTurnItems.set(item, structure);
+  if (item.type === "assistant_message" || item.type === "reasoning") {
+    let structure = structureTurnItems.get(item);
+    if (structure === undefined) {
+      const { text: _text, updatedAt: _updatedAt, ...rest } = item;
+      structure = rest;
+      structureTurnItems.set(item, structure);
+    }
+    return structure;
   }
-  return structure;
+  if (item.type === "proposed_plan") {
+    let structure = structureTurnItems.get(item);
+    if (structure === undefined) {
+      const { markdown: _markdown, updatedAt: _updatedAt, ...rest } = item;
+      structure = rest;
+      structureTurnItems.set(item, structure);
+    }
+    return structure;
+  }
+  return item;
 }
 
 function toThreadStructureVisibleTurnItem(
@@ -144,7 +156,11 @@ function toThreadStructureVisibleTurnItem(
 
 /** Whether the structure kept every field of this row: true for all but streamed items. */
 export function isCompleteTurnItemRow(row: ThreadStructureVisibleTurnItem): row is VisibleTurnItem {
-  return row.item.type !== "assistant_message" && row.item.type !== "reasoning";
+  return (
+    row.item.type !== "assistant_message" &&
+    row.item.type !== "reasoning" &&
+    row.item.type !== "proposed_plan"
+  );
 }
 
 // The open thread is marked visited several times while a reply streams. Visit
@@ -248,11 +264,27 @@ function sameApartFromStreamedAssistantText(
   );
 }
 
+// A streaming proposed plan's markdown also lands on its plan artifact; readers of that markdown read the live thread.
+function samePlanStructure(previous: PlanArtifact, next: PlanArtifact): boolean {
+  if (previous === next) return true;
+  if (
+    previous.kind !== "proposed_plan" ||
+    next.kind !== "proposed_plan" ||
+    previous.id !== next.id ||
+    previous.status !== next.status ||
+    (next.status !== "draft" && next.status !== "active")
+  ) {
+    return false;
+  }
+  const { markdown: _markdown, ...structure } = previous;
+  return sameApartFromStripped(sameData, previous, structure, next);
+}
+
 /**
  * Whether `previous` and `next` have the same ThreadStructure: they differ
- * only by text streamed into existing assistant and reasoning items, by a
- * visit mark or by a recorded open. The same items exist, with the same
- * status, and every other field is unchanged.
+ * only by text streamed into existing assistant, reasoning, or proposed plan
+ * items, by a visit mark or by a recorded open. The same items exist, with the
+ * same status, and every other field is unchanged.
  */
 export function sameThreadStructure(
   previous: OrchestrationV2ThreadProjection,
@@ -263,6 +295,7 @@ export function sameThreadStructure(
     if (
       key === "thread" ||
       key === "messages" ||
+      key === "plans" ||
       key === "turnItems" ||
       key === "visibleTurnItems" ||
       key === "updatedAt"
@@ -284,6 +317,7 @@ export function sameThreadStructure(
   }
   return (
     sameProjectionArray(previous.messages, next.messages, sameMessageStructure) &&
+    sameProjectionArray(previous.plans, next.plans, samePlanStructure) &&
     sameProjectionArray(previous.turnItems, next.turnItems, sameTurnItemStructure) &&
     sameProjectionArray(
       previous.visibleTurnItems,

@@ -227,8 +227,10 @@ export function createThreadEnvironmentAtoms<R, E>(
   });
 
   // The environment's time of the last sign-in to a server in a thread, until the app reloads.
-  const mcpSignedInAtFamily = Atom.family((_key: string) =>
-    Atom.make<number | null>(null).pipe(Atom.keepAlive),
+  const MAX_TRACKED_MCP_SIGN_INS = 512;
+  const mcpSignedInByRegistry = new WeakMap<AtomRegistry.AtomRegistry, Map<string, number>>();
+  const mcpSignedInRevisionAtom = Atom.family((_environmentId: EnvironmentId) =>
+    Atom.make(0).pipe(Atom.setIdleTTL(0)),
   );
   const mcpSignInKey = (
     environmentId: EnvironmentId,
@@ -239,24 +241,48 @@ export function createThreadEnvironmentAtoms<R, E>(
     environmentId: EnvironmentId,
     input: { readonly threadId: ThreadId; readonly server: string },
     signedInAt: string,
-  ) =>
-    registry.update(mcpSignedInAtFamily(mcpSignInKey(environmentId, input)), (current) =>
-      Math.max(current ?? 0, Date.parse(signedInAt)),
-    );
+  ) => {
+    let entries = mcpSignedInByRegistry.get(registry);
+    if (entries === undefined) {
+      entries = new Map();
+      mcpSignedInByRegistry.set(registry, entries);
+    }
+    const key = mcpSignInKey(environmentId, input);
+    const next = Math.max(entries.get(key) ?? 0, Date.parse(signedInAt));
+    entries.delete(key);
+    entries.set(key, next);
+    if (entries.size > MAX_TRACKED_MCP_SIGN_INS) {
+      const oldest = entries.keys().next().value;
+      if (oldest !== undefined) entries.delete(oldest);
+    }
+    const revisionAtom = mcpSignedInRevisionAtom(environmentId);
+    if (registry.getNodes().has(revisionAtom)) {
+      registry.update(revisionAtom, (count) => count + 1);
+    }
+  };
   const mcpNoticeSignedInFamily = Atom.family((key: string) => {
-    const [signInKey, noticeAt] = JSON.parse(key) as [string, number];
+    const [environmentId, threadId, server, noticeAt] = JSON.parse(key) as [
+      EnvironmentId,
+      ThreadId,
+      string,
+      number,
+    ];
+    const signInKey = mcpSignInKey(environmentId, { threadId, server });
     // A notice newer than the sign-in means the server needs one again.
     return Atom.make((get) => {
-      const signedInAt = get(mcpSignedInAtFamily(signInKey));
+      get(mcpSignedInRevisionAtom(environmentId));
+      const signedInAt = mcpSignedInByRegistry.get(get.registry)?.get(signInKey) ?? null;
       return signedInAt !== null && noticeAt <= signedInAt;
-    });
+    }).pipe(Atom.setIdleTTL(0));
   });
   /** Whether a sign-in notice, by its environment time, came before the server was signed in. */
   const mcpSignedInAtom = (
     environmentId: EnvironmentId,
     input: { readonly threadId: ThreadId; readonly server: string; readonly noticeAt: number },
   ) =>
-    mcpNoticeSignedInFamily(JSON.stringify([mcpSignInKey(environmentId, input), input.noticeAt]));
+    mcpNoticeSignedInFamily(
+      JSON.stringify([environmentId, input.threadId, input.server, input.noticeAt]),
+    );
   const withShellReceipt =
     <I, A, E, R2>(execute: (input: I) => Effect.Effect<A, E, R2>) =>
     (input: I, registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) =>

@@ -6,6 +6,7 @@ import {
   ThreadId,
   WS_METHODS,
 } from "@cheche/contracts";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -288,16 +289,19 @@ const revisionedResource: AssetResource = {
   path: "docs/diagram.png",
 };
 
-type MintResult = AsyncResult.AsyncResult<{
-  relativeUrl: string;
-  expiresAt: number;
-  fileRevision?: string;
-}>;
+type MintResult = AsyncResult.AsyncResult<
+  {
+    relativeUrl: string;
+    expiresAt: number;
+    fileRevision?: string;
+  },
+  EnvironmentRegistry.EnvironmentNotRegisteredError
+>;
 
-const minted = (n: number, fileRevision?: string): MintResult =>
+const minted = (n: number, fileRevision?: string, expiresAt = 60 * 60_000): MintResult =>
   AsyncResult.success({
     relativeUrl: `/a/${n}`,
-    expiresAt: 60 * 60_000,
+    expiresAt,
     ...(fileRevision === undefined ? {} : { fileRevision }),
   });
 
@@ -385,5 +389,137 @@ describe("makeRevisionedAssetUrlFamily", () => {
     settle("file-b");
     expect(url("mutation-4")).toBe("/a/5");
     edited();
+  });
+
+  it("bounds minted and shown caches to 512 LRU entries, sweeps expired entries, and prunes removed environments", () => {
+    let clock = 0;
+    const scheduled: Array<() => void> = [];
+    const registry = AtomRegistry.make({
+      scheduleTask: (task) => {
+        scheduled.push(task);
+        return () => {};
+      },
+    });
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const mintCounts = new Map<string, number>();
+    const servers = new Map<string, Atom.Writable<MintResult, MintResult>>();
+
+    const keyFor = (envId: EnvironmentId, path: string) => `${envId}:${path}`;
+    const queryFor = (envId: EnvironmentId, resource: AssetResource) => {
+      const path = resource._tag === "workspace-file" ? resource.path : "other";
+      const k = keyFor(envId, path);
+      let server = servers.get(k);
+      if (server === undefined) {
+        server = Atom.make<MintResult>(minted(0, "rev-0", 60 * 60_000)).pipe(Atom.keepAlive);
+        servers.set(k, server);
+      }
+      return Atom.readable(
+        (get) => get(server!),
+        () => {
+          const count = (mintCounts.get(k) ?? 0) + 1;
+          mintCounts.set(k, count);
+          registry.set(server!, minted(count, "rev-0", clock + 60 * 60_000));
+        },
+      ).pipe(Atom.keepAlive);
+    };
+    const queries = new Map<string, ReturnType<typeof queryFor>>();
+    const revisioned = makeRevisionedAssetUrlFamily(
+      ({ environmentId, input }) => {
+        const path = input.resource._tag === "workspace-file" ? input.resource.path : "other";
+        const k = keyFor(environmentId, path);
+        let q = queries.get(k);
+        if (q === undefined) {
+          q = queryFor(environmentId, input.resource);
+          queries.set(k, q);
+        }
+        return q;
+      },
+      () => clock,
+    );
+
+    const mountResource = (envId: EnvironmentId, path: string, revision: string) => {
+      const atom = revisioned({
+        environmentId: envId,
+        input: {
+          resource: {
+            _tag: "workspace-file",
+            threadId: ThreadId.make("thread-lru"),
+            path,
+          },
+        },
+        revision,
+      });
+      const release = registry.mount(atom);
+      return () => {
+        release();
+        for (const task of scheduled.splice(0)) task();
+      };
+    };
+
+    try {
+      // Populate 512 resources on envA (0..511); each mints once on first read.
+      for (let i = 0; i < 512; i += 1) {
+        mountResource(envA, `file-${i}.png`, "r1")();
+      }
+      expect(mintCounts.get(keyFor(envA, "file-0.png"))).toBe(1);
+      expect(mintCounts.get(keyFor(envA, "file-1.png"))).toBe(1);
+
+      // Re-touch file-0 so it moves to MRU, making file-1 the LRU entry.
+      mountResource(envA, "file-0.png", "r1")();
+      expect(mintCounts.get(keyFor(envA, "file-0.png"))).toBe(1);
+
+      // Inserting one more resource evicts LRU (file-1) while retaining MRU (file-0).
+      mountResource(envA, "file-512.png", "r1")();
+
+      // Re-reading file-0 with same revision still hits cache (no remint).
+      mountResource(envA, "file-0.png", "r1")();
+      expect(mintCounts.get(keyFor(envA, "file-0.png"))).toBe(1);
+
+      // Re-reading evicted file-1 with same revision treats it as first read and remints.
+      mountResource(envA, "file-1.png", "r1")();
+      expect(mintCounts.get(keyFor(envA, "file-1.png"))).toBe(2);
+
+      // Add a resource on envB, then prune envA via EnvironmentNotRegisteredError.
+      mountResource(envB, "keep.png", "r1")();
+      expect(mintCounts.get(keyFor(envB, "keep.png"))).toBe(1);
+
+      const envAServer = servers.get(keyFor(envA, "file-0.png"))!;
+      registry.set(
+        envAServer,
+        AsyncResult.failure(
+          Cause.fail(
+            new EnvironmentRegistry.EnvironmentNotRegisteredError({ environmentId: envA }),
+          ),
+        ),
+      );
+      mountResource(envA, "file-0.png", "r1")();
+
+      // envB remains cached while envA entries were pruned (restoring server triggers fresh first read).
+      mountResource(envB, "keep.png", "r1")();
+      expect(mintCounts.get(keyFor(envB, "keep.png"))).toBe(1);
+
+      registry.set(envAServer, minted(10, "rev-0", clock + 60 * 60_000));
+      mountResource(envA, "file-0.png", "r1")();
+      expect(mintCounts.get(keyFor(envA, "file-0.png"))).toBe(2);
+
+      // Explicit pruneEnvironment also clears envB.
+      revisioned.pruneEnvironment(registry, envB);
+      mountResource(envB, "keep.png", "r1")();
+      expect(mintCounts.get(keyFor(envB, "keep.png"))).toBe(2);
+
+      // Expired entries are swept once clock passes expiresAt.
+      const shortServer = servers.get(keyFor(envB, "keep.png"))!;
+      registry.set(shortServer, minted(20, "rev-short", clock + 1_000));
+      mountResource(envB, "keep.png", "r1")();
+      expect(mintCounts.get(keyFor(envB, "keep.png"))).toBe(2);
+      clock += 65_000;
+      mountResource(envB, "other.png", "r1")();
+      registry.set(shortServer, minted(21, "rev-short", clock + 60 * 60_000));
+      mountResource(envB, "keep.png", "r1")();
+      expect(mintCounts.get(keyFor(envB, "keep.png"))).toBe(3);
+    } finally {
+      registry.dispose();
+    }
   });
 });

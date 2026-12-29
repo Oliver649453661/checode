@@ -649,4 +649,30 @@ describe("settle and snooze while the environment is offline", () => {
       yield* nothingPending(h);
     }),
   );
+
+  it.effect("pins zero keepAlive nodes for unmounted mcpSignedInAtom entries", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const scheduled: Array<() => void> = [];
+      const registry = AtomRegistry.make({
+        scheduleTask: (task) => {
+          scheduled.push(task);
+          return () => {};
+        },
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+      const unmounts = Array.from({ length: 20 }, (_, i) =>
+        registry.mount(
+          h.commands.mcpSignedInAtom(ENVIRONMENT_ID, {
+            threadId: ThreadId.make(`thread-mcp-${i}`),
+            server: "linear",
+            noticeAt: 1_000,
+          }),
+        ),
+      );
+      for (const unmount of unmounts) unmount();
+      for (const task of scheduled.splice(0)) task();
+      expect(registry.getNodes().size).toBe(0);
+    }),
+  );
 });
