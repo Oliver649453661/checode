@@ -6,6 +6,7 @@ import {
   EventId,
   MessageId,
   NodeId,
+  PlanId,
   RunId,
   TurnItemId,
   type OrchestrationV2Checkpoint,
@@ -28,6 +29,7 @@ import type { ThreadStructureVisibleTurnItem } from "./models.ts";
 import {
   createEnvironmentThreadDetailAtoms,
   deriveWorkspaceMutationId,
+  isCompleteTurnItemRow,
   sameThreadStructure,
 } from "./threadDetail.ts";
 import { mergeOlderHistoryIntoProjection } from "./threadHistoryMerge.ts";
@@ -199,6 +201,136 @@ describe("quietThreadAtom", () => {
     const next = thread.read();
     expect(next).not.toBe(first);
     expect(next?.projection.turnItems[0]).toMatchObject({ status: "completed", streaming: false });
+  });
+
+  it("suppresses 50 streamed proposed_plan deltas in quietThreadAtom while streaming timelineVisibleTurnItemsAtom and emitting once on status transition", () => {
+    const planId = PlanId.make("plan-1");
+    const planItemId = TurnItemId.make("item-plan-1");
+    const planNodeId = NodeId.make("node-plan-1");
+    const runId = RunId.make("run-1");
+    const planItem: OrchestrationV2TurnItem = {
+      id: planItemId,
+      threadId: v2ThreadId,
+      runId,
+      nodeId: planNodeId,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "running",
+      title: null,
+      startedAt: v2Now,
+      completedAt: null,
+      updatedAt: v2Now,
+      type: "proposed_plan",
+      planId,
+      markdown: "# Plan",
+      streaming: true,
+    };
+    const initial: OrchestrationV2ThreadProjection = {
+      ...v2Projection,
+      plans: [
+        {
+          id: planId,
+          threadId: v2ThreadId,
+          runId,
+          nodeId: planNodeId,
+          status: "draft",
+          kind: "proposed_plan",
+          markdown: "# Plan",
+        },
+      ],
+      turnItems: [planItem],
+      visibleTurnItems: [
+        {
+          position: 0,
+          visibility: "local",
+          sourceThreadId: v2ThreadId,
+          sourceItemId: planItemId,
+          item: planItem,
+        },
+      ],
+      updatedAt: v2Now,
+    };
+    const threadStateResult = (projection: OrchestrationV2ThreadProjection) =>
+      AsyncResult.success({ ...EMPTY_ENVIRONMENT_THREAD_STATE, data: Option.some(projection) });
+
+    const stateAtom = Atom.make(threadStateResult(initial));
+    const details = createEnvironmentThreadDetailAtoms(() => stateAtom);
+    const quietAtom = details.quietThreadAtom(ref);
+    const quietVisibleAtom = details.quietVisibleTurnItemsAtom(ref);
+    const timelineAtom = details.timelineVisibleTurnItemsAtom(ref);
+    const registry = AtomRegistry.make();
+    let quietUpdates = 0;
+    let timelineUpdates = 0;
+    const unsubQuiet = registry.subscribe(quietAtom, () => {
+      quietUpdates += 1;
+    });
+    const unsubTimeline = registry.subscribe(timelineAtom, () => {
+      timelineUpdates += 1;
+    });
+    const unmountQuietVisible = registry.mount(quietVisibleAtom);
+    try {
+      const initialQuiet = registry.get(quietAtom);
+      expect(isCompleteTurnItemRow(registry.get(quietVisibleAtom)[0]!)).toBe(false);
+
+      let current = initial;
+      let offset = "# Plan".length;
+      for (let step = 1; step <= 50; step += 1) {
+        const chunk = `\n- Step ${step}`;
+        const ts = DateTime.makeUnsafe(DateTime.toEpochMillis(v2Now) + step * 20);
+        current = applyOrchestrationV2ThreadTextDelta(current, {
+          kind: "text-delta",
+          sequence: step,
+          target: "plan",
+          id: planId,
+          mirrorItemId: planItemId,
+          offset,
+          chunk,
+          occurredAt: ts,
+          mirrorUpdatedAt: ts,
+        })!;
+        offset += chunk.length;
+        registry.set(stateAtom, threadStateResult(current));
+      }
+
+      expect(quietUpdates).toBe(0);
+      expect(registry.get(quietAtom)).toBe(initialQuiet);
+      expect(timelineUpdates).toBe(50);
+      const streamedRow = registry.get(timelineAtom)[0]?.item;
+      expect(streamedRow?.type).toBe("proposed_plan");
+      if (streamedRow?.type === "proposed_plan") {
+        expect(streamedRow.markdown).toContain("- Step 50");
+      }
+
+      // Status transition on the plan emits exactly one quietThreadAtom update.
+      const finalized = applyOrchestrationV2ProjectionEvent(current, {
+        id: EventId.make("ev-plan-active"),
+        type: "plan.updated",
+        threadId: v2ThreadId,
+        occurredAt: later,
+        payload: {
+          id: planId,
+          threadId: v2ThreadId,
+          runId,
+          nodeId: planNodeId,
+          status: "active",
+          kind: "proposed_plan",
+          markdown:
+            current.plans[0]?.kind === "proposed_plan" ? current.plans[0].markdown : "# Plan",
+        },
+      })!;
+      registry.set(stateAtom, threadStateResult(finalized));
+      expect(quietUpdates).toBe(1);
+      expect(registry.get(quietAtom)).not.toBe(initialQuiet);
+      expect(registry.get(quietAtom)?.projection.plans[0]?.status).toBe("active");
+    } finally {
+      unmountQuietVisible();
+      unsubTimeline();
+      unsubQuiet();
+      registry.dispose();
+    }
   });
 });
 

@@ -15,6 +15,7 @@ import {
   type ShellCommandReceipt,
   shellCommandHistoryInvalidated,
 } from "./shell.ts";
+import { getThreadShellSingleReplacement, linkThreadShellReplacement } from "./shellReducer.ts";
 
 interface PendingThreadUpdate {
   readonly threadId: ThreadId;
@@ -51,29 +52,60 @@ export function createOptimisticThreadLifecycle(
       return active.length === updates.length ? updates : active;
     }),
   );
-  const snapshotAtom = Atom.family((environmentId: EnvironmentId) =>
-    Atom.make((get) => {
+  const snapshotAtom = Atom.family((environmentId: EnvironmentId) => {
+    let previous: {
+      readonly sourceThreads: ReadonlyArray<OrchestrationV2ThreadShell>;
+      readonly pending: ReadonlyArray<PendingThreadUpdate>;
+      readonly byThread: ReadonlyMap<ThreadId, ReadonlyArray<PendingThreadUpdate>>;
+      readonly threads: ReadonlyArray<OrchestrationV2ThreadShell>;
+    } | null = null;
+    return Atom.make((get) => {
       const snapshot = get(sourceSnapshotAtom(environmentId));
       const pending = get(visibleUpdatesAtom(environmentId));
-      if (snapshot === null || pending.length === 0) return snapshot;
+      if (snapshot === null || pending.length === 0) {
+        previous = null;
+        return snapshot;
+      }
+      if (previous !== null && previous.pending === pending) {
+        if (previous.sourceThreads === snapshot.threads) {
+          return { ...snapshot, threads: previous.threads };
+        }
+        const diff = getThreadShellSingleReplacement(previous.sourceThreads, snapshot.threads);
+        if (diff !== undefined && diff.prevRow.id === diff.nextRow.id) {
+          const updates = previous.byThread.get(diff.nextRow.id);
+          const nextRow =
+            updates === undefined
+              ? diff.nextRow
+              : updates.reduce((current, update) => update.apply(current), diff.nextRow);
+          const prevRow = previous.threads[diff.index]!;
+          if (nextRow === prevRow) {
+            previous = { ...previous, sourceThreads: snapshot.threads };
+            return { ...snapshot, threads: previous.threads };
+          }
+          const nextThreads = previous.threads.slice();
+          nextThreads[diff.index] = nextRow;
+          linkThreadShellReplacement(previous.threads, nextThreads, diff.index, prevRow, nextRow);
+          previous = { ...previous, sourceThreads: snapshot.threads, threads: nextThreads };
+          return { ...snapshot, threads: nextThreads };
+        }
+      }
       const byThread = new Map<ThreadId, PendingThreadUpdate[]>();
       for (const update of pending) {
         const updates = byThread.get(update.threadId) ?? [];
         updates.push(update);
         byThread.set(update.threadId, updates);
       }
-      if (byThread.size === 0) return snapshot;
-      return {
-        ...snapshot,
-        threads: snapshot.threads.map((thread) =>
-          (byThread.get(thread.id) ?? []).reduce(
-            (current, update) => update.apply(current),
-            thread,
-          ),
-        ),
-      };
-    }),
-  );
+      if (byThread.size === 0) {
+        previous = null;
+        return snapshot;
+      }
+      const threads = snapshot.threads.map((thread) =>
+        (byThread.get(thread.id) ?? []).reduce((current, update) => update.apply(current), thread),
+      );
+      previous = { sourceThreads: snapshot.threads, pending, byThread, threads };
+      return { ...snapshot, threads };
+    });
+  });
 
   // Until the durable snapshot catches up, an older pending update can still replace what shows.
   const pendingThreadIdsAtom = Atom.family((environmentId: EnvironmentId) =>

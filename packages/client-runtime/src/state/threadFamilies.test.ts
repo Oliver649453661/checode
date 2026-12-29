@@ -27,6 +27,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type * as RpcSession from "../rpc/session.ts";
 import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "./shell.ts";
+import { applyShellStreamEvent, getThreadShellSingleReplacement } from "./shellReducer.ts";
 import { createThreadFamilyAtoms, threadFamilyRead } from "./threadFamilies.ts";
 
 const row = (id: string, title = id) =>
@@ -81,6 +82,90 @@ describe("createThreadFamilyAtoms", () => {
     release();
     expect(merged()?.map(({ id }) => id)).toEqual(["kept"]);
     registry.dispose();
+  });
+
+  it("propagates linkThreadShellReplacement in O(1) across 500 threads with mounted family extras", () => {
+    const runtime = Atom.runtime(
+      Layer.succeed(
+        EnvironmentRegistry.EnvironmentRegistry,
+        {} as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"],
+      ),
+    );
+    let unrelatedIdReads = 0;
+    const threads: OrchestrationV2ThreadShell[] = Array.from({ length: 500 }, (_, i) => {
+      const id = ThreadId.make(`thread-${i}`);
+      const baseRow = row(`thread-${i}`, `Title ${i}`);
+      if (i === 0) return baseRow;
+      return Object.defineProperty({ ...baseRow }, "id", {
+        enumerable: true,
+        get() {
+          unrelatedIdReads += 1;
+          return id;
+        },
+      });
+    });
+    let snapshot: OrchestrationV2ShellSnapshot = {
+      schemaVersion: 1,
+      snapshotSequence: 10,
+      projects: [],
+      threads,
+      archivedThreads: [],
+    } as OrchestrationV2ShellSnapshot;
+    const removedAt = new Map<ThreadId, number>();
+    const shellState = Atom.make<AsyncResult.AsyncResult<EnvironmentShellState>>(
+      AsyncResult.success<EnvironmentShellState>({
+        ...EMPTY_SHELL_STATE,
+        status: "live",
+        generation: 1,
+        snapshot: Option.some(snapshot),
+        removedAt,
+      }),
+    );
+    const families = createThreadFamilyAtoms(runtime, () => shellState);
+    const registry = AtomRegistry.make();
+    const snapshotAtom = families.snapshotAtom(TARGET.environmentId);
+    const unmount = registry.mount(snapshotAtom);
+    const extras = Array.from({ length: 20 }, (_, i) => row(`extra-${i}`));
+    const page = Atom.make<ReadonlyArray<OrchestrationV2ThreadFamily>>([
+      { snapshotSequence: 10, threads: extras },
+    ]);
+    const release = families.mountRows(registry, TARGET.environmentId, "older-settled:bench", page);
+    try {
+      let prevMerged = registry.get(snapshotAtom)!;
+      expect(prevMerged.threads).toHaveLength(520);
+      unrelatedIdReads = 0;
+
+      for (let tick = 1; tick <= 50; tick += 1) {
+        snapshot = applyShellStreamEvent(snapshot, {
+          kind: "thread.patched",
+          sequence: 10 + tick,
+          location: "active",
+          threadId: ThreadId.make("thread-0"),
+          patch: { title: `Streaming ${tick}` },
+        });
+        registry.set(
+          shellState,
+          AsyncResult.success<EnvironmentShellState>({
+            ...EMPTY_SHELL_STATE,
+            status: "live",
+            generation: 1,
+            snapshot: Option.some(snapshot),
+            removedAt,
+          }),
+        );
+        const nextMerged = registry.get(snapshotAtom)!;
+        const diff = getThreadShellSingleReplacement(prevMerged.threads, nextMerged.threads);
+        expect(diff?.index).toBe(0);
+        expect(diff?.nextRow.title).toBe(`Streaming ${tick}`);
+        expect(nextMerged.threads[500]).toBe(extras[0]);
+        prevMerged = nextMerged;
+      }
+      expect(unrelatedIdReads).toBe(0);
+    } finally {
+      release();
+      unmount();
+      registry.dispose();
+    }
   });
 
   it.effect("reads a family per shell generation and retries a failed read", () =>

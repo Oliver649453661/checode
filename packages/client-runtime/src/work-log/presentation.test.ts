@@ -235,4 +235,50 @@ describe("summarizeToolGroup read counts", () => {
       ]).summary,
     ).toBe("Read 2 files");
   });
+
+  it("reports hasFailure for failed external integration toolSource calls and counts sourced entries accurately", () => {
+    const failedIntegration: WorkLogPresentationEntry = {
+      id: "ext-fail",
+      createdAt: "2026-11-27T00:00:00.000Z",
+      label: "linear.create_issue",
+      tone: "tool",
+      itemType: "dynamic_tool",
+      toolLifecycleStatus: "failed",
+      toolSource: { key: "linear", name: "Linear", kind: "integration" },
+    };
+    const okIntegration: WorkLogPresentationEntry = {
+      ...failedIntegration,
+      id: "ext-ok",
+      toolLifecycleStatus: "completed",
+    };
+
+    expect(summarizeToolGroup([failedIntegration])).toEqual({
+      summary: "Used Linear integration",
+      hasFailure: true,
+    });
+    expect(summarizeToolGroup([okIntegration])).toEqual({
+      summary: "Used Linear integration",
+      hasFailure: false,
+    });
+
+    // Input-dependent Che MCP tool alongside an external integration: neither drops into phantom "other actions".
+    const inputDependentCheTool: WorkLogPresentationEntry = {
+      id: "che-config",
+      createdAt: "2026-11-27T00:00:01.000Z",
+      label: "Che-code.che_thread_configure",
+      tone: "tool",
+      itemType: "dynamic_tool",
+      toolLifecycleStatus: "completed",
+      toolSource: { key: "che-code", name: "CheCode", kind: "integration" },
+      toolData: { input: { modelSelection: { instanceId: "codex", model: "gpt-5" } } },
+    };
+    const mixed = summarizeToolGroup([okIntegration, inputDependentCheTool]);
+    expect(mixed.summary).not.toContain("other action");
+    expect(mixed.summary).toContain("Used Linear integration");
+    expect(mixed.hasFailure).toBe(false);
+
+    const mixedFailed = summarizeToolGroup([failedIntegration, inputDependentCheTool]);
+    expect(mixedFailed.summary).not.toContain("other action");
+    expect(mixedFailed.hasFailure).toBe(true);
+  });
 });

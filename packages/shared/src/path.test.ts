@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  foldSearchText,
   isSameOrInsideProjectPath,
   normalizeProjectPathForComparison,
   workspaceRelativeFilePath,
@@ -92,5 +93,13 @@ describe("isSameOrInsideProjectPath", () => {
     );
     expect(isSameOrInsideProjectPath("D:\\Worktrees\\wt", "d:/worktrees/wt-2")).toBe(false);
     expect(isSameOrInsideProjectPath("D:\\Worktrees\\wt", "d:/worktrees/wt/nested")).toBe(true);
+  });
+});
+
+describe("foldSearchText", () => {
+  it("folds ASCII case, Latin diacritics, and Greek final sigma", () => {
+    expect(foldSearchText("Hello_World.TS")).toBe("hello_world.ts");
+    expect(foldSearchText("Café Résumé Łódź")).toBe("cafe resume lodz");
+    expect(foldSearchText("λόγος")).toBe("λόγοσ");
   });
 });

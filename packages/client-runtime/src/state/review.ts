@@ -82,11 +82,22 @@ export function createReviewEnvironmentAtoms<R, E>(
     >;
   } = {},
 ) {
+  const MAX_TRACKED_USER_REFRESHES = 256;
   const patchReads = Semaphore.makeUnsafe(4);
-  // Kept alive so a swept node does not reset the count and fake a Refresh.
-  const userRefreshes = Atom.family((_previewKey: string) => Atom.make(0).pipe(Atom.keepAlive));
+  // Bounded per-registry counts survive node sweeps without pinning Atom.keepAlive nodes per preview.
+  const userRefreshCounts = new WeakMap<AtomRegistry.AtomRegistry, Map<string, number>>();
+  const userRefreshRevision = Atom.family((_environmentId: string) =>
+    Atom.make(0).pipe(Atom.setIdleTTL(0)),
+  );
   const previewKey = (target: { readonly environmentId: string; readonly input: unknown }) =>
     JSON.stringify([target.environmentId, target.input]);
+  const userRefreshes = Atom.family((key: string) => {
+    const [environmentId] = JSON.parse(key) as [string, unknown];
+    return Atom.make((get) => {
+      get(userRefreshRevision(environmentId));
+      return userRefreshCounts.get(get.registry)?.get(key) ?? 0;
+    }).pipe(Atom.setIdleTTL(0));
+  });
   const diffFileScheduler = createAtomCommandScheduler();
   const diffPreview = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:review:diff-preview",
@@ -214,7 +225,25 @@ export function createReviewEnvironmentAtoms<R, E>(
     markDiffPreviewUserRefresh: (
       registry: AtomRegistry.AtomRegistry,
       target: Parameters<typeof diffPreview>[0],
-    ) => registry.update(userRefreshes(previewKey(target)), (count) => count + 1),
+    ) => {
+      let counts = userRefreshCounts.get(registry);
+      if (counts === undefined) {
+        counts = new Map();
+        userRefreshCounts.set(registry, counts);
+      }
+      const key = previewKey(target);
+      const next = (counts.get(key) ?? 0) + 1;
+      counts.delete(key);
+      counts.set(key, next);
+      if (counts.size > MAX_TRACKED_USER_REFRESHES) {
+        const oldest = counts.keys().next().value;
+        if (oldest !== undefined) counts.delete(oldest);
+      }
+      const revisionAtom = userRefreshRevision(target.environmentId);
+      if (registry.getNodes().has(revisionAtom)) {
+        registry.update(revisionAtom, (count) => count + 1);
+      }
+    },
     diffFilePatch: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:review:diff-file-patch",
       staleTimeMs: 5 * 60_000,

@@ -19,6 +19,7 @@ import { EnvironmentRpcUnavailableError, request } from "../rpc/client.ts";
 import { arrayElementsEqual } from "./entities.ts";
 import { createEnvironmentQueryAtomFamily, selectEnvironmentQueryData } from "./runtime.ts";
 import type { EnvironmentShellState } from "./shell.ts";
+import { getThreadShellSingleReplacement, linkThreadShellReplacement } from "./shellReducer.ts";
 
 const EMPTY_FAMILY: OrchestrationV2ThreadFamily = { snapshotSequence: 0, threads: [] };
 const EMPTY_READS: ReadonlyArray<OrchestrationV2ThreadFamily> = [];
@@ -215,45 +216,73 @@ export function createThreadFamilyAtoms<R, ER, E>(
       readonly snapshot: OrchestrationV2ShellSnapshot;
       readonly removedAt: ReadonlyMap<ThreadId, number>;
       readonly families: ReadonlyArray<OrchestrationV2ThreadFamily>;
+      readonly extras: ReadonlyArray<OrchestrationV2ThreadShell>;
       readonly merged: OrchestrationV2ShellSnapshot;
     } | null = null;
     return Atom.make((get): OrchestrationV2ShellSnapshot | null => {
       const state = shellStateValue(get(shellStateAtom(environmentId)));
       const snapshot = state === null ? null : Option.getOrNull(state.snapshot);
       const mounts = get(mountsAtom(environmentId));
-      if (snapshot === null || state === null || mounts.size === 0) return snapshot;
+      if (snapshot === null || state === null || mounts.size === 0) {
+        previous = null;
+        return snapshot;
+      }
       // A read from before the latest authoritative snapshot can hold threads removed before it,
       // and that snapshot cleared those removals; such reads (a cached search) wait for new ones.
       const cut = snapshot.olderSettled?.asOfSequence ?? 0;
       const families = [...mounts.values()].flatMap(({ rows }) =>
         get(rows).filter((read) => read.snapshotSequence >= cut),
       );
-      // Most shell updates move only the cursor. With the same rows, removals and families, keep
-      // the merged rows so thread lists skip their rebuild.
-      const unchanged =
+      const sameOverlayInputs =
         previous !== null &&
-        previous.snapshot.threads === snapshot.threads &&
         previous.removedAt === state.removedAt &&
         arrayElementsEqual(previous.families, families);
+      // Most shell updates move only the cursor. With the same rows, removals and families, keep
+      // the merged rows so thread lists skip their rebuild.
+      const unchanged = sameOverlayInputs && previous!.snapshot.threads === snapshot.threads;
       if (unchanged && previous !== null && previous.snapshot === snapshot) return previous.merged;
+      let extras: ReadonlyArray<OrchestrationV2ThreadShell>;
       let merged: OrchestrationV2ShellSnapshot;
       if (unchanged && previous !== null) {
+        extras = previous.extras;
         merged =
           previous.merged === previous.snapshot
             ? snapshot
             : { ...snapshot, threads: previous.merged.threads };
       } else {
-        const extras = threadFamilyRowsMissingFromShell({
-          shellThreads: snapshot.threads,
-          removedAt: state.removedAt,
-          families,
-        });
-        merged =
-          extras.length === 0
-            ? snapshot
-            : { ...snapshot, threads: [...snapshot.threads, ...extras] };
+        const diff =
+          sameOverlayInputs && previous !== null
+            ? getThreadShellSingleReplacement(previous.snapshot.threads, snapshot.threads)
+            : undefined;
+        if (diff !== undefined && previous !== null && diff.prevRow.id === diff.nextRow.id) {
+          extras = previous.extras;
+          if (extras.length === 0) {
+            merged = snapshot;
+          } else {
+            const nextThreads = previous.merged.threads.slice();
+            nextThreads[diff.index] = diff.nextRow;
+            linkThreadShellReplacement(
+              previous.merged.threads,
+              nextThreads,
+              diff.index,
+              diff.prevRow,
+              diff.nextRow,
+            );
+            merged = { ...snapshot, threads: nextThreads };
+          }
+        } else {
+          extras = threadFamilyRowsMissingFromShell({
+            shellThreads: snapshot.threads,
+            removedAt: state.removedAt,
+            families,
+          });
+          merged =
+            extras.length === 0
+              ? snapshot
+              : { ...snapshot, threads: [...snapshot.threads, ...extras] };
+        }
       }
-      previous = { snapshot, removedAt: state.removedAt, families, merged };
+      previous = { snapshot, removedAt: state.removedAt, families, extras, merged };
       return merged;
     }).pipe(Atom.withLabel(`environment-snapshot-with-families:${environmentId}`));
   });

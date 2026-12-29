@@ -22,6 +22,7 @@ import {
 } from "../platform/threadTriageOutboxStore.ts";
 import { EnvironmentRpcUnavailableError, isRpcClientError } from "../rpc/client.ts";
 import type { EnvironmentShellStatus, ShellCommandReceipt } from "./shell.ts";
+import { getThreadShellSingleReplacement, linkThreadShellReplacement } from "./shellReducer.ts";
 import { type AtomCommand, provideAtomRuntime } from "./runtime.ts";
 
 type Target<I> = { readonly environmentId: EnvironmentId; readonly input: I };
@@ -181,21 +182,52 @@ export function createThreadTriageOutbox<R, E, SendError, RE>(input: {
     }),
   );
 
-  const snapshotAtom = Atom.family((environmentId: EnvironmentId) =>
-    Atom.make((get) => {
+  const snapshotAtom = Atom.family((environmentId: EnvironmentId) => {
+    let previous: {
+      readonly sourceThreads: ReadonlyArray<OrchestrationV2ThreadShell>;
+      readonly entries: PendingThreadTriages;
+      readonly byThread: ReadonlyMap<ThreadId, PendingThreadTriage>;
+      readonly threads: ReadonlyArray<OrchestrationV2ThreadShell>;
+    } | null = null;
+    return Atom.make((get) => {
       const snapshot = get(input.sourceSnapshotAtom(environmentId));
       const entries = get(environmentEntriesAtom(environmentId));
-      if (snapshot === null || entries.length === 0) return snapshot;
+      if (snapshot === null || entries.length === 0) {
+        previous = null;
+        return snapshot;
+      }
+      if (previous !== null && previous.entries === entries) {
+        if (previous.sourceThreads === snapshot.threads) {
+          return { ...snapshot, threads: previous.threads };
+        }
+        const diff = getThreadShellSingleReplacement(previous.sourceThreads, snapshot.threads);
+        if (diff !== undefined && diff.prevRow.id === diff.nextRow.id) {
+          const entry = previous.byThread.get(diff.nextRow.id);
+          const nextRow =
+            entry === undefined
+              ? diff.nextRow
+              : input.apply(diff.nextRow, entry.action, entry.queuedAt);
+          const prevRow = previous.threads[diff.index]!;
+          if (nextRow === prevRow) {
+            previous = { ...previous, sourceThreads: snapshot.threads };
+            return { ...snapshot, threads: previous.threads };
+          }
+          const nextThreads = previous.threads.slice();
+          nextThreads[diff.index] = nextRow;
+          linkThreadShellReplacement(previous.threads, nextThreads, diff.index, prevRow, nextRow);
+          previous = { ...previous, sourceThreads: snapshot.threads, threads: nextThreads };
+          return { ...snapshot, threads: nextThreads };
+        }
+      }
       const byThread = new Map(entries.map((entry) => [entry.threadId, entry]));
-      return {
-        ...snapshot,
-        threads: snapshot.threads.map((thread) => {
-          const entry = byThread.get(thread.id);
-          return entry === undefined ? thread : input.apply(thread, entry.action, entry.queuedAt);
-        }),
-      };
-    }),
-  );
+      const threads = snapshot.threads.map((thread) => {
+        const entry = byThread.get(thread.id);
+        return entry === undefined ? thread : input.apply(thread, entry.action, entry.queuedAt);
+      });
+      previous = { sourceThreads: snapshot.threads, entries, byThread, threads };
+      return { ...snapshot, threads };
+    });
+  });
 
   const pendingSyncAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make(

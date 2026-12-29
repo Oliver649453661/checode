@@ -165,15 +165,18 @@ export const StoredProjectIcon = Schema.Union(projectIconMembers).pipe(
   ),
 );
 
-export const ReceivedProjectIcon = ForwardCompatibleUnion(projectIconMembers, "kind").pipe(
+export const ReceivedProjectIcon = Schema.NullOr(
+  ForwardCompatibleUnion(projectIconMembers, "kind"),
+).pipe(
   Schema.decodeTo(
     Schema.NullOr(Schema.toType(ProjectIconOverride)),
     SchemaTransformation.transform<
       ProjectIconOverride | null,
-      ProjectIconMember | UnknownUnionMember<"kind">
+      ProjectIconMember | UnknownUnionMember<"kind"> | null
     >({
-      decode: (icon) => (isUnknownUnionMember(icon) ? null : fromLegacyMonogram(icon)),
-      encode: (icon) => icon as ProjectIconMember,
+      decode: (icon) =>
+        icon === null || isUnknownUnionMember(icon) ? null : fromLegacyMonogram(icon),
+      encode: (icon) => icon,
     }),
   ),
 );
@@ -184,7 +187,7 @@ export const Project = Schema.Struct({
   workspaceRoot: TrimmedNonEmptyString,
   repositoryIdentity: Schema.optional(Schema.NullOr(RepositoryIdentity)),
   faviconPath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
-  projectIcon: Schema.optional(Schema.NullOr(ReceivedProjectIcon)),
+  projectIcon: Schema.optional(ReceivedProjectIcon),
   defaultModelSelection: Schema.NullOr(ModelSelection),
   defaultThreadEnvMode: Schema.optional(Schema.NullOr(ThreadEnvMode)),
   // Opt-in because background sync performs network I/O and may move the checkout.

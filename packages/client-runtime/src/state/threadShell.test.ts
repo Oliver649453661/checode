@@ -5,18 +5,29 @@ import {
   RuntimeRequestId,
   ThreadId,
   type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2ThreadFamily,
   type OrchestrationV2ThreadShell,
 } from "@cheche/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 
-import { PrimaryConnectionTarget } from "../connection/model.ts";
+import {
+  AVAILABLE_CONNECTION_STATE,
+  PrimaryConnectionTarget,
+  type SupervisorConnectionState,
+} from "../connection/model.ts";
+import * as EnvironmentRegistry from "../connection/registry.ts";
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import { v2Now, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import { presentThreadShell } from "./models.ts";
-import { applyShellStreamEvent } from "./shellReducer.ts";
+import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "./shell.ts";
+import { applyShellStreamEvent, getThreadShellSingleReplacement } from "./shellReducer.ts";
+import { createSteadyShellAtoms } from "./steadyShells.ts";
+import { createThreadFamilyAtoms } from "./threadFamilies.ts";
+import { createOptimisticThreadLifecycle } from "./threadLifecycle.ts";
 import { isThreadWorking } from "./threadInbox.ts";
 import { filterVisibleThreadListThreads } from "./threadList.ts";
 import {
@@ -1038,6 +1049,277 @@ describe("sameQuietThread and descendantSubagentsAtom", () => {
       disposeA();
       disposeB();
       harness.registry.dispose();
+    }
+  });
+
+  it("maintains O(1) streaming ticks and 0 unrelated evaluations across 500 threads with families, lifecycle, steady shells, and 50 mounted rows", () => {
+    const at = (seconds: number) => DateTime.add(v2Now, { seconds });
+    const runtime = Atom.runtime(
+      Layer.succeed(
+        EnvironmentRegistry.EnvironmentRegistry,
+        {} as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"],
+      ),
+    );
+    let unrelatedIdReads = 0;
+    const streamingRunId = RunId.make("run-stream-0");
+    const streamingThread: OrchestrationV2ThreadShell = {
+      ...v2ThreadShell,
+      id: ThreadId.make("thread-0"),
+      projectId: v2ThreadShell.projectId,
+      latestRunId: streamingRunId,
+      activeRunId: streamingRunId,
+      status: "running",
+      activityRunStatus: "running",
+      itemCount: 1,
+      visibleItemCount: 1,
+      lineage: { ...v2ThreadShell.lineage, rootThreadId: ThreadId.make("thread-0") },
+    };
+    const askingSubagent: OrchestrationV2ThreadShell = {
+      ...v2ThreadShell,
+      id: ThreadId.make("subagent-ask"),
+      projectId: otherProjectId,
+      latestRunId: RunId.make("sub-ask-run"),
+      activeRunId: RunId.make("sub-ask-run"),
+      status: "waiting",
+      activityRunStatus: "waiting",
+      pendingRuntimeRequest: {
+        id: RuntimeRequestId.make("req-sub-1"),
+        kind: "permission",
+        createdAt: v2Now,
+      },
+      lineage: {
+        ...v2ThreadShell.lineage,
+        parentThreadId: ThreadId.make("thread-2"),
+        relationshipToParent: "subagent",
+      },
+    };
+    const baseThreads: OrchestrationV2ThreadShell[] = [
+      streamingThread,
+      askingSubagent,
+      ...Array.from({ length: 498 }, (_, idx) => {
+        const i = idx + 2;
+        const id = ThreadId.make(`thread-${i}`);
+        const row: OrchestrationV2ThreadShell = {
+          ...v2ThreadShell,
+          id,
+          projectId: i < 250 ? otherProjectId : v2ThreadShell.projectId,
+          title: `Thread ${i}`,
+          lineage: { ...v2ThreadShell.lineage, rootThreadId: id },
+        };
+        return Object.defineProperty({ ...row }, "id", {
+          enumerable: true,
+          get() {
+            unrelatedIdReads += 1;
+            return id;
+          },
+        });
+      }),
+    ];
+
+    let rawSnapshot: OrchestrationV2ShellSnapshot = {
+      ...v2ShellSnapshot,
+      snapshotSequence: 10,
+      threads: baseThreads,
+    };
+    const removedAt = new Map<ThreadId, number>();
+    const shellStateAtom = Atom.make<AsyncResult.AsyncResult<EnvironmentShellState>>(
+      AsyncResult.success<EnvironmentShellState>({
+        ...EMPTY_SHELL_STATE,
+        status: "live",
+        generation: 1,
+        snapshot: Option.some(rawSnapshot),
+        removedAt,
+      }),
+    );
+    const families = createThreadFamilyAtoms(runtime, () => shellStateAtom);
+    const commandHistoryAtom = Atom.family(() =>
+      Atom.make<EnvironmentShellState["commandHistory"]>(undefined),
+    );
+    const lifecycle = createOptimisticThreadLifecycle(families.snapshotAtom, commandHistoryAtom);
+    const catalogValueAtom = Atom.make({
+      isReady: true,
+      entries: new Map([
+        [
+          environmentId,
+          {
+            target: new PrimaryConnectionTarget({
+              environmentId,
+              label: "Env",
+              httpBaseUrl: "https://example.test",
+              wsBaseUrl: "wss://example.test",
+            }),
+            profile: Option.none(),
+            enabled: true,
+          },
+        ],
+      ]),
+    });
+    const steady = createSteadyShellAtoms({
+      catalogValueAtom,
+      snapshotAtom: lifecycle.snapshotAtom,
+      shellStateAtom: () =>
+        Atom.make((get) => AsyncResult.getOrElse(get(shellStateAtom), () => EMPTY_SHELL_STATE)),
+      rowActionsAtom: () => Atom.make(0),
+      connectionStateAtom: () =>
+        Atom.make(
+          AsyncResult.success<SupervisorConnectionState>({
+            ...AVAILABLE_CONNECTION_STATE,
+            desired: true,
+            network: "online",
+            phase: "connected",
+            attempt: 1,
+            generation: 1,
+          }),
+        ),
+      serverConfigValueAtom: () => Atom.make(null),
+    });
+    const connectionPhaseAtom = Atom.family((_id: EnvironmentId) =>
+      Atom.make<EnvironmentConnectionPhase>("connected"),
+    );
+    const threadGroupsEnabledAtom = Atom.family((_id: EnvironmentId) => Atom.make(true));
+    const shells = createEnvironmentThreadShellAtoms({
+      catalogValueAtom,
+      snapshotAtom: steady.snapshotAtom,
+      connectionPhaseAtom,
+      hiddenThreadTagsAtom: () => Atom.make(null),
+      threadGroupsEnabledAtom,
+    });
+
+    const registry = AtomRegistry.make();
+    const extrasPage = Atom.make<ReadonlyArray<OrchestrationV2ThreadFamily>>([
+      {
+        snapshotSequence: 10,
+        threads: Array.from({ length: 15 }, (_, i) => ({
+          ...v2ThreadShell,
+          id: ThreadId.make(`extra-family-${i}`),
+          projectId: otherProjectId,
+        })),
+      },
+    ]);
+    const unmounts: Array<() => void> = [];
+    const releaseFamily = families.mountRows(registry, environmentId, "family:bench", extrasPage);
+    unmounts.push(releaseFamily);
+
+    // Mount 50 unrelated threadShellAtom subscribers, an unrelated project list, childThreadInputsAtom,
+    // threadShellsAtom, quietThreadShellsAtom, navigationThreadShellsAtom, and environmentThreadIndexAtom.
+    let unrelatedShellEvals = 0;
+    let targetShellEvals = 0;
+    let unrelatedProjectListEvals = 0;
+    let childInputsEvals = 0;
+
+    const targetShellAtom = shells.threadShellAtom({ environmentId, threadId: streamingThread.id });
+    unmounts.push(
+      registry.subscribe(targetShellAtom, () => {
+        targetShellEvals += 1;
+      }),
+    );
+
+    const unrelatedShellAtoms = Array.from({ length: 50 }, (_, i) =>
+      shells.threadShellAtom({ environmentId, threadId: ThreadId.make(`thread-${i + 2}`) }),
+    );
+    for (const atom of unrelatedShellAtoms) {
+      const observer = Atom.make((get) => {
+        unrelatedShellEvals += 1;
+        return get(atom);
+      });
+      unmounts.push(registry.mount(observer));
+    }
+
+    const unrelatedProjectAtom = shells.threadShellsForProjectRefsAtom([
+      { environmentId, projectId: otherProjectId },
+    ]);
+    const unrelatedProjectObserver = Atom.make((get) => {
+      unrelatedProjectListEvals += 1;
+      return get(unrelatedProjectAtom);
+    });
+    unmounts.push(registry.mount(unrelatedProjectObserver));
+
+    const childInputsAtom = shells.childThreadInputsAtom({
+      environmentId,
+      threadId: ThreadId.make("thread-2"),
+    });
+    const childInputsObserver = Atom.make((get) => {
+      childInputsEvals += 1;
+      return get(childInputsAtom);
+    });
+    unmounts.push(registry.mount(childInputsObserver));
+
+    unmounts.push(
+      registry.mount(shells.threadShellsAtom),
+      registry.mount(shells.quietThreadShellsAtom),
+      registry.mount(shells.navigationThreadShellsAtom),
+      registry.mount(shells.environmentThreadIndexAtom(environmentId)),
+    );
+
+    try {
+      const initialQuiet = registry.get(shells.quietThreadShellsAtom);
+      const initialNav = registry.get(shells.navigationThreadShellsAtom);
+      const initialList = registry.get(shells.threadShellsAtom);
+      const initialIndex = registry.get(shells.environmentThreadIndexAtom(environmentId));
+      const initialUnrelatedProject = registry.get(unrelatedProjectAtom);
+      expect(initialList).toHaveLength(515);
+      expect(registry.get(childInputsAtom)).toHaveLength(1);
+
+      // Reset all counters after initial mount.
+      unrelatedIdReads = 0;
+      unrelatedShellEvals = 0;
+      targetShellEvals = 0;
+      unrelatedProjectListEvals = 0;
+      childInputsEvals = 0;
+
+      let prevSteadyThreads = registry.get(steady.snapshotAtom(environmentId))!.threads;
+      for (let tick = 1; tick <= 50; tick += 1) {
+        rawSnapshot = applyShellStreamEvent(rawSnapshot, {
+          kind: "thread.patched",
+          sequence: 10 + tick,
+          location: "active",
+          threadId: streamingThread.id,
+          patch: {
+            itemCount: 1 + tick,
+            visibleItemCount: 1 + tick,
+            updatedAt: at(tick),
+          },
+        });
+        registry.set(
+          shellStateAtom,
+          AsyncResult.success<EnvironmentShellState>({
+            ...EMPTY_SHELL_STATE,
+            status: "live",
+            generation: 1,
+            snapshot: Option.some(rawSnapshot),
+            removedAt,
+          }),
+        );
+        const nextSteadyThreads = registry.get(steady.snapshotAtom(environmentId))!.threads;
+        expect(getThreadShellSingleReplacement(prevSteadyThreads, nextSteadyThreads)?.index).toBe(
+          0,
+        );
+        prevSteadyThreads = nextSteadyThreads;
+      }
+
+      // 0 unrelated row reads or evaluations across all 50 streaming ticks!
+      expect(unrelatedIdReads).toBe(0);
+      expect(unrelatedShellEvals).toBe(0);
+      expect(unrelatedProjectListEvals).toBe(0);
+      expect(childInputsEvals).toBe(0);
+      expect(targetShellEvals).toBe(50);
+
+      // Streaming row updated live, quiet/nav lists stayed stable, unrelated entries kept identity.
+      expect(registry.get(targetShellAtom)?.itemCount).toBe(51);
+      expect(registry.get(shells.quietThreadShellsAtom)).toBe(initialQuiet);
+      expect(registry.get(shells.navigationThreadShellsAtom)).toBe(initialNav);
+      expect(registry.get(unrelatedProjectAtom)).toBe(initialUnrelatedProject);
+      expect(registry.get(shells.threadShellsAtom)[0]?.itemCount).toBe(51);
+      expect(registry.get(shells.threadShellsAtom)[2]).toBe(initialList[2]);
+
+      // Overlay thread index exposes live thread-0 while keeping the initial snapshot immutable.
+      const latestIndex = registry.get(shells.environmentThreadIndexAtom(environmentId));
+      expect(latestIndex.size).toBe(515);
+      expect(latestIndex.get(streamingThread.id)?.itemCount).toBe(51);
+      expect(initialIndex.get(streamingThread.id)?.itemCount).toBe(1);
+    } finally {
+      for (const unmount of unmounts) unmount();
+      registry.dispose();
     }
   });
 });
