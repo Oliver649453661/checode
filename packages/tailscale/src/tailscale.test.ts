@@ -470,10 +470,10 @@ describe("tailscale", () => {
   );
 
   it.effect(
-    "coalesces concurrent and short-TTL tailscale status --json reads across status and exit node",
+    "shares an active status read with exit node but observes an immediate network change",
     () =>
       Effect.gen(function* () {
-        const statusWithExit = JSON.stringify({
+        let statusWithExit = JSON.stringify({
           BackendState: "Running",
           Self: {
             DNSName: "desktop.tail.ts.net.",
@@ -512,27 +512,27 @@ describe("tailscale", () => {
           concurrency: 2,
         }).pipe(Effect.provide(layer), Effect.forkChild);
         yield* Deferred.await(firstStarted);
+        // Let both readers reach the pending command before the fake process can exit.
+        yield* TestClock.adjust(0);
         yield* Deferred.succeed(releaseFirst, undefined);
         const [status, exitNode] = yield* Fiber.join(combined);
         assert.strictEqual(spawns, 1);
         assert.strictEqual(status.magicDnsName, "desktop.tail.ts.net");
         assert.deepStrictEqual(exitNode, { name: "exit-box", online: true });
 
-        // Within the 4s TTL, another read reuses the cached JSON with 0 extra spawns.
-        yield* TestClock.adjust(Duration.seconds(2));
-        yield* readTailscaleStatus.pipe(Effect.provide(layer));
-        assert.strictEqual(spawns, 1);
+        statusWithExit = statusWithExit.replace("desktop.tail.ts.net.", "new.tail.ts.net.");
+        const changed = yield* readTailscaleStatus.pipe(Effect.provide(layer));
+        assert.strictEqual(changed.magicDnsName, "new.tail.ts.net");
+        assert.strictEqual(spawns, 2);
 
-        // After TTL expires, errors are NOT cached and the next call retries fresh.
-        yield* TestClock.adjust(Duration.seconds(3));
         shouldFail = true;
         const failed = yield* readTailscaleStatus.pipe(Effect.flip, Effect.provide(layer));
         assert.instanceOf(failed, TailscaleCommandExitError);
-        assert.strictEqual(spawns, 2);
+        assert.strictEqual(spawns, 3);
 
         shouldFail = false;
         yield* readTailscaleExitNode.pipe(Effect.provide(layer));
-        assert.strictEqual(spawns, 3);
+        assert.strictEqual(spawns, 4);
       }),
   );
 });

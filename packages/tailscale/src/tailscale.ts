@@ -3,7 +3,6 @@ import * as HostProcess from "@cheche/shared/HostProcess";
 import * as NetService from "@cheche/shared/Net";
 import { isLocalLoopbackHost, normalizeHostname } from "@cheche/shared/hostClassification";
 import * as Cause from "effect/Cause";
-import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -310,40 +309,13 @@ const readTailscaleOutput = Effect.fn("tailscale.readTailscaleOutput")(function*
   );
 });
 
-const TAILSCALE_STATUS_CACHE_TTL_MS = 4_000;
-
-interface TailscaleStatusCacheEntry {
-  inFlight: Deferred.Deferred<Exit.Exit<string, TailscaleCommandError>> | undefined;
-  value: string | undefined;
-  expiresAt: number;
-}
-
-const tailscaleStatusCache = new WeakMap<
+type PendingStatus = Deferred.Deferred<Exit.Exit<string, TailscaleCommandError>>;
+const statusReads = new WeakMap<
   ChildProcessSpawner.ChildProcessSpawner["Service"],
-  Map<NodeJS.Platform, TailscaleStatusCacheEntry>
+  Map<NodeJS.Platform, PendingStatus>
 >();
 
-const statusCacheEntryFor = (
-  spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
-  platform: NodeJS.Platform,
-): TailscaleStatusCacheEntry => {
-  let byPlatform = tailscaleStatusCache.get(spawner);
-  if (byPlatform === undefined) {
-    byPlatform = new Map();
-    tailscaleStatusCache.set(spawner, byPlatform);
-  }
-  let entry = byPlatform.get(platform);
-  if (entry === undefined) {
-    entry = { inFlight: undefined, value: undefined, expiresAt: Number.NEGATIVE_INFINITY };
-    byPlatform.set(platform, entry);
-  }
-  return entry;
-};
-
-/**
- * Coalesces concurrent and back-to-back `tailscale status --json` reads across
- * `readTailscaleStatus` and `readTailscaleExitNode` without caching failures.
- */
+// Share only a running command. The caller knows when a network change invalidates a prior result.
 const readTailscaleStatusJson: Effect.Effect<
   string,
   TailscaleCommandError,
@@ -351,36 +323,28 @@ const readTailscaleStatusJson: Effect.Effect<
 > = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const platform = yield* HostProcess.Platform;
-  const entry = statusCacheEntryFor(spawner, platform);
-
+  let pending = statusReads.get(spawner);
+  if (pending === undefined) {
+    pending = new Map();
+    statusReads.set(spawner, pending);
+  }
   for (;;) {
-    const now = yield* Clock.currentTimeMillis;
-    if (entry.value !== undefined && now < entry.expiresAt) {
-      return entry.value;
+    const running = pending.get(platform);
+    if (running === undefined) {
+      const done = Deferred.makeUnsafe<Exit.Exit<string, TailscaleCommandError>>();
+      pending.set(platform, done);
+      return yield* readTailscaleOutput("status", ["status", "--json"]).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            pending.delete(platform);
+            Deferred.doneUnsafe(done, Exit.succeed(exit));
+          }),
+        ),
+      );
     }
-    if (entry.inFlight !== undefined) {
-      const exit = yield* Deferred.await(entry.inFlight);
-      if (Exit.isSuccess(exit)) return exit.value;
-      if (Cause.hasInterruptsOnly(exit.cause)) continue;
-      return yield* Effect.failCause(exit.cause);
-    }
-    const deferred = Deferred.makeUnsafe<Exit.Exit<string, TailscaleCommandError>>();
-    entry.inFlight = deferred;
-    return yield* readTailscaleOutput("status", ["status", "--json"]).pipe(
-      Effect.onExit((exit) =>
-        Effect.gen(function* () {
-          if (entry.inFlight === deferred) {
-            entry.inFlight = undefined;
-          }
-          if (Exit.isSuccess(exit)) {
-            const completedAt = yield* Clock.currentTimeMillis;
-            entry.value = exit.value;
-            entry.expiresAt = completedAt + TAILSCALE_STATUS_CACHE_TTL_MS;
-          }
-          yield* Deferred.succeed(deferred, exit);
-        }),
-      ),
-    );
+    const exit = yield* Deferred.await(running);
+    if (Exit.isSuccess(exit)) return exit.value;
+    if (!Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.failCause(exit.cause);
   }
 });
 
