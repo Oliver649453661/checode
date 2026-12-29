@@ -91,11 +91,7 @@ export class AgentActivityRows extends Context.Service<
   }
 >()("checode-relay/agentActivity/AgentActivityRows") {}
 
-const decodeJsonString = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
-
-const encodeRelayAgentActivityStateJson = Schema.encodeEffect(
-  Schema.fromJsonString(RelayAgentActivityStateSchema),
-);
+const encodeRelayAgentActivityState = Schema.encodeEffect(RelayAgentActivityStateSchema);
 
 const decodeRelayAgentActivityState = Schema.decodeUnknownOption(RelayAgentActivityStateSchema);
 
@@ -109,9 +105,10 @@ const make = Effect.gen(function* () {
         "relay.thread_id": input.state.threadId,
       });
       const now = yield* DateTime.now;
-      const stateJson = yield* encodeRelayAgentActivityStateJson(input.state).pipe(
-        Effect.flatMap(decodeJsonString),
-        Effect.map(Function.cast<unknown, RelayAgentActivityState>),
+      const stateJson = yield* encodeRelayAgentActivityState(input.state).pipe(
+        Effect.map(
+          Function.cast<typeof RelayAgentActivityStateSchema.Encoded, RelayAgentActivityState>,
+        ),
         Effect.mapError(
           (cause) =>
             new AgentActivityRowUpsertPersistenceError({

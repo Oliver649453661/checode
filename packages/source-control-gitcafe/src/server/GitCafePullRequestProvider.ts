@@ -13,6 +13,10 @@ import {
   type PullRequestStackHead,
 } from "@cheche/contracts";
 import {
+  collectBoundedPages,
+  foldBoundedPages,
+} from "@cheche/source-control-core/server/pagination";
+import {
   gitHubActionsJobId,
   PullRequestProviderError,
   tailLogLines,
@@ -69,6 +73,7 @@ const CHANGES_PAGE_LIMIT = 500;
 const LINE_STATS_MAX_FILES = DIFF_FILES_BATCH * 4;
 const MAX_CHANGE_PAGES = 20;
 const LINE_STATS_CACHE_SIZE = 256;
+const RESUME_ANCHOR_CACHE_SIZE = 256;
 
 const chunk = <A>(items: ReadonlyArray<A>, size: number): Array<ReadonlyArray<A>> =>
   Array.from({ length: Math.ceil(items.length / size) }, (_, index) =>
@@ -370,18 +375,28 @@ export const make = Effect.gen(function* () {
   const readPages = Effect.fn("GitCafePullRequestProvider.readPages")(function* <
     S extends Schema.Codec<Paged<unknown>, unknown, never, never>,
   >(operation: string, input: Pick<ProviderRepositoryRef, "host">, path: string, schema: S) {
-    const items: Array<S["Type"]["items"][number]> = [];
-    let next: string | null = null;
-    for (let page = 0; page < MAX_PAGES; page++) {
-      const query = new URLSearchParams({ limit: String(PAGE_SIZE) });
-      if (next !== null) query.set("after", next);
-      const batch: S["Type"] = yield* read(operation, input, { path: `${path}?${query}` }, schema);
-      items.push(...batch.items);
-      const previous: string | null = next;
-      next = batch.next;
-      if (next === null || next === previous || batch.items.length === 0) break;
-    }
-    return { items, next };
+    const collected = yield* collectBoundedPages<
+      string | null,
+      S["Type"]["items"][number],
+      PullRequestProviderError,
+      never
+    >({
+      initialCursor: null,
+      maxPages: MAX_PAGES,
+      cursorKey: (cursor) => cursor,
+      stopOnEmpty: true,
+      readPage: (after) => {
+        const query = new URLSearchParams({ limit: String(PAGE_SIZE) });
+        if (after !== null) query.set("after", after);
+        return read(operation, input, { path: `${path}?${query}` }, schema).pipe(
+          Effect.map((batch) => ({ items: batch.items, nextCursor: batch.next })),
+        );
+      },
+    });
+    return {
+      items: collected.items,
+      next: collected.truncated ? (collected.nextCursor ?? "truncated") : null,
+    };
   });
 
   /**
@@ -671,34 +686,59 @@ export const make = Effect.gen(function* () {
     cache.set(key, value);
   };
 
+  // Remembers the server page cursor that contained each delivered `resumeAfter` boundary so
+  // "Load More" advances in O(1) pages instead of rescanning from page 1 while still detecting shifts.
+  const resumeAnchors = new Map<string, string>();
+  const rememberResumeAnchor = (key: string, cursor: string) => {
+    resumeAnchors.delete(key);
+    if (resumeAnchors.size >= RESUME_ANCHOR_CACHE_SIZE) {
+      const oldest = resumeAnchors.keys().next().value;
+      if (oldest !== undefined) resumeAnchors.delete(oldest);
+    }
+    resumeAnchors.set(key, cursor);
+  };
+
   // readLineStats owns the span.
   const countLines = Effect.fnUntraced(function* (input: PullRef, version: number) {
     const path = yield* pullPath("getChangeRequest", input);
-    const files: Array<Json.GitCafeDiffFile> = [];
-    let revision: { version: number; headOid: string; baseOid: string } | undefined;
-    let after: string | null = null;
-    for (let page = 0; page < MAX_CHANGE_PAGES; page++) {
-      const query = new URLSearchParams({
-        expectedVersion: String(version),
-        limit: String(CHANGES_PAGE_LIMIT),
-      });
-      if (after !== null) query.set("after", after);
-      const batch: typeof Changes.Type = yield* read(
-        "getChangeRequest",
-        input,
-        { path: `${path}/changes?${query}` },
-        Changes,
-      );
-      revision ??= {
-        version: batch.version,
-        headOid: batch.headOid,
-        baseOid: batch.comparisonBaseOid,
-      };
-      files.push(...batch.items);
-      const previous: string | null = after;
-      after = batch.next;
-      if (after === null || after === previous || batch.items.length === 0) break;
-    }
+    const folded = yield* foldBoundedPages<
+      string | null,
+      typeof Changes.Type,
+      {
+        readonly files: Array<Json.GitCafeDiffFile>;
+        revision: { version: number; headOid: string; baseOid: string } | undefined;
+      },
+      PullRequestProviderError,
+      never
+    >({
+      initialCursor: null,
+      initialState: { files: [], revision: undefined },
+      maxPages: MAX_CHANGE_PAGES,
+      cursorKey: (after) => after,
+      readPage: (after) => {
+        const query = new URLSearchParams({
+          expectedVersion: String(version),
+          limit: String(CHANGES_PAGE_LIMIT),
+        });
+        if (after !== null) query.set("after", after);
+        return read("getChangeRequest", input, { path: `${path}/changes?${query}` }, Changes).pipe(
+          Effect.map((batch) => ({
+            page: batch,
+            nextCursor: batch.items.length === 0 ? null : batch.next,
+          })),
+        );
+      },
+      combine: (state, batch) => {
+        state.revision ??= {
+          version: batch.version,
+          headOid: batch.headOid,
+          baseOid: batch.comparisonBaseOid,
+        };
+        for (const file of batch.items) state.files.push(file);
+        return { state };
+      },
+    });
+    const { files, revision } = folded.state;
     if (revision === undefined)
       return {
         headOid: null,
@@ -709,7 +749,7 @@ export const make = Effect.gen(function* () {
     const held = lineTotals.get(key);
     const { headOid } = revision;
     // A listing that stopped before its last page counts only part of the diff, so nothing is held.
-    const listed = after === null;
+    const listed = !folded.truncated;
     if (held !== undefined)
       return { headOid, complete: listed, stats: { changedFiles: files.length, ...held } };
     const tooMany = files.length > LINE_STATS_MAX_FILES;
@@ -895,27 +935,39 @@ export const make = Effect.gen(function* () {
           // Rows are only ever handed out narrowed by actor, so a continuation always carries on
           // the same narrowed listing.
           const key = authorKey(input.host, unresolvedAuthor);
-          let after: string | null = null;
-          let pages = 0;
-          do {
-            const page: typeof Json.GitCafePulls.Type = yield* readPage(PAGE_SIZE, after);
-            pages += 1;
-            after = page.items.length === 0 ? null : page.next;
-          } while (!knownAuthors.has(key) && after !== null && pages < AUTHOR_DISCOVERY_PAGES);
-          yield* Effect.annotateCurrentSpan("gitcafe.list.author_discovery_pages", pages);
+          const discovery = yield* foldBoundedPages<
+            string | null,
+            typeof Json.GitCafePulls.Type,
+            null,
+            PullRequestProviderError,
+            never
+          >({
+            initialCursor: null,
+            initialState: null,
+            maxPages: AUTHOR_DISCOVERY_PAGES,
+            cursorKey: (cursor) => cursor,
+            readPage: (after) =>
+              readPage(PAGE_SIZE, after).pipe(
+                Effect.map((page) => ({
+                  page,
+                  nextCursor: page.items.length === 0 ? null : page.next,
+                })),
+              ),
+            combine: (state) => ({ state, stop: knownAuthors.has(key) }),
+          });
+          yield* Effect.annotateCurrentSpan("gitcafe.list.author_discovery_pages", discovery.pages);
           const found = knownAuthors.get(key);
           if (found === undefined) {
-            yield* annotateOutcome(0, 0, after !== null);
-            return { items: [], truncated: after !== null, continues: false };
+            yield* annotateOutcome(0, 0, discovery.truncated);
+            return { items: [], truncated: discovery.truncated, continues: false };
           }
           filterParams.push(["authors", encodeIds([found])]);
         }
         yield* Effect.annotateCurrentSpan("gitcafe.list.filtered", filterParams.length > 0);
         const limit = Math.max(1, input.limit);
-        const items: Array<Json.GitCafePull> = [];
-        // GitCafe pages by an opaque token and orders by creation, so a continuation reads from the
-        // top and keeps only the rows created after the last one delivered. A count of rows would
-        // skip one for every row above it that closed in between.
+        // GitCafe pages by an opaque token and orders by creation. A continuation starts from the
+        // cached page anchor that contained `resumeAfter`, verifying the page has not shifted past
+        // the boundary before filtering; only an anchor overshoot falls back to page 1.
         const resume = parsePosition(input.cursor?.resumeAfter);
         const isNew = (pull: Json.GitCafePull) => {
           if (resume === null) return true;
@@ -924,24 +976,93 @@ export const make = Effect.gen(function* () {
             created < resume.created || (created === resume.created && pull.number < resume.number)
           );
         };
-        let next: string | null = null;
-        let listingPages = 0;
-        do {
-          const page: typeof Json.GitCafePulls.Type = yield* readPage(
-            resume === null ? Math.min(PAGE_SIZE, limit - items.length) : PAGE_SIZE,
-            next,
-          );
-          listingPages += 1;
-          items.push(...page.items.filter(isNew));
-          next = page.items.length === 0 ? null : page.next;
-        } while (next !== null && items.length < limit);
-        const delivered = items.slice(0, limit);
-        const last = delivered.at(-1);
-        const truncated = next !== null || items.length > limit;
-        yield* annotateOutcome(listingPages, delivered.length, truncated);
+        const listingScopeKey = [
+          input.host.toLowerCase(),
+          input.repository.toLowerCase(),
+          input.state,
+          input.query?.trim() ?? "",
+          input.involvement ?? "",
+          actorId ?? "",
+          ...filterParams.map(([k, v]) => `${k}=${v}`),
+        ].join("\0");
+        const anchorKey =
+          input.cursor?.resumeAfter === undefined
+            ? null
+            : `${listingScopeKey}\0${input.cursor.resumeAfter}`;
+        const cachedAnchor = anchorKey === null ? null : (resumeAnchors.get(anchorKey) ?? null);
+
+        const walkListing = (startAfter: string | null) =>
+          foldBoundedPages<
+            string | null,
+            typeof Json.GitCafePulls.Type,
+            {
+              readonly matched: Array<{
+                readonly pull: Json.GitCafePull;
+                readonly pageCursor: string | null;
+              }>;
+              overshot: boolean;
+            },
+            PullRequestProviderError,
+            never
+          >({
+            initialCursor: startAfter,
+            initialState: { matched: [], overshot: false },
+            maxPages: MAX_PAGES,
+            cursorKey: (cursor) => cursor,
+            readPage: (after, state) =>
+              readPage(
+                resume === null ? Math.min(PAGE_SIZE, limit - state.matched.length) : PAGE_SIZE,
+                after,
+              ).pipe(
+                Effect.map((page) => ({
+                  page,
+                  nextCursor: page.items.length === 0 ? null : page.next,
+                })),
+              ),
+            combine: (state, page, pageCursor, pageNumber) => {
+              // If an anchored resume lands strictly past `resume`, rows above closed; restart at page 1.
+              if (
+                startAfter !== null &&
+                pageNumber === 1 &&
+                resume !== null &&
+                (page.items.length === 0 || isNew(page.items[0]!))
+              ) {
+                state.overshot = true;
+                return { state, stop: true };
+              }
+              for (const pull of page.items) {
+                if (isNew(pull)) state.matched.push({ pull, pageCursor });
+              }
+              if (state.matched.length >= limit) {
+                return {
+                  state,
+                  stop: true,
+                  ...(state.matched.length > limit ? { truncated: true } : {}),
+                };
+              }
+              return { state };
+            },
+          });
+
+        const firstAttempt = yield* walkListing(cachedAnchor);
+        let totalPages = firstAttempt.pages;
+        const result = firstAttempt.state.overshot ? yield* walkListing(null) : firstAttempt;
+        if (firstAttempt.state.overshot) totalPages += result.pages;
+
+        const delivered = result.state.matched.slice(0, limit);
+        const lastEntry = delivered.at(-1);
+        const resumeAfter =
+          lastEntry === undefined
+            ? undefined
+            : `${lastEntry.pull.createdAt}~${lastEntry.pull.number}`;
+        if (resumeAfter !== undefined && lastEntry !== undefined && lastEntry.pageCursor !== null) {
+          rememberResumeAnchor(`${listingScopeKey}\0${resumeAfter}`, lastEntry.pageCursor);
+        }
+        const truncated = result.truncated || result.state.matched.length > limit;
+        yield* annotateOutcome(totalPages, delivered.length, truncated);
         return {
-          ...(last === undefined ? {} : { resumeAfter: `${last.createdAt}~${last.number}` }),
-          items: delivered.map((pull) => {
+          ...(resumeAfter === undefined ? {} : { resumeAfter }),
+          items: delivered.map(({ pull }) => {
             const item = Json.toChangeRequest(pull, input);
             return input.involvement === "reviewing" && actorId !== undefined
               ? {

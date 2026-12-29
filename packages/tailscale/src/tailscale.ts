@@ -2,9 +2,13 @@ import { ExecutionEnvironmentDescriptor } from "@cheche/contracts";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as NetService from "@cheche/shared/Net";
 import { isLocalLoopbackHost, normalizeHostname } from "@cheche/shared/hostClassification";
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -305,7 +309,46 @@ const readTailscaleOutput = Effect.fn("tailscale.readTailscaleOutput")(function*
   );
 });
 
-export const readTailscaleStatus = readTailscaleOutput("status", ["status", "--json"]).pipe(
+type PendingStatus = Deferred.Deferred<Exit.Exit<string, TailscaleCommandError>>;
+const statusReads = new WeakMap<
+  ChildProcessSpawner.ChildProcessSpawner["Service"],
+  Map<NodeJS.Platform, PendingStatus>
+>();
+
+// Share only a running command. The caller knows when a network change invalidates a prior result.
+const readTailscaleStatusJson: Effect.Effect<
+  string,
+  TailscaleCommandError,
+  ChildProcessSpawner.ChildProcessSpawner
+> = Effect.gen(function* () {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const platform = yield* HostProcess.Platform;
+  let pending = statusReads.get(spawner);
+  if (pending === undefined) {
+    pending = new Map();
+    statusReads.set(spawner, pending);
+  }
+  for (;;) {
+    const running = pending.get(platform);
+    if (running === undefined) {
+      const done = Deferred.makeUnsafe<Exit.Exit<string, TailscaleCommandError>>();
+      pending.set(platform, done);
+      return yield* readTailscaleOutput("status", ["status", "--json"]).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            pending.delete(platform);
+            Deferred.doneUnsafe(done, Exit.succeed(exit));
+          }),
+        ),
+      );
+    }
+    const exit = yield* Deferred.await(running);
+    if (Exit.isSuccess(exit)) return exit.value;
+    if (!Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.failCause(exit.cause);
+  }
+});
+
+export const readTailscaleStatus = readTailscaleStatusJson.pipe(
   Effect.flatMap(parseTailscaleStatus),
 );
 
@@ -356,7 +399,7 @@ const parseTailscaleExitNode = (
     }),
   );
 
-export const readTailscaleExitNode = readTailscaleOutput("status", ["status", "--json"]).pipe(
+export const readTailscaleExitNode = readTailscaleStatusJson.pipe(
   Effect.flatMap(parseTailscaleExitNode),
 );
 
@@ -761,6 +804,12 @@ export const readTailscaleServeRootHolder = Effect.fn("tailscale.readTailscaleSe
 );
 
 const TAILSCALE_SERVE_REPAIR_INTERVAL = Duration.seconds(30);
+const TAILSCALE_SERVE_BACKOFF_INTERVALS: ReadonlyArray<Duration.Duration> = [
+  TAILSCALE_SERVE_REPAIR_INTERVAL,
+  Duration.minutes(1),
+  Duration.minutes(5),
+  Duration.minutes(15),
+];
 
 /**
  * Publishes `localHost:localPort` on Tailscale Serve's HTTPS `servePort` for the lifetime of the
@@ -788,14 +837,31 @@ export const manageTailscaleServe = Effect.fn("tailscale.manageTailscaleServe")(
 
   const configured = yield* Effect.acquireRelease(
     Effect.gen(function* () {
-      const holder = yield* readTailscaleServeRootHolder(route.servePort, target).pipe(
-        Effect.orElseSucceed(() => "unreadable" as const),
+      const holderResult = yield* Effect.result(
+        readTailscaleServeRootHolder(route.servePort, target),
       );
-      if (holder === "other" || holder === "unreadable") {
+      if (Result.isFailure(holderResult)) {
+        if (holderResult.failure._tag === "TailscaleCommandSpawnError") {
+          yield* Effect.logDebug(
+            "Tailscale Serve skipped; tailscale executable could not be spawned",
+            {
+              cause: holderResult.failure,
+              localPort: route.localPort,
+              servePort: route.servePort,
+            },
+          );
+          return null;
+        }
+        yield* Effect.logWarning("Tailscale Serve left off; its current routes could not be read", {
+          localPort: route.localPort,
+          servePort: route.servePort,
+        });
+        return route;
+      }
+      const holder = holderResult.success;
+      if (holder === "other") {
         yield* Effect.logWarning(
-          holder === "other"
-            ? "Tailscale Serve left off; its port already serves another server or app"
-            : "Tailscale Serve left off; its current routes could not be read",
+          "Tailscale Serve left off; its port already serves another server or app",
           { localPort: route.localPort, servePort: route.servePort },
         );
         return route;
@@ -870,12 +936,26 @@ export const manageTailscaleServe = Effect.fn("tailscale.manageTailscaleServe")(
   if (configured === null) return;
 
   // Startup is not the only time the route can go stale, so whoever finds it on a dead
-  // port takes it back.
-  yield* Effect.sleep(TAILSCALE_SERVE_REPAIR_INTERVAL).pipe(
-    Effect.andThen(readTailscaleServeRootHolder(configured.servePort, target)),
-    Effect.flatMap((holder) =>
-      holder === "dead"
-        ? ensureTailscaleServe({
+  // port takes it back. Keep 30s polling while waiting on another listener, and back off
+  // during steady-state ownership or unreadable daemon status.
+  yield* Effect.gen(function* () {
+    let backoffIndex = 0;
+    const maxBackoffIndex = TAILSCALE_SERVE_BACKOFF_INTERVALS.length - 1;
+    for (;;) {
+      const interval =
+        TAILSCALE_SERVE_BACKOFF_INTERVALS[backoffIndex] ?? TAILSCALE_SERVE_REPAIR_INTERVAL;
+      yield* Effect.sleep(interval);
+      const holderResult = yield* Effect.result(
+        readTailscaleServeRootHolder(configured.servePort, target),
+      );
+      if (Result.isFailure(holderResult)) {
+        backoffIndex = Math.min(backoffIndex + 1, maxBackoffIndex);
+        continue;
+      }
+      const holder = holderResult.success;
+      if (holder === "dead") {
+        const repaired = yield* Effect.result(
+          ensureTailscaleServe({
             localPort: configured.localPort,
             servePort: configured.servePort,
             localHost: configured.urlHost,
@@ -886,13 +966,16 @@ export const manageTailscaleServe = Effect.fn("tailscale.manageTailscaleServe")(
                 servePort: configured.servePort,
               }),
             ),
-          )
-        : Effect.void,
-    ),
-    Effect.ignore,
-    Effect.forever,
-    Effect.forkScoped,
-  );
+          ),
+        );
+        backoffIndex = Result.isSuccess(repaired) ? 0 : Math.min(backoffIndex + 1, maxBackoffIndex);
+      } else if (holder === "other") {
+        backoffIndex = 0;
+      } else {
+        backoffIndex = Math.min(backoffIndex + 1, maxBackoffIndex);
+      }
+    }
+  }).pipe(Effect.forkScoped);
 });
 
 export const probeTailscaleHttpsEndpoint = Effect.fn("tailscale.probeTailscaleHttpsEndpoint")(

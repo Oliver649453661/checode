@@ -63,6 +63,7 @@ const SSH_READY_PROBE_TIMEOUT_MS = 1_000;
 // Probes through the forward pay several link round trips, about 4s at a 1s RTT.
 const SSH_TUNNEL_READY_PROBE_TIMEOUT_MS = 5_000;
 const TUNNEL_SHUTDOWN_TIMEOUT_MS = 2_000;
+const SSH_STOP_FINALIZER_TIMEOUT_MS = 5_000;
 const TUNNEL_STDERR_TAIL_CHARS = 16_384;
 const REMOTE_READY_TIMEOUT_MS = 60_000;
 const REMOTE_LAUNCH_BASE_TIMEOUT_MS = 90_000;
@@ -1173,12 +1174,20 @@ const REMOTE_PAIRING_SCRIPT = `set -eu
 STATE_DIR="$HOME/.che/ssh-launch/@@Che_STATE_KEY@@"
 DEFAULT_SERVER_HOME="$HOME/.che"
 RUNNER_FILE="$STATE_DIR/run-che.sh"
+RUNNER_TMP="$STATE_DIR/run-che.pairing.$$"
 @@Che_ENSURE_Che_HOME_SCRIPT@@
 mkdir -p "$STATE_DIR"
-cat >"$RUNNER_FILE" <<'SH'
+chmod 700 "$STATE_DIR"
+trap 'rm -f "$RUNNER_TMP"' EXIT
+(umask 077 && cat >"$RUNNER_TMP") <<'SH'
 @@Che_RUNNER_SCRIPT@@
 SH
-chmod 700 "$RUNNER_FILE"
+chmod 700 "$RUNNER_TMP"
+if [ ! -f "$RUNNER_FILE" ] || ! cmp -s "$RUNNER_TMP" "$RUNNER_FILE"; then
+  mv -f "$RUNNER_TMP" "$RUNNER_FILE"
+else
+  rm -f "$RUNNER_TMP"
+fi
 PAIRING_BASE_DIR="$DEFAULT_SERVER_HOME"
 "$RUNNER_FILE" auth pairing create --base-dir "$PAIRING_BASE_DIR" --json
 `;
@@ -1473,6 +1482,7 @@ const stopRemoteServer = Effect.fn("ssh/tunnel.stopRemoteServer")(function* (
   target: DesktopSshEnvironmentTarget,
   input?: SshAuth.SshAuthOptions,
   launcherId?: string | null,
+  options?: { readonly timeoutMs?: number },
 ): Effect.fn.Return<
   void,
   SshCommandError | SshInvalidTargetError,
@@ -1486,6 +1496,7 @@ const stopRemoteServer = Effect.fn("ssh/tunnel.stopRemoteServer")(function* (
   yield* runSshCommand(target, {
     remoteCommandArgs: ["sh", "-s"],
     stdin: buildRemoteStopScript(stateKey, validLauncherId(launcherId)),
+    ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
     ...(input?.authSecret === undefined ? {} : { authSecret: input.authSecret }),
     ...(input?.batchMode === undefined ? {} : { batchMode: input.batchMode }),
     ...(input?.interactiveAuth === undefined ? {} : { interactiveAuth: input.interactiveAuth }),
@@ -1871,16 +1882,18 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
         const localPortAvailableExit = yield* Effect.exit(
           net.canListenOnHost(input.localPort, "127.0.0.1"),
         );
-        const remoteLogTailExit = yield* Effect.exit(
-          readRemoteServerLogTail(input.resolvedTarget, input.authOptions),
-        );
+        const remoteLogTailExit =
+          cause._tag === "SshReadinessError"
+            ? yield* Effect.exit(readRemoteServerLogTail(input.resolvedTarget, input.authOptions))
+            : null;
         const processRunning = Exit.isSuccess(processRunningExit) ? processRunningExit.value : null;
         const localPortAvailable = Exit.isSuccess(localPortAvailableExit)
           ? localPortAvailableExit.value
           : null;
-        const remoteLogTail = Exit.isSuccess(remoteLogTailExit)
-          ? remoteLogTailExit.value || null
-          : null;
+        const remoteLogTail =
+          remoteLogTailExit !== null && Exit.isSuccess(remoteLogTailExit)
+            ? remoteLogTailExit.value || null
+            : null;
         yield* Effect.logWarning("ssh.tunnel.ready.failed", {
           ...sshTargetLogFields(input.resolvedTarget),
           command: tunnelCommand,
@@ -1897,9 +1910,9 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
             ? {}
             : { localPortProbeError: localPortAvailableExit.cause }),
           ...(remoteLogTail === null ? {} : { remoteLogTail }),
-          ...(Exit.isSuccess(remoteLogTailExit)
-            ? {}
-            : { remoteLogTailError: remoteLogTailExit.cause }),
+          ...(remoteLogTailExit !== null && !Exit.isSuccess(remoteLogTailExit)
+            ? { remoteLogTailError: remoteLogTailExit.cause }
+            : {}),
           cause,
         });
       }),
@@ -2228,6 +2241,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
                 interactiveAuth: true,
               },
           launcherId,
+          { timeoutMs: SSH_STOP_FINALIZER_TIMEOUT_MS },
         ).pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawnerService),
           Effect.provideService(Digest.Digest, digestService),

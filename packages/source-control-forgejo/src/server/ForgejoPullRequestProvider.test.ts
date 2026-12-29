@@ -327,3 +327,74 @@ it.effect("lists organization labels after repository labels, tolerating a perso
     });
   }),
 );
+
+it.effect(
+  "skips empty-body reviews and caps reaction fetches to the 50 most recent non-empty comments",
+  () =>
+    Effect.gen(function* () {
+      const fetchedReactionIds: Array<string> = [];
+      const user = { login: "maria" };
+      const comments = Array.from({ length: 65 }, (_, index) => ({
+        id: 100 + index,
+        body: `Comment ${index}`,
+        user,
+        created_at: `2026-10-12T00:${String(Math.floor(index / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}Z`,
+      }));
+      const emptyReview = {
+        id: 9,
+        body: "   ",
+        user,
+        state: "APPROVED",
+        submitted_at: "2026-10-12T02:00:00Z",
+        html_url: "https://forge.example:3000/maria/project/pulls/3#issuecomment-999",
+        comments_count: 0,
+      };
+      const provider = yield* ForgejoPullRequestProvider.make.pipe(
+        Effect.provide(
+          Layer.mock(ForgejoCli.ForgejoCli)({
+            api: (input) => {
+              const [path] = input.path.split("?");
+              const reactionMatch =
+                /^repos\/maria\/project\/issues\/comments\/(\d+)\/reactions$/.exec(path ?? "");
+              if (reactionMatch?.[1] !== undefined) {
+                fetchedReactionIds.push(reactionMatch[1]);
+                return Effect.succeed(
+                  TestSourceControlHost.processOutput(JSON.stringify([{ content: "+1", user }])),
+                );
+              }
+              if (path === "user") {
+                return Effect.succeed(TestSourceControlHost.processOutput(JSON.stringify(user)));
+              }
+              if (path === "repos/maria/project/issues/3/comments") {
+                return Effect.succeed(
+                  TestSourceControlHost.processOutput(JSON.stringify(comments)),
+                );
+              }
+              if (path === "repos/maria/project/pulls/3/reviews") {
+                return Effect.succeed(
+                  TestSourceControlHost.processOutput(JSON.stringify([emptyReview]), {
+                    stderr: "link: \n",
+                  }),
+                );
+              }
+              return Effect.succeed(
+                TestSourceControlHost.processOutput("[]", { stderr: "link: \n" }),
+              );
+            },
+          }),
+        ),
+      );
+      const activity = yield* provider.getChangeRequestActivity(fastForwardOnly);
+      assert.strictEqual(fetchedReactionIds.length, 50);
+      assert.isFalse(fetchedReactionIds.includes("999"));
+      // Only the 50 newest comments (ids 115..164) are enriched; older ones (100..114) stay empty.
+      assert.isFalse(fetchedReactionIds.includes("100"));
+      assert.isFalse(fetchedReactionIds.includes("114"));
+      assert.isTrue(fetchedReactionIds.includes("115"));
+      assert.isTrue(fetchedReactionIds.includes("164"));
+      const oldest = activity.comments.find((entry) => entry.id === "100");
+      const newest = activity.comments.find((entry) => entry.id === "164");
+      assert.deepStrictEqual(oldest?.reactions, []);
+      assert.strictEqual(newest?.reactions?.[0]?.content, "thumbs-up");
+    }),
+);

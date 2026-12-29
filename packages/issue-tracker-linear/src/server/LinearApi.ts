@@ -38,6 +38,7 @@ import {
   type LinearTeamLabel,
   type LinearUser,
   type CheIssue,
+  type CheIssueScope,
   type CheTeam,
   type Template,
 } from "./LinearApi.graphql.ts";
@@ -79,6 +80,7 @@ export interface LinearTemplate extends Omit<Template, "templateData"> {
 
 type LinearTeamDetail = CheTeam.Result["teams"]["nodes"][number];
 type LinearIssueDetail = NonNullable<CheIssue.Result["issue"]>;
+type LinearIssueScope = NonNullable<CheIssueScope.Result["issue"]>;
 
 /** The team with the workspace-wide labels that any of its issues may also carry. */
 export interface LinearTeamScope {
@@ -121,6 +123,10 @@ export class LinearApi extends Context.Service<
       identifier: string,
       comments: number,
     ) => Effect.Effect<LinearIssueDetail | null, IssueTrackerError>;
+    /** Lightweight id + team lookup for write operations that do not need full issue history. */
+    readonly getIssueScope: (
+      identifier: string,
+    ) => Effect.Effect<LinearIssueScope | null, IssueTrackerError>;
     readonly getComments: (input: {
       readonly identifier: string;
       readonly first: number;
@@ -328,6 +334,15 @@ export const make = Effect.gen(function* () {
       ),
     );
 
+  const getIssueScope: LinearApi["Service"]["getIssueScope"] = (identifier) =>
+    call("getIssueScope", (linear) => linear.CheIssueScope({ id: identifier })).pipe(
+      Effect.map((data) => data.issue),
+      Effect.catchIf(
+        (error) => error.reason === "failed" && /not found/i.test(error.detail),
+        () => Effect.succeed(null),
+      ),
+    );
+
   const getComments: LinearApi["Service"]["getComments"] = (input) =>
     call("getComments", (linear) =>
       linear.CheComments({ id: input.identifier, first: input.first, after: input.after }),
@@ -427,6 +442,7 @@ export const make = Effect.gen(function* () {
     viewer,
     listIssues,
     getIssue,
+    getIssueScope,
     getComments,
     getTeam,
     createIssue,

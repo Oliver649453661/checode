@@ -238,6 +238,9 @@ const matchesUser = (user: JiraApi.JiraUser, named: string) =>
   sameText(user.displayName, named) ||
   sameText(user.emailAddress, named);
 
+const isLikelyAccountId = (value: string) =>
+  /^(?:[0-9a-f]{24}|[a-z0-9]+:[0-9a-f-]+)$/iu.test(value);
+
 export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraApi> = Effect.gen(
   function* () {
     const jira = yield* JiraApi.JiraApi;
@@ -275,15 +278,29 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
       return key;
     });
 
-    const assignableBeyondPages = Effect.fn("JiraIssueTracker.assignableBeyondPages")(function* (
+    const findAssignable = Effect.fn("JiraIssueTracker.findAssignable")(function* (
       project: string,
       named: string,
     ) {
-      const byName = (yield* jira.findUsers(named)).find((user) => matchesUser(user, named));
-      // A picker search past the pages read sends an account id, which user search does not match.
-      if (byName !== undefined || /[\s@]/u.test(named)) return byName;
-      const { users } = yield* jira.assignable(project, { accountId: named });
-      return users.find((user) => user.accountId === named);
+      const hasMatch = (batch: ReadonlyArray<JiraApi.JiraUser>) =>
+        batch.some((user) => matchesUser(user, named));
+      if (isLikelyAccountId(named)) {
+        const byId = (yield* jira.assignable(project, { accountId: named })).users.find((user) =>
+          matchesUser(user, named),
+        );
+        if (byId !== undefined) return byId;
+        return (yield* jira.assignable(project, { query: named }, hasMatch)).users.find((user) =>
+          matchesUser(user, named),
+        );
+      }
+      const byQuery = (yield* jira.assignable(project, { query: named }, hasMatch)).users.find(
+        (user) => matchesUser(user, named),
+      );
+      if (byQuery !== undefined || /[\s@]/u.test(named)) return byQuery;
+      // Non-standard account ids (e.g. legacy or custom ids) do not match `query`.
+      return (yield* jira.assignable(project, { accountId: named })).users.find(
+        (user) => user.accountId === named,
+      );
     });
 
     /** The account a client named by display name, email or id, among those the project assigns. */
@@ -298,11 +315,7 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
         return yield* JiraApi.fail(operation, "failed", "A Jira issue has one assignee at most.");
       }
       const project = projectKey(scope);
-      const { users } = yield* jira.assignable(project);
-      // Jira hides users after paging, so the pages read never prove someone is missing.
-      const found =
-        users.find((user) => matchesUser(user, first)) ??
-        (yield* assignableBeyondPages(project, first));
+      const found = yield* findAssignable(project, first);
       if (found === undefined) {
         return yield* JiraApi.fail(
           operation,
@@ -441,10 +454,10 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
       getComments: Effect.fn("JiraIssueTracker.getComments")(function* (input) {
         const key = yield* requireKey("getComments", input.key);
         const startAt = /^\d+$/u.test(input.cursor) ? Number(input.cursor) : 0;
-        const [origin, page] = yield* Effect.all([
-          jira.origin,
-          jira.getComments({ key, startAt, limit: COMMENTS_PAGE }),
-        ]);
+        const [origin, page] = yield* Effect.all(
+          [jira.origin, jira.getComments({ key, startAt, limit: COMMENTS_PAGE })],
+          { concurrency: 4 },
+        );
         const read = startAt + page.comments.length;
         return {
           comments: page.comments.map((comment) => toComment(comment, `${origin}/browse/${key}`)),
@@ -454,12 +467,15 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
 
       create: Effect.fn("JiraIssueTracker.create")(function* (input) {
         const project = projectKey(input.scope);
-        const [origin, types, labels, assignee] = yield* Effect.all([
-          jira.origin,
-          jira.issueTypes(project),
-          labelNames("create", input.labels),
-          accountId("create", input.scope, input.assignees),
-        ]);
+        const [origin, types, labels, assignee] = yield* Effect.all(
+          [
+            jira.origin,
+            jira.issueTypes(project),
+            labelNames("create", input.labels),
+            accountId("create", input.scope, input.assignees),
+          ],
+          { concurrency: 4 },
+        );
         // Jira files nothing without a type; a Task is the one nearly every project has.
         const type =
           types.find((candidate) => candidate.name === "Task") ??

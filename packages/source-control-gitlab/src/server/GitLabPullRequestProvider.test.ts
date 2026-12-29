@@ -996,4 +996,72 @@ describe("review decisions", () => {
       expect(summary.reviewDecision).toBeUndefined();
     }),
   );
+
+  it.effect(
+    "skips separate listMergeRequestStats spawn when combined detail GraphQL returns diffStatsSummary",
+    () =>
+      Effect.gen(function* () {
+        const spawns: Array<string> = [];
+        const native = yield* GitLabCli.make.pipe(
+          Effect.provide(
+            TestSourceControlHost.layer({
+              process: {
+                run: (input) => {
+                  const path = input.args[1] ?? "";
+                  spawns.push(path);
+                  const body =
+                    path === "graphql"
+                      ? {
+                          data: {
+                            currentUser: { username: "reviewer" },
+                            project: {
+                              visibility: "public",
+                              mergeRequest: {
+                                author: { username: "reviewer" },
+                                userPermissions: {
+                                  adminMergeRequest: true,
+                                  removeSourceBranch: false,
+                                  pushToSourceBranch: true,
+                                },
+                                sourceBranchProtected: false,
+                                sourceProject: { visibility: "public" },
+                                labels: { nodes: [] },
+                                diffStatsSummary: { additions: 19, deletions: 5 },
+                              },
+                            },
+                          },
+                        }
+                      : path.includes("merge_requests/")
+                        ? {
+                            iid: 7,
+                            title: "Merge request 7",
+                            web_url: "https://gitlab.com/acme/web/-/merge_requests/7",
+                            source_branch: "feature",
+                            target_branch: "main",
+                            created_at: "2026-07-01T00:00:00Z",
+                            updated_at: "2026-07-02T00:00:00Z",
+                            user: { can_merge: true },
+                            source_project_id: 40,
+                            target_project_id: 12,
+                          }
+                        : { merge_method: "merge", squash_option: "default_off" };
+                  return Effect.succeed(TestSourceControlHost.processOutput(JSON.stringify(body)));
+                },
+              },
+            }).pipe(Layer.merge(FileSystem.layerNoop({}))),
+          ),
+        );
+        const cli = yield* GitLabPullRequestCli.make.pipe(
+          Effect.provideService(GitLabCli.GitLabCli, native),
+        );
+        const p = yield* make.pipe(
+          Effect.provideService(GitLabPullRequestCli.GitLabPullRequestCli, cli),
+        );
+        const detail = yield* p.getChangeRequest(reference);
+        expect([detail.additions, detail.deletions]).toEqual([19, 5]);
+        // Only 3 spawns on cold MR open: project merge settings + REST MR + 1 combined GraphQL.
+        expect(spawns.filter((entry) => entry === "graphql")).toHaveLength(1);
+        expect(spawns).toHaveLength(3);
+      }),
+  );
 });

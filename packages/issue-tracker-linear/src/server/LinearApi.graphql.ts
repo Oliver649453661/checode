@@ -431,6 +431,41 @@ export declare namespace CheIssue {
 }
 
 /** An issue is the core work item in Linear. Issues belong to a team, have a workflow status, can be assigned to users, carry a priority level, and can be organized into projects and cycles. Issues support sub-issues (parent-child hierarchy up to 10 levels deep), labels, due dates, estimates, and SLA tracking. They can also be linked to other issues via relations, attached to releases, and tracked through their full history of changes. */
+export const CheIssueScopeIssueIssue = Schema.Struct({
+  /** The unique identifier of the entity. */
+  id: Shared.ID,
+  /** Issue's human readable identifier (e.g. ENG-123). */
+  identifier: Schema.String,
+  /** The team that the issue belongs to. Every issue must belong to exactly one team, which determines the available workflow states, labels, and other team-specific configuration. */
+  team: LinearIssueTeamTeam
+})
+export interface CheIssueScopeIssueIssue extends Schema.Struct.Type<typeof CheIssueScopeIssueIssue.fields> {}
+
+/** `query CheIssueScope` */
+export const CheIssueScope = GraphQL.query("CheIssueScope", {
+  document: {
+    variables: [
+      { name: "id", body: "String!" }
+    ],
+    selections: [
+      { name: "issue", body: ["(id:$", "id", "){id identifier team{key}}"] }
+    ],
+    fragments: []
+  },
+  variables: {
+    id: Schema.String
+  },
+  result: Schema.Struct({
+    /** One specific issue, looked up by its unique identifier. */
+    issue: CheIssueScopeIssueIssue
+  })
+})
+export declare namespace CheIssueScope {
+  export type Variables = typeof CheIssueScope.variables.Type
+  export type Result = typeof CheIssueScope.result.Type
+}
+
+/** An issue is the core work item in Linear. Issues belong to a team, have a workflow status, can be assigned to users, carry a priority level, and can be organized into projects and cycles. Issues support sub-issues (parent-child hierarchy up to 10 levels deep), labels, due dates, estimates, and SLA tracking. They can also be linked to other issues via relations, attached to releases, and tracked through their full history of changes. */
 export const CheCommentsIssueIssue = Schema.Struct({
   /** Comments associated with the issue, including inline comments on the issue's description. */
   comments: CommentConnection
@@ -816,4 +851,4 @@ export declare namespace CheCommentReactions {
 }
 
 /** Every operation in LinearApi.graphql. */
-export const LinearApiGraphQLGroup = GraphQLGroup.make(CheViewer, CheIssues, CheIssue, CheComments, CheTeam, CheIssueCreate, CheIssueUpdate, CheCommentCreate, CheReactionCreate, CheReactionDelete, CheIssueReactions, CheCommentReactions)
+export const LinearApiGraphQLGroup = GraphQLGroup.make(CheViewer, CheIssues, CheIssue, CheIssueScope, CheComments, CheTeam, CheIssueCreate, CheIssueUpdate, CheCommentCreate, CheReactionCreate, CheReactionDelete, CheIssueReactions, CheCommentReactions)

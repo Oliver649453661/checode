@@ -411,4 +411,43 @@ layer("BitbucketPullRequestApi.layer", (it) => {
       });
     }),
   );
+
+  it.effect("caps itemPages and diffStatPages and stops on repeated next URLs", () =>
+    Effect.gen(function* () {
+      const api = yield* BitbucketPullRequestApi.BitbucketPullRequestApi;
+
+      // Self-looping commit page stops after 1 call instead of looping forever.
+      mockedRequest.mockReturnValue(
+        Effect.succeed(
+          response(
+            valuePage(
+              [{ hash: "aaa", message: "first", date: "2026-07-01T00:00:00Z" }],
+              "https://api.bitbucket.org/2.0/repositories/acme/web/pullrequests/7/commits?pagelen=50",
+            ),
+          ),
+        ),
+      );
+      const commits = yield* api.listCommits({ repository: "acme/web", number: 7 });
+      assert.strictEqual(commits.length, 1);
+      assert.strictEqual(mockedRequest.mock.calls.length, 1);
+
+      // Unbounded diffstat pages stop at MAX_DIFFSTAT_PAGES (20).
+      mockedRequest.mockReset();
+      let diffstatCalls = 0;
+      mockedRequest.mockImplementation(() => {
+        diffstatCalls += 1;
+        return Effect.succeed(
+          response(
+            JSON.stringify({
+              values: [{ lines_added: 2, lines_removed: 1 }],
+              next: `https://api.bitbucket.org/2.0/repositories/acme/web/pullrequests/7/diffstat?page=${diffstatCalls + 1}`,
+            }),
+          ),
+        );
+      });
+      const stats = yield* api.getDiffStat({ repository: "acme/web", number: 7 });
+      assert.strictEqual(diffstatCalls, 20);
+      assert.deepStrictEqual(stats, { additions: 40, deletions: 20, changedFiles: 20 });
+    }),
+  );
 });

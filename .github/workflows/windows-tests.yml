@@ -16,6 +16,7 @@ on:
   pull_request:
     paths:
       - "packages/shared/**"
+      - "packages/tailscale/**"
       - "packages/provider-setup/**"
       - "apps/desktop/**"
       - "apps/server/src/provider/**"
@@ -158,7 +159,7 @@ jobs:
             exit $LASTEXITCODE
           }
           if ($package -eq '') {
-            vp run --parallel --concurrency-limit 4 --filter "@cheche/shared" --filter "@cheche/provider-setup" --filter "@cheche/desktop" test
+            vp run --parallel --concurrency-limit 4 --filter "@cheche/shared" --filter "@cheche/provider-setup" --filter "@cheche/desktop" --filter "@cheche/tailscale" test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Push-Location apps/server
             try {

@@ -258,6 +258,8 @@ export interface GitLabMergeRequestDetail extends GitLabMergeRequestListItem {
   /** Whether target maintainers may push to the source branch. Only set on merge requests from forks. */
   readonly maintainerCanModify?: boolean;
   readonly viewerCanEditMaintainerEdits?: boolean;
+  /** True when the detail query already populated `additions` and `deletions` from GraphQL. */
+  readonly diffStatsLoaded?: boolean;
 }
 
 function toActor(raw: Schema.Schema.Type<typeof RawUserSchema> | null | undefined) {
@@ -348,32 +350,6 @@ function toChecks(
   ];
 }
 
-export const PIPELINE_STAGES_GRAPHQL_QUERY = `query($fullPath: ID!, $iid: String!) {
-  project(fullPath: $fullPath) {
-    mergeRequest(iid: $iid) {
-      headPipeline {
-        path
-        project { id }
-        stages(first: 100) {
-          nodes {
-            name
-            status
-            detailedStatus { label detailsPath }
-            jobs(first: 100) {
-              nodes {
-                id name status allowFailure retried webPath detailedStatus { label }
-                downstreamPipeline { status path }
-              }
-              pageInfo { hasNextPage }
-            }
-          }
-          pageInfo { hasNextPage }
-        }
-      }
-    }
-  }
-}`;
-
 const OptionalString = Schema.optional(Schema.NullOr(Schema.String));
 
 const RawStageJobSchema = Schema.Struct({
@@ -409,6 +385,25 @@ const RawStageSchema = Schema.Struct({
   ),
 });
 
+const RawHeadPipelineSchema = Schema.Struct({
+  path: OptionalString,
+  project: Schema.optional(Schema.NullOr(Schema.Struct({ id: OptionalString }))),
+  stages: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        nodes: Schema.Array(Schema.NullOr(RawStageSchema)),
+        pageInfo: Schema.optional(
+          Schema.NullOr(
+            Schema.Struct({
+              hasNextPage: Schema.optional(Schema.NullOr(Schema.Boolean)),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+});
+
 const RawPipelineStagesSchema = Schema.Struct({
   errors: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
   data: Schema.optional(
@@ -418,26 +413,7 @@ const RawPipelineStagesSchema = Schema.Struct({
           Schema.Struct({
             mergeRequest: Schema.NullOr(
               Schema.Struct({
-                headPipeline: Schema.NullOr(
-                  Schema.Struct({
-                    path: OptionalString,
-                    project: Schema.optional(Schema.NullOr(Schema.Struct({ id: OptionalString }))),
-                    stages: Schema.optional(
-                      Schema.NullOr(
-                        Schema.Struct({
-                          nodes: Schema.Array(Schema.NullOr(RawStageSchema)),
-                          pageInfo: Schema.optional(
-                            Schema.NullOr(
-                              Schema.Struct({
-                                hasNextPage: Schema.optional(Schema.NullOr(Schema.Boolean)),
-                              }),
-                            ),
-                          ),
-                        }),
-                      ),
-                    ),
-                  }),
-                ),
+                headPipeline: Schema.NullOr(RawHeadPipelineSchema),
               }),
             ),
           }),
@@ -449,27 +425,16 @@ const RawPipelineStagesSchema = Schema.Struct({
 
 const decodePipelineStages = decodeJsonResult(RawPipelineStagesSchema);
 
-/**
- * The head pipeline as one check per job, named after its stage. A stage whose jobs GitLab did
- * not list whole stays one check with GitLab's stage status. Null where there are no stages to
- * show, or GitLab returned only some of them, so the caller keeps the single pipeline check.
- */
-export function decodePipelineStageChecksJson(
-  raw: string,
+function parsePipelineStageChecks(
+  pipeline: typeof RawHeadPipelineSchema.Type | null | undefined,
   origin: string,
-): Result.Result<ReadonlyArray<ProviderCheck> | null, DecodeFailure> {
-  const decoded = decodePipelineStages(raw);
-  if (!Result.isSuccess(decoded)) {
-    return Result.fail(decoded.failure);
-  }
-  const pipeline = decoded.success.data?.project?.mergeRequest?.headPipeline;
+): ReadonlyArray<ProviderCheck> | null {
   // Any stage left out could be the failed one, so a partial list is no list.
   if (
-    (decoded.success.errors?.length ?? 0) > 0 ||
     pipeline?.stages?.pageInfo?.hasNextPage === true ||
     pipeline?.stages?.nodes.some((stage) => stage === null || trimmed(stage.name) === null) === true
   ) {
-    return Result.succeed(null);
+    return null;
   }
   const link = (path: string | null) => (path?.startsWith("/") ? `${origin}${path}` : null);
   const projectId = /^gid:\/\/gitlab\/Project\/([1-9]\d*)$/.exec(pipeline?.project?.id ?? "")?.[1];
@@ -511,7 +476,28 @@ export function decodePipelineStageChecksJson(
       });
     }
   }
-  return Result.succeed(checks.length === 0 ? null : checks);
+  return checks.length === 0 ? null : checks;
+}
+
+/**
+ * The head pipeline as one check per job, named after its stage. A stage whose jobs GitLab did
+ * not list whole stays one check with GitLab's stage status. Null where there are no stages to
+ * show, or GitLab returned only some of them, so the caller keeps the single pipeline check.
+ */
+export function decodePipelineStageChecksJson(
+  raw: string,
+  origin: string,
+): Result.Result<ReadonlyArray<ProviderCheck> | null, DecodeFailure> {
+  const decoded = decodePipelineStages(raw);
+  if (!Result.isSuccess(decoded)) {
+    return Result.fail(decoded.failure);
+  }
+  if ((decoded.success.errors?.length ?? 0) > 0) {
+    return Result.succeed(null);
+  }
+  return Result.succeed(
+    parsePipelineStageChecks(decoded.success.data?.project?.mergeRequest?.headPipeline, origin),
+  );
 }
 
 function toListItem(
@@ -2072,64 +2058,176 @@ export function decodeLabelPermissionJson(
 }
 
 /**
- * GitLab lets whoever can push to a fork's branch allow maintainer pushes, but once allowed the
- * target's maintainers can push too, so only the author may change it, as on GitHub. GitLab
- * drops the setting unless the source branch is unprotected and neither project is private
- * (`MergeRequest#collaborative_push_possible?`).
+ * Consolidates per-MR GraphQL metadata (labels/permissions, maintainer edits, branch deletion,
+ * line stats, and pipeline stage checks) into one query for `(fullPath, iid)`.
  */
-export const MAINTAINER_EDITS_PERMISSION_GRAPHQL_QUERY = `query($fullPath: ID!, $iid: String!) {
-  currentUser { username }
-  project(fullPath: $fullPath) {
-    visibility
-    mergeRequest(iid: $iid) {
-      author { username }
-      userPermissions { pushToSourceBranch }
+export function mergeRequestDetailExtrasQuery(options: {
+  readonly includeMaintainerEdits: boolean;
+  readonly includeStageChecks: boolean;
+}): string {
+  const userPermissions = options.includeMaintainerEdits
+    ? "adminMergeRequest removeSourceBranch pushToSourceBranch"
+    : "adminMergeRequest removeSourceBranch";
+  return `query($fullPath: ID!, $iid: String!) {
+${options.includeMaintainerEdits ? "  currentUser { username }\n" : ""}  project(fullPath: $fullPath) {
+${options.includeMaintainerEdits ? "    visibility\n" : ""}    mergeRequest(iid: $iid) {
+      userPermissions { ${userPermissions} }
+      labels(first: 100) { nodes { title color description } }
+      diffStatsSummary { additions deletions }
+${
+  options.includeMaintainerEdits
+    ? `      author { username }
       sourceBranchProtected
       sourceProject { visibility }
-    }
+`
+    : ""
+}${
+    options.includeStageChecks
+      ? `      headPipeline {
+        path
+        project { id }
+        stages(first: 100) {
+          nodes {
+            name
+            status
+            detailedStatus { label detailsPath }
+            jobs(first: 100) {
+              nodes {
+                id name status allowFailure retried webPath detailedStatus { label }
+                downstreamPipeline { status path }
+              }
+              pageInfo { hasNextPage }
+            }
+          }
+          pageInfo { hasNextPage }
+        }
+      }
+`
+      : ""
+  }    }
   }
 }`;
+}
 
-const decodeMaintainerEditsPermission = decodeJsonResult(
-  Schema.Struct({
-    data: Schema.Struct({
-      currentUser: Schema.NullOr(Schema.Struct({ username: Schema.String })),
-      project: Schema.NullOr(
-        Schema.Struct({
-          visibility: Schema.NullOr(Schema.String),
-          mergeRequest: Schema.NullOr(
-            Schema.Struct({
-              author: Schema.NullOr(Schema.Struct({ username: Schema.String })),
-              userPermissions: Schema.Struct({ pushToSourceBranch: Schema.Boolean }),
-              sourceBranchProtected: Schema.Boolean,
-              sourceProject: Schema.NullOr(
-                Schema.Struct({ visibility: Schema.NullOr(Schema.String) }),
-              ),
-            }),
-          ),
-        }),
-      ),
-    }),
-  }),
-);
+const RawMergeRequestDetailExtrasSchema = Schema.Struct({
+  errors: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
+  data: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        currentUser: Schema.optional(Schema.NullOr(Schema.Struct({ username: Schema.String }))),
+        project: Schema.NullOr(
+          Schema.Struct({
+            visibility: OptionalString,
+            mergeRequest: Schema.NullOr(
+              Schema.Struct({
+                author: Schema.optional(Schema.NullOr(Schema.Struct({ username: Schema.String }))),
+                userPermissions: Schema.optional(
+                  Schema.NullOr(
+                    Schema.Struct({
+                      adminMergeRequest: Schema.optional(Schema.NullOr(Schema.Boolean)),
+                      removeSourceBranch: Schema.optional(Schema.NullOr(Schema.Boolean)),
+                      pushToSourceBranch: Schema.optional(Schema.NullOr(Schema.Boolean)),
+                    }),
+                  ),
+                ),
+                sourceBranchProtected: Schema.optional(Schema.NullOr(Schema.Boolean)),
+                sourceProject: Schema.optional(
+                  Schema.NullOr(Schema.Struct({ visibility: OptionalString })),
+                ),
+                labels: Schema.optional(
+                  Schema.NullOr(
+                    Schema.Struct({
+                      nodes: Schema.optional(
+                        Schema.NullOr(
+                          Schema.Array(
+                            Schema.NullOr(
+                              Schema.Struct({
+                                title: Schema.String,
+                                color: OptionalString,
+                                description: OptionalString,
+                              }),
+                            ),
+                          ),
+                        ),
+                      ),
+                    }),
+                  ),
+                ),
+                diffStatsSummary: Schema.optional(
+                  Schema.NullOr(
+                    Schema.Struct({
+                      additions: Schema.optional(Schema.NullOr(Schema.Int)),
+                      deletions: Schema.optional(Schema.NullOr(Schema.Int)),
+                    }),
+                  ),
+                ),
+                headPipeline: Schema.optional(Schema.NullOr(RawHeadPipelineSchema)),
+              }),
+            ),
+          }),
+        ),
+      }),
+    ),
+  ),
+});
 
-export function decodeMaintainerEditsPermissionJson(
+const decodeMergeRequestDetailExtras = decodeJsonResult(RawMergeRequestDetailExtrasSchema);
+
+export interface GitLabMergeRequestDetailExtras {
+  readonly viewerCanEditLabels: boolean;
+  readonly labels: ReadonlyArray<PullRequestLabel> | null;
+  readonly viewerCanDeleteBranch: boolean;
+  readonly viewerCanEditMaintainerEdits: boolean;
+  readonly diffStats: { readonly additions: number; readonly deletions: number } | null;
+  readonly stageChecksForOrigin: (origin: string) => ReadonlyArray<ProviderCheck> | null;
+}
+
+export function decodeMergeRequestDetailExtrasJson(
   raw: string,
-): Result.Result<boolean, DecodeFailure> {
-  const decoded = decodeMaintainerEditsPermission(raw);
-  if (Result.isFailure(decoded)) return Result.fail(decoded.failure);
+): Result.Result<GitLabMergeRequestDetailExtras, DecodeFailure | Error> {
+  const decoded = decodeMergeRequestDetailExtras(raw);
+  if (Result.isFailure(decoded)) {
+    return Result.fail(decoded.failure);
+  }
+  if ((decoded.success.errors?.length ?? 0) > 0 || decoded.success.data == null) {
+    return Result.fail(new Error("GitLab rejected combined merge request detail query."));
+  }
   const { currentUser, project } = decoded.success.data;
   const mergeRequest = project?.mergeRequest;
   const isPublicOrInternal = (visibility: string | null | undefined) =>
     visibility === "public" || visibility === "internal";
-  return Result.succeed(
-    currentUser !== null &&
+  const diffStats =
+    mergeRequest?.diffStatsSummary?.additions != null &&
+    mergeRequest.diffStatsSummary.deletions != null
+      ? {
+          additions: mergeRequest.diffStatsSummary.additions,
+          deletions: mergeRequest.diffStatsSummary.deletions,
+        }
+      : null;
+  const headPipeline = mergeRequest?.headPipeline;
+  return Result.succeed({
+    viewerCanEditLabels: mergeRequest?.userPermissions?.adminMergeRequest === true,
+    labels:
+      mergeRequest?.labels == null
+        ? null
+        : toLabels(
+            (mergeRequest.labels.nodes ?? []).flatMap((label) =>
+              label
+                ? [{ name: label.title, color: label.color, description: label.description }]
+                : [],
+            ),
+          ),
+    viewerCanDeleteBranch: mergeRequest?.userPermissions?.removeSourceBranch === true,
+    viewerCanEditMaintainerEdits:
+      currentUser != null &&
       mergeRequest?.author?.username === currentUser.username &&
-      mergeRequest.userPermissions.pushToSourceBranch &&
-      !mergeRequest.sourceBranchProtected &&
+      mergeRequest.userPermissions?.pushToSourceBranch === true &&
+      mergeRequest.sourceBranchProtected === false &&
       isPublicOrInternal(project?.visibility) &&
       isPublicOrInternal(mergeRequest.sourceProject?.visibility),
-  );
+    diffStats,
+    stageChecksForOrigin: (origin) => parsePipelineStageChecks(headPipeline, origin),
+  });
 }
 
 /** Per-file line counts for one merge request, which the code/tests/generated breakdown sorts. */

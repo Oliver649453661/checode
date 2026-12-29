@@ -19,6 +19,7 @@ import {
   type SourceControlManagedCliDiscoverySpec,
 } from "@cheche/source-control-core/server/discovery";
 import { randomUuidV4 } from "@cheche/provider-core/server/randomUuid";
+import { foldBoundedPages } from "@cheche/source-control-core/server/pagination";
 import * as SourceControlHost from "@cheche/source-control-core/server/SourceControlHost";
 import * as SourceControlProvider from "@cheche/source-control-core/server/SourceControlProvider";
 import { isSshRemoteUrl } from "@cheche/shared/sourceControl";
@@ -29,6 +30,7 @@ import * as GitCafeCredentials from "./GitCafeCredentials.ts";
 import * as GitCafeHosts from "./gitCafeHosts.ts";
 
 const AUTH_HOST = "git.cafe";
+const MAX_LIST_PAGES = 10;
 const isGitCafeApiError = Schema.is(GitCafeApi.GitCafeApiError);
 const ADMISSION_TIMEOUT = "30 seconds";
 const ADMISSION_POLL_INTERVAL = "500 millis";
@@ -309,6 +311,19 @@ export const make = Effect.gen(function* () {
     } satisfies ChangeRequest;
   });
 
+  const toListChangeRequest = (target: Target, pull: typeof Pull.Type): ChangeRequest => ({
+    provider: SourceControlProviderKind.make("gitcafe"),
+    number: pull.number,
+    title: pull.title,
+    url: `https://${target.host}/${target.repository}/pulls/${pull.number}`,
+    baseRefName: pull.targetBranch,
+    headRefName: pull.sourceBranch,
+    ...(pull.headOid ? { headSha: pull.headOid } : {}),
+    state: pull.state,
+    ...(pull.draft ? { isDraft: true } : {}),
+    updatedAt: pull.updatedAt,
+  });
+
   return SourceControlProvider.SourceControlProvider.of({
     kind: SourceControlProviderKind.make("gitcafe"),
     repositoryNameFromRemoteUrl: (url) => GitCafeHosts.parseGitCafeRemote(url)?.repository ?? null,
@@ -319,38 +334,77 @@ export const make = Effect.gen(function* () {
         const source = SourceControlProvider.sourceControlRefFromInput(input);
         const branch = SourceControlProvider.sourceBranch(input);
         const limit = input.limit ?? 20;
-        const items: Array<ChangeRequest> = [];
-        let after: string | null = null;
-        do {
-          const query = new URLSearchParams({
-            sourceBranches: encodeBranches([branch]),
-            limit: String(Math.min(limit, 100)),
-            sort: "newest",
-          });
-          if (input.state !== "all") query.set("state", input.state);
-          if (after !== null) query.set("after", after);
-          const page: typeof Pulls.Type = yield* read(
-            "listChangeRequests",
-            input.cwd,
-            { host: target.host, path: `/repos/${target.repository}/pulls?${query}` },
-            Pulls,
-          );
-          for (const pull of page.items) {
-            if (pull.sourceBranch !== branch || items.length >= limit) continue;
-            // List rows omit fork identity; read matching branches in full.
-            const detail = yield* getPull({
-              cwd: input.cwd,
-              reference: `https://${target.host}/${target.repository}/pulls/${pull.number}`,
+        const needsForkFilter = Boolean(source?.repository || source?.owner);
+        const folded = yield* foldBoundedPages<
+          string | null,
+          ReadonlyArray<ChangeRequest>,
+          Array<ChangeRequest>,
+          SourceControlProviderError,
+          never
+        >({
+          initialCursor: null,
+          initialState: [],
+          maxPages: MAX_LIST_PAGES,
+          cursorKey: (after) => after,
+          readPage: Effect.fn("readPage")(function* (after, collected) {
+            const query = new URLSearchParams({
+              sourceBranches: encodeBranches([branch]),
+              limit: String(Math.min(limit, 100)),
+              sort: "newest",
             });
-            if (
-              (!source?.repository || detail.headRepositoryNameWithOwner === source.repository) &&
-              (!source?.owner || detail.headRepositoryOwnerLogin === source.owner)
-            )
-              items.push(detail);
-          }
-          after = page.items.length === 0 || page.next === after ? null : page.next;
-        } while (after !== null && items.length < limit);
-        return items;
+            if (input.state !== "all") query.set("state", input.state);
+            if (after !== null) query.set("after", after);
+            const page: typeof Pulls.Type = yield* read(
+              "listChangeRequests",
+              input.cwd,
+              { host: target.host, path: `/repos/${target.repository}/pulls?${query}` },
+              Pulls,
+            );
+            const matching = page.items.filter((pull) => pull.sourceBranch === branch);
+            const remaining = Math.max(0, limit - collected.length);
+            if (!needsForkFilter) {
+              return {
+                page: matching.slice(0, remaining).map((pull) => toListChangeRequest(target, pull)),
+                nextCursor: page.items.length === 0 ? null : page.next,
+              };
+            }
+            // List rows omit fork identity; read matching branches in parallel only when filtering forks.
+            const resolved: Array<ChangeRequest> = [];
+            let offset = 0;
+            while (offset < matching.length && resolved.length < remaining) {
+              const batch = matching.slice(offset, offset + (remaining - resolved.length));
+              offset += batch.length;
+              const details = yield* Effect.forEach(
+                batch,
+                (pull) =>
+                  getPull({
+                    cwd: input.cwd,
+                    reference: `https://${target.host}/${target.repository}/pulls/${pull.number}`,
+                  }),
+                { concurrency: 4 },
+              );
+              for (const detail of details) {
+                if (resolved.length >= remaining) break;
+                if (
+                  (!source?.repository ||
+                    detail.headRepositoryNameWithOwner === source.repository) &&
+                  (!source?.owner || detail.headRepositoryOwnerLogin === source.owner)
+                ) {
+                  resolved.push(detail);
+                }
+              }
+            }
+            return {
+              page: resolved,
+              nextCursor: page.items.length === 0 ? null : page.next,
+            };
+          }),
+          combine: (items, batch) => {
+            for (const item of batch) items.push(item);
+            return { state: items, stop: items.length >= limit };
+          },
+        });
+        return folded.state.slice(0, limit);
       },
     ),
     createChangeRequest: Effect.fn("GitCafeSourceControlProvider.createChangeRequest")(

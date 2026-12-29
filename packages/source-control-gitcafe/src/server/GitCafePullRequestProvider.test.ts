@@ -994,4 +994,100 @@ describe("GitCafePullRequestProvider", () => {
       assert.deepInclude(server.sent.at(-1)?.body as object, { baseOid: branchOid, headOid });
     }).pipe(Effect.provide(server.layer));
   });
+
+  it.effect(
+    "anchors Load More to avoid O(K^2) restarts, falls back on overshoot, and guards cursor cycles",
+    () => {
+      // 350 PRs with page size 100: 4 consecutive Load Mores (limit=100) stay O(1) pages/call.
+      const allPulls = Array.from({ length: 350 }, (_, index) => {
+        const seconds = 59 - (index % 60);
+        const minutes = 59 - (Math.floor(index / 60) % 60);
+        const hours = 11 - Math.floor(index / 3600);
+        return {
+          ...pull,
+          number: 350 - index,
+          createdAt: `2026-09-12T${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}Z`,
+        };
+      });
+      let visiblePulls = [...allPulls];
+      const server = fakeGitCafe({
+        "GET /repos/owner/repo/pulls": (request: SentRequest) => {
+          const offset = Number(request.query.get("after")?.slice(1) ?? 0);
+          const end = offset + Number(request.query.get("limit"));
+          return {
+            items: visiblePulls.slice(offset, end),
+            next: end < visiblePulls.length ? `o${end}` : null,
+          };
+        },
+      });
+      return Effect.gen(function* () {
+        const provider = yield* GitCafePullRequestProvider.make;
+        const list = (resumeAfter?: string) =>
+          provider.listChangeRequests({
+            ...target,
+            state: "open",
+            involvement: "all",
+            viewer: "alice",
+            limit: 100,
+            ...(resumeAfter === undefined
+              ? {}
+              : { cursor: { updatedBefore: timestamp, delivered: 100, resumeAfter } }),
+          });
+        const p1 = yield* list();
+        const afterP1 = server.sent.length;
+        const p2 = yield* list(p1.resumeAfter);
+        const afterP2 = server.sent.length;
+        const p3 = yield* list(p2.resumeAfter);
+        const afterP3 = server.sent.length;
+        const p4 = yield* list(p3.resumeAfter);
+        const afterP4 = server.sent.length;
+
+        assert.strictEqual(p1.items.length, 100);
+        assert.strictEqual(p2.items.length, 100);
+        assert.strictEqual(p3.items.length, 100);
+        assert.strictEqual(p4.items.length, 50);
+        // p3 & p4 start from the cached page anchor (2 requests each) instead of rescanning 3-4 pages.
+        assert.strictEqual(afterP1, 1);
+        assert.strictEqual(afterP2 - afterP1, 2);
+        assert.strictEqual(afterP3 - afterP2, 2);
+        assert.strictEqual(afterP4 - afterP3, 2);
+        assert.deepStrictEqual(
+          [...p1.items, ...p2.items, ...p3.items, ...p4.items].map((item) => item.number),
+          allPulls.map((item) => item.number),
+        );
+
+        // If >100 rows above close so the anchor overshoots, it falls back to page 1 with no skipped rows.
+        visiblePulls = allPulls.slice(120);
+        const shifted = yield* list(p2.resumeAfter);
+        assert.deepStrictEqual(
+          shifted.items.map((item) => item.number),
+          p3.items.map((item) => item.number),
+        );
+      }).pipe(Effect.provide(server.layer));
+    },
+  );
+
+  it.effect("stops listing cleanly on multi-page cursor cycles", () => {
+    const cyclic = fakeGitCafe({
+      "GET /repos/owner/repo/pulls": (request: SentRequest) => {
+        const after = request.query.get("after");
+        return {
+          items: [{ ...pull, number: after === "a" ? 2 : 1 }],
+          next: after === "a" ? "b" : "a",
+        };
+      },
+    });
+    return Effect.gen(function* () {
+      const cyclicProvider = yield* GitCafePullRequestProvider.make;
+      const cyclicPage = yield* cyclicProvider.listChangeRequests({
+        ...target,
+        state: "open",
+        involvement: "all",
+        viewer: "alice",
+        limit: 100,
+      });
+      assert.isTrue(cyclicPage.truncated);
+      assert.strictEqual(cyclic.sent.length, 3);
+    }).pipe(Effect.provide(cyclic.layer));
+  });
 });

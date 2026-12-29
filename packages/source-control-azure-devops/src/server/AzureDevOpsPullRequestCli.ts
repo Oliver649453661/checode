@@ -14,6 +14,10 @@ import type {
   PullRequestMergeMethod,
 } from "@cheche/contracts";
 
+import {
+  collectBoundedPages,
+  foldBoundedPages,
+} from "@cheche/source-control-core/server/pagination";
 import { sortChecks } from "@cheche/source-control-core/server/pullRequestChecks";
 
 import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
@@ -128,6 +132,7 @@ const REVIEW_HISTORY_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 
 const POLICY_EVALUATIONS_PER_PAGE = 100;
 const MAX_POLICY_EVALUATIONS = 1000;
+const MAX_LIST_PAGES = 10;
 
 /** Azure's iteration-change page limit. */
 const CHANGE_ENTRIES_PER_PAGE = 2000;
@@ -442,7 +447,7 @@ export const make = Effect.gen(function* () {
     `pullRequestId=${input.number}`,
   ];
 
-  /** Decoding can shorten a non-final page; advance by raw rows. */
+  /** Decoding can shorten a non-final page; advance by raw rows with a page cap and cycle guard. */
   const listPullRequestPage = (input: {
     readonly cwd: string;
     readonly repository: string;
@@ -452,8 +457,6 @@ export const make = Effect.gen(function* () {
     readonly author?: string | undefined;
     readonly limit: number;
     readonly skip: number;
-    readonly cursorAdvance: number;
-    readonly items: ReadonlyArray<AzureDevOpsPullRequest>;
   }): Effect.Effect<
     {
       readonly items: ReadonlyArray<AzureDevOpsPullRequest>;
@@ -461,83 +464,108 @@ export const make = Effect.gen(function* () {
       readonly cursorAdvance: number;
     },
     AzureDevOpsPullRequestCliError
-  > => {
-    const remaining = input.limit - input.items.length;
-    const top = remaining + 1;
-    // The name, viewer and author filter come from a remote, Azure and the user.
-    return textOptions(input.cwd, "listPullRequests", [
-      ["--repository", input.repository],
-      ...involvementFilters(input),
-    ]).pipe(
-      Effect.flatMap((filters) =>
-        executeJson({
-          cwd: input.cwd,
-          maxOutputBytes: PULL_REQUEST_LIST_MAX_OUTPUT_BYTES,
-          stdin: filters.stdin,
-          args: [
-            "repos",
-            "pr",
-            "list",
-            ...detectArgs,
-            ...filters.args,
-            ...statusArgs(input.state),
-            "--include-links",
-            ...(input.skip === 0 ? [] : ["--skip", String(input.skip)]),
-            "--top",
-            String(top),
-          ],
-        }),
-      ),
-      // Scoped to the one az call that reads the files.
-      Effect.scoped,
-      Effect.flatMap((result) => {
-        const raw = result.stdout.trim();
-        if (raw.length === 0) {
-          return Effect.succeed({
-            items: input.items,
-            truncated: false,
-            cursorAdvance: input.cursorAdvance,
-          });
-        }
-        const decoded = decodePullRequestListJson(raw);
-        if (!Result.isSuccess(decoded)) {
-          return Effect.fail(
-            new AzureDevOpsPullRequestReadError({
-              command: "az",
+  > =>
+    foldBoundedPages<
+      number,
+      {
+        readonly items: ReadonlyArray<AzureDevOpsPullRequest>;
+        readonly rawIndexes: ReadonlyArray<number>;
+        readonly rawCount: number;
+        readonly remaining: number;
+        readonly top: number;
+      },
+      {
+        readonly items: Array<AzureDevOpsPullRequest>;
+        cursorAdvance: number;
+      },
+      AzureDevOpsPullRequestCliError,
+      never
+    >({
+      initialCursor: input.skip,
+      initialState: { items: [], cursorAdvance: 0 },
+      maxPages: MAX_LIST_PAGES,
+      cursorKey: (skip) => String(skip),
+      readPage: (skip, state) => {
+        const remaining = input.limit - state.items.length;
+        const top = remaining + 1;
+        // The name, viewer and author filter come from a remote, Azure and the user.
+        return textOptions(input.cwd, "listPullRequests", [
+          ["--repository", input.repository],
+          ...involvementFilters(input),
+        ]).pipe(
+          Effect.flatMap((filters) =>
+            executeJson({
               cwd: input.cwd,
-              operation: "listPullRequests",
-              cause: decoded.failure,
+              maxOutputBytes: PULL_REQUEST_LIST_MAX_OUTPUT_BYTES,
+              stdin: filters.stdin,
+              args: [
+                "repos",
+                "pr",
+                "list",
+                ...detectArgs,
+                ...filters.args,
+                ...statusArgs(input.state),
+                "--include-links",
+                ...(skip === 0 ? [] : ["--skip", String(skip)]),
+                "--top",
+                String(top),
+              ],
             }),
-          );
-        }
-
-        const lastItemIndex = decoded.success.rawIndexes[remaining - 1];
+          ),
+          // Scoped to the one az call that reads the files.
+          Effect.scoped,
+          Effect.flatMap((result) => {
+            const raw = result.stdout.trim();
+            if (raw.length === 0) {
+              return Effect.succeed({
+                page: { items: [], rawIndexes: [], rawCount: 0, remaining, top },
+                nextCursor: null,
+              });
+            }
+            const decoded = decodePullRequestListJson(raw);
+            if (!Result.isSuccess(decoded)) {
+              return Effect.fail(
+                new AzureDevOpsPullRequestReadError({
+                  command: "az",
+                  cwd: input.cwd,
+                  operation: "listPullRequests",
+                  cause: decoded.failure,
+                }),
+              );
+            }
+            const { items, rawIndexes, rawCount } = decoded.success;
+            const reachedLimit = rawIndexes[remaining - 1] !== undefined;
+            const nextCursor = reachedLimit || rawCount < top ? null : skip + rawCount;
+            return Effect.succeed({
+              page: { items, rawIndexes, rawCount, remaining, top },
+              nextCursor,
+            });
+          }),
+        );
+      },
+      combine: (state, page) => {
+        const lastItemIndex = page.rawIndexes[page.remaining - 1];
         if (lastItemIndex !== undefined) {
           const consumed = lastItemIndex + 1;
-          return Effect.succeed({
-            items: [...input.items, ...decoded.success.items.slice(0, remaining)],
-            truncated: consumed < decoded.success.rawCount || decoded.success.rawCount === top,
-            cursorAdvance: input.cursorAdvance + consumed,
-          });
+          for (const item of page.items.slice(0, page.remaining)) state.items.push(item);
+          state.cursorAdvance += consumed;
+          return {
+            state,
+            stop: true,
+            truncated: consumed < page.rawCount || page.rawCount === page.top,
+          };
         }
-
-        const items = [...input.items, ...decoded.success.items];
-        if (decoded.success.rawCount < top) {
-          return Effect.succeed({
-            items,
-            truncated: false,
-            cursorAdvance: input.cursorAdvance + decoded.success.rawCount,
-          });
-        }
-        return listPullRequestPage({
-          ...input,
-          skip: input.skip + decoded.success.rawCount,
-          cursorAdvance: input.cursorAdvance + decoded.success.rawCount,
-          items,
-        });
-      }),
+        for (const item of page.items) state.items.push(item);
+        state.cursorAdvance += page.rawCount;
+        return { state };
+      },
+    }).pipe(
+      Effect.map(({ state, truncated }) => ({
+        items: state.items,
+        truncated,
+        cursorAdvance: state.cursorAdvance,
+      })),
     );
-  };
 
   return AzureDevOpsPullRequestCli.of({
     getViewer: Effect.fn("AzureDevOpsPullRequestCli.getViewer")(function (input) {
@@ -603,8 +631,6 @@ export const make = Effect.gen(function* () {
         author: input.author,
         limit: input.limit,
         skip: input.cursor?.delivered ?? 0,
-        cursorAdvance: 0,
-        items: [],
       });
     }),
 
@@ -709,30 +735,32 @@ export const make = Effect.gen(function* () {
 
     listIterationChanges: Effect.fn("AzureDevOpsPullRequestCli.listIterationChanges")(
       function (input) {
-        const page = (skip: number) =>
-          invoke({
-            cwd: input.cwd,
-            operation: "listIterationChanges",
-            resource: "pullRequestIterationChanges",
-            routeParameters: [...pullRequestRoute(input), `iterationId=${input.iterationId}`],
-            queryParameters: [`$top=${CHANGE_ENTRIES_PER_PAGE}`, `$skip=${skip}`],
-            maxOutputBytes: CHANGE_ENTRIES_MAX_OUTPUT_BYTES,
-            decode: decodeIterationChangesJson,
-          });
-        const from = (
-          skip: number,
-          collected: ReadonlyArray<AzureDevOpsChangeEntry>,
-        ): Effect.Effect<AzureDevOpsIterationChanges, AzureDevOpsPullRequestCliError> =>
-          page(skip).pipe(
-            Effect.flatMap((answer) => {
-              const changes = [...collected, ...answer.changes];
-              if (answer.nextSkip === null) return Effect.succeed({ changes, truncated: false });
-              return answer.nextSkip <= skip || answer.nextSkip >= MAX_CHANGE_ENTRIES
-                ? Effect.succeed({ changes, truncated: true })
-                : from(answer.nextSkip, changes);
-            }),
-          );
-        return from(0, []);
+        return collectBoundedPages({
+          initialCursor: 0,
+          maxPages: Math.ceil(MAX_CHANGE_ENTRIES / CHANGE_ENTRIES_PER_PAGE),
+          cursorKey: (skip) => String(skip),
+          readPage: (skip) =>
+            invoke({
+              cwd: input.cwd,
+              operation: "listIterationChanges",
+              resource: "pullRequestIterationChanges",
+              routeParameters: [...pullRequestRoute(input), `iterationId=${input.iterationId}`],
+              queryParameters: [`$top=${CHANGE_ENTRIES_PER_PAGE}`, `$skip=${skip}`],
+              maxOutputBytes: CHANGE_ENTRIES_MAX_OUTPUT_BYTES,
+              decode: decodeIterationChangesJson,
+            }).pipe(
+              Effect.map((answer) => ({
+                items: answer.changes,
+                // Repeat or out-of-range skip triggers cycle/cap truncation cleanly.
+                nextCursor:
+                  answer.nextSkip === null
+                    ? null
+                    : answer.nextSkip <= skip || answer.nextSkip >= MAX_CHANGE_ENTRIES
+                      ? skip
+                      : answer.nextSkip,
+              })),
+            ),
+        }).pipe(Effect.map(({ items, truncated }) => ({ changes: items, truncated })));
       },
     ),
 

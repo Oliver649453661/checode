@@ -565,4 +565,30 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
       assert.strictEqual(mockedExecute.mock.calls.length, 0);
     }),
   );
+
+  it.effect("caps listPullRequests pagination when pages contain only undecodable rows", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockReturnValue(
+        Effect.succeed(
+          // 3 malformed rows satisfy rawCount === top (2 + 1) while decoding 0 valid items per page.
+          output(JSON.stringify([{ invalid: 1 }, { invalid: 2 }, { invalid: 3 }])),
+        ),
+      );
+      const cli = yield* AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli;
+
+      const batch = yield* cli.listPullRequests({
+        cwd: "/w",
+        repository: "web",
+        state: "open",
+        involvement: "all",
+        viewer: "bilal@acme.dev",
+        limit: 2,
+      });
+
+      assert.strictEqual(mockedExecute.mock.calls.length, 10);
+      assert.deepStrictEqual(batch.items, []);
+      assert.isTrue(batch.truncated);
+      assert.strictEqual(batch.cursorAdvance, 30);
+    }),
+  );
 });

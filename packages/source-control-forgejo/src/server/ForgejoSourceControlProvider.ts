@@ -1,4 +1,4 @@
-import { SourceControlProviderKind } from "@cheche/contracts";
+import { SourceControlProviderKind, type ChangeRequest } from "@cheche/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -365,10 +365,36 @@ const updatedMillis = (pull: ForgejoPull) =>
   pull.updated_at?.pipe(Option.map(DateTime.toEpochMillis), Option.getOrUndefined);
 // Renaming a fork or deleting a pull request moves nothing in the list, so it is re-read in full.
 const UNFILTERED_PULLS_MAX_AGE_MS = 60 * 60_000;
+const MAX_PULL_SCAN_PAGES = 20;
+const MAX_UNFILTERED_PULL_REPOS = 32;
+const MAX_UNFILTERED_PULLS_PER_REPO = 2_000;
+
+/** Slim projection cached for unfiltered PR scans; full rows are re-read on match. */
+interface CachedUnfilteredPull {
+  readonly number: number;
+  readonly headRefName: string;
+  readonly state: ChangeRequest["state"];
+  readonly updatedAtMs: number;
+  readonly headRepositoryNameWithOwner: string | null;
+  readonly headRepositoryOwnerLogin: string | null;
+}
+
+function toCachedUnfilteredPull(pull: ForgejoPull): CachedUnfilteredPull {
+  const normalized = toForgejoChangeRequest(pull);
+  return {
+    number: normalized.number,
+    headRefName: normalized.headRefName,
+    state: normalized.state,
+    updatedAtMs: updatedMillis(pull) ?? 0,
+    headRepositoryNameWithOwner: normalized.headRepositoryNameWithOwner ?? null,
+    headRepositoryOwnerLogin: normalized.headRepositoryOwnerLogin ?? null,
+  };
+}
+
 /** Every pull request of a repository whose server ignores `head=` (Gitea, Forgejo before 16). */
 interface UnfilteredPulls {
   readonly lock: Semaphore.Semaphore;
-  pulls: Map<number, ForgejoPull> | undefined;
+  pulls: Map<number, CachedUnfilteredPull> | undefined;
   /** The newest `updated_at` on the list's first page when it was last read. */
   newest: number | undefined;
   scannedAt: number;
@@ -429,6 +455,29 @@ export const make = Effect.gen(function* () {
     );
   });
   const unfilteredPulls = new Map<string, UnfilteredPulls>();
+  const getUnfilteredPulls = (key: string): UnfilteredPulls | undefined => {
+    const existing = unfilteredPulls.get(key);
+    if (existing === undefined) return undefined;
+    unfilteredPulls.delete(key);
+    unfilteredPulls.set(key, existing);
+    return existing;
+  };
+  const setUnfilteredPulls = (key: string, value: UnfilteredPulls) => {
+    unfilteredPulls.delete(key);
+    if (unfilteredPulls.size >= MAX_UNFILTERED_PULL_REPOS) {
+      const oldest = unfilteredPulls.keys().next().value;
+      if (oldest !== undefined) unfilteredPulls.delete(oldest);
+    }
+    unfilteredPulls.set(key, value);
+  };
+  const rememberCachedPull = (pulls: Map<number, CachedUnfilteredPull>, item: ForgejoPull) => {
+    pulls.delete(item.number);
+    pulls.set(item.number, toCachedUnfilteredPull(item));
+    if (pulls.size > MAX_UNFILTERED_PULLS_PER_REPO) {
+      const oldest = pulls.keys().next().value;
+      if (oldest !== undefined) pulls.delete(oldest);
+    }
+  };
   // Call holding `state.lock`. The list is sorted newest update first, so after one full read
   // everything that changed since sits ahead of the first pull request older than `newest`.
   const readUnfilteredPulls = Effect.fn("ForgejoSourceControlProvider.readUnfilteredPulls")(
@@ -444,9 +493,10 @@ export const make = Effect.gen(function* () {
           ? state.newest
           : undefined;
       const pulls =
-        since !== undefined && state.pulls ? state.pulls : new Map<number, ForgejoPull>();
+        since !== undefined && state.pulls ? state.pulls : new Map<number, CachedUnfilteredPull>();
+      const seenPages = new Set<string>();
       let newest = since;
-      for (let page = 1; ; page++) {
+      for (let page = 1; page <= MAX_PULL_SCAN_PAGES; page++) {
         const items =
           page === 1 && firstPage && !state.pulls
             ? firstPage
@@ -457,12 +507,16 @@ export const make = Effect.gen(function* () {
                 },
                 Schema.Array(ForgejoPullRequestSchema),
               );
+        if (items.length === 0) break;
+        const signature = items.map((item) => item.number).join(",");
+        if (seenPages.has(signature)) break;
+        seenPages.add(signature);
         const updated = items.flatMap((item) => updatedMillis(item) ?? []);
-        for (const item of items) pulls.set(item.number, item);
+        for (const item of items) rememberCachedPull(pulls, item);
         // Later pages can hold newer updates than a first page read before them, and a mark past
         // the first page's would skip the updates that pushed them down.
         if (page === 1 && updated.length > 0) newest = Math.max(...updated);
-        if (items.length === 0 || (since !== undefined && updated.some((at) => at < since))) break;
+        if (since !== undefined && updated.some((at) => at < since)) break;
       }
       if (since === undefined) state.scannedAt = now;
       state.pulls = pulls;
@@ -498,12 +552,27 @@ export const make = Effect.gen(function* () {
           }
           return results;
         };
+        const matchingCached = (items: Iterable<CachedUnfilteredPull>) => {
+          const results: CachedUnfilteredPull[] = [];
+          for (const item of items) {
+            if (
+              item.headRefName !== branch ||
+              (expectedRepository &&
+                item.headRepositoryNameWithOwner?.toLowerCase() !== expectedRepository) ||
+              (expectedOwner && item.headRepositoryOwnerLogin?.toLowerCase() !== expectedOwner)
+            )
+              continue;
+            if (input.state === "all" || item.state === input.state) results.push(item);
+          }
+          return results;
+        };
         const key = `${repo.baseUrl}\n${repo.repository}`;
-        let unfiltered = unfilteredPulls.get(key);
+        let unfiltered = getUnfilteredPulls(key);
         let firstPage: ReadonlyArray<ForgejoPull> | undefined;
         if (!unfiltered) {
           const results: ReturnType<typeof toForgejoChangeRequest>[] = [];
-          for (let page = 1; results.length < limit; page++) {
+          const seenPages = new Set<string>();
+          for (let page = 1; results.length < limit && page <= MAX_PULL_SCAN_PAGES; page++) {
             const items = yield* request(
               {
                 ...input,
@@ -511,55 +580,66 @@ export const make = Effect.gen(function* () {
               },
               Schema.Array(ForgejoPullRequestSchema),
             );
+            if (items.length === 0) break;
+            const signature = items.map((item) => item.number).join(",");
+            if (seenPages.has(signature)) break;
+            seenPages.add(signature);
             // A deleted head branch keeps its name only in `label`.
             if (items.some((item) => item.head.ref !== branch && item.head.label !== branch)) {
-              unfiltered = unfilteredPulls.get(key) ?? {
+              unfiltered = getUnfilteredPulls(key) ?? {
                 lock: Semaphore.makeUnsafe(1),
                 pulls: undefined,
                 newest: undefined,
                 scannedAt: 0,
               };
-              unfilteredPulls.set(key, unfiltered);
+              setUnfilteredPulls(key, unfiltered);
               if (page === 1 && input.state === "all") firstPage = items;
               break;
             }
             results.push(...matching(items));
-            if (items.length === 0) break;
           }
           if (!unfiltered) return results.slice(0, limit);
         }
         const pulls = yield* unfiltered.lock.withPermits(1)(
           readUnfilteredPulls(input, repo.repository, unfiltered, firstPage),
         );
-        const candidates = matching(pulls.values()).toSorted(
-          (left, right) =>
-            Option.getOrElse(Option.map(right.updatedAt, DateTime.toEpochMillis), () => 0) -
-              Option.getOrElse(Option.map(left.updatedAt, DateTime.toEpochMillis), () => 0) ||
-            right.number - left.number,
+        const candidates = matchingCached(pulls.values()).toSorted(
+          (left, right) => right.updatedAtMs - left.updatedAtMs || right.number - left.number,
         );
         // A deleted pull request leaves the list without moving anything in it, so a remembered
         // match is read again before it is returned.
         const results: ReturnType<typeof toForgejoChangeRequest>[] = [];
-        for (const candidate of candidates) {
-          if (results.length >= limit) break;
-          const current = yield* request(
-            {
-              ...input,
-              path: `${repositoryPath(repo.repository)}/pulls/${candidate.number}`,
-            },
-            ForgejoPullRequestSchema,
-          ).pipe(
-            Effect.catchIf(
-              (error) => isForgejoCliError(error) && error.httpStatus === 404,
-              () => Effect.undefined,
-            ),
+        let offset = 0;
+        while (offset < candidates.length && results.length < limit) {
+          const batch = candidates.slice(offset, offset + (limit - results.length));
+          offset += batch.length;
+          const refreshed = yield* Effect.forEach(
+            batch,
+            (candidate) =>
+              request(
+                {
+                  ...input,
+                  path: `${repositoryPath(repo.repository)}/pulls/${candidate.number}`,
+                },
+                ForgejoPullRequestSchema,
+              ).pipe(
+                Effect.catchIf(
+                  (error) => isForgejoCliError(error) && error.httpStatus === 404,
+                  () => Effect.undefined,
+                ),
+                Effect.map((current) => ({ candidate, current })),
+              ),
+            { concurrency: 4 },
           );
-          if (current?.number !== candidate.number) {
-            pulls.delete(candidate.number);
-            continue;
+          for (const { candidate, current } of refreshed) {
+            if (results.length >= limit) break;
+            if (current?.number !== candidate.number) {
+              pulls.delete(candidate.number);
+              continue;
+            }
+            // Not written back: a refresh may have stored a newer copy while this was read.
+            results.push(...matching([current]));
           }
-          // Not written back: a refresh may have stored a newer copy while this was read.
-          results.push(...matching([current]));
         }
         return results;
       },

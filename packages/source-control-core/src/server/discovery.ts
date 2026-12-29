@@ -448,27 +448,32 @@ function refineWithSpec(input: {
   }
   if (!isCliRemoteRefinementSpec(spec)) return Effect.succeed(null);
   const args = spec.remoteRefinementArgs?.(context) ?? spec.authArgs;
-  return Effect.service(HostProcess.Environment).pipe(
-    Effect.flatMap((environment) =>
-      input.process.run({
-        operation: "source-control.discovery.refine-unknown-remote",
-        command: spec.executable,
-        args,
-        cwd: input.cwd,
-        ...(spec.probeEnv ? { env: spec.probeEnv(args, environment) } : {}),
-        allowNonZeroExit: true,
-        timeoutMs: probeTimeoutMs(spec),
-        maxOutputBytes: 8_000,
-        appendTruncationMarker: true,
-      }),
-    ),
-    Effect.catchIf(isMissingExecutable, () => Effect.void),
-    Effect.flatMap((auth) => {
-      const provider =
-        auth === undefined ? null : spec.refineUnknownRemote({ cwd: input.cwd, context, auth });
-      return provider === undefined
-        ? Effect.fail(new UnknownRemoteUnanswered())
-        : Effect.succeed(provider);
+  return isExecutableOnPath(spec.executable).pipe(
+    Effect.flatMap((found) => {
+      if (!found) return Effect.succeed(null);
+      return Effect.service(HostProcess.Environment).pipe(
+        Effect.flatMap((environment) =>
+          input.process.run({
+            operation: "source-control.discovery.refine-unknown-remote",
+            command: spec.executable,
+            args,
+            cwd: input.cwd,
+            ...(spec.probeEnv ? { env: spec.probeEnv(args, environment) } : {}),
+            allowNonZeroExit: true,
+            timeoutMs: probeTimeoutMs(spec),
+            maxOutputBytes: 8_000,
+            appendTruncationMarker: true,
+          }),
+        ),
+        Effect.catchIf(isMissingExecutable, () => Effect.void),
+        Effect.flatMap((auth) => {
+          const provider =
+            auth === undefined ? null : spec.refineUnknownRemote({ cwd: input.cwd, context, auth });
+          return provider === undefined
+            ? Effect.fail(new UnknownRemoteUnanswered())
+            : Effect.succeed(provider);
+        }),
+      );
     }),
   );
 }
@@ -480,8 +485,10 @@ export const refineUnknownRemoteProvider = Effect.fn("refineUnknownRemoteProvide
     readonly cwd: string;
     readonly context: SourceControlProvider.SourceControlProviderContext;
   }): Effect.fn.Return<UnknownRemoteVerdict> {
-    const results = yield* Effect.forEach(input.specs, (spec) =>
-      refineWithSpec({ ...input, spec }).pipe(Effect.result),
+    const results = yield* Effect.forEach(
+      input.specs,
+      (spec) => refineWithSpec({ ...input, spec }).pipe(Effect.result),
+      { concurrency: "unbounded" },
     );
     // An earlier integration that could not answer might have claimed this host.
     let settled = true;

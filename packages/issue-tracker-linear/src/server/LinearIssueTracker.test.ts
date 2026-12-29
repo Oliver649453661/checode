@@ -1,5 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -452,6 +454,92 @@ describe("LinearIssueTracker", () => {
         { stateId: "st_canceled" },
         { stateId: "st_todo" },
       ]);
+      // setState resolves workflow states from CheIssue directly without querying CheTeam.
+      expect(connected.requests.filter((req) => req.operation === "CheTeam")).toHaveLength(0);
     }),
+  );
+
+  it.effect(
+    "uses lightweight CheIssueScope for comment/update/setReaction and parallelizes update lookups",
+    () =>
+      Effect.gen(function* () {
+        const bothInFlight = yield* Deferred.make<void>();
+        const started = new Set<string>();
+        const teamPayload = {
+          teams: {
+            nodes: [
+              {
+                id: "team_eng",
+                key: "ENG",
+                name: "Engineering",
+                states: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+                labels: {
+                  nodes: [{ id: "lbl_bug", name: "Bug", color: "#f00", description: null }],
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+                members: {
+                  nodes: [THEO],
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+                templates: { nodes: [] },
+              },
+            ],
+          },
+          issueLabels: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+        };
+        const { tracker, requests } = fakeLinear(
+          {
+            CheIssueScope: (variables) => ({
+              issue: {
+                id: `iss_${String(variables.id)}`,
+                identifier: String(variables.id),
+                team: { key: String(variables.id).split("-")[0] },
+              },
+            }),
+            CheTeam: () => teamPayload,
+            CheCommentCreate: () => ({ commentCreate: { success: true } }),
+            CheIssueUpdate: () => ({ issueUpdate: { success: true } }),
+            CheReactionCreate: () => ({ reactionCreate: { success: true } }),
+          },
+          "lin_api_stored",
+          (operation) =>
+            operation === "CheIssueScope" || operation === "CheTeam"
+              ? Effect.gen(function* () {
+                  started.add(operation);
+                  if (started.has("CheIssueScope") && started.has("CheTeam")) {
+                    yield* Deferred.succeed(bothInFlight, undefined);
+                  }
+                  if (operation === "CheTeam" || started.has("CheTeam")) {
+                    yield* Deferred.await(bothInFlight);
+                  }
+                })
+              : Effect.void,
+        );
+        const api = yield* tracker;
+
+        // update with labels runs CheIssueScope and CheTeam concurrently (barrier only releases if parallel).
+        const updateFiber = yield* Effect.forkChild(
+          api.update({ ...target, key: "ENG-9", labels: ["Bug"], assignees: ["theo"] }),
+        );
+        yield* Fiber.join(updateFiber);
+        expect(requests.map((req) => req.operation).toSorted()).toEqual([
+          "CheIssueScope",
+          "CheIssueUpdate",
+          "CheTeam",
+        ]);
+        expect(requests.some((req) => req.operation === "CheIssue")).toBe(false);
+
+        requests.length = 0;
+        started.clear();
+        yield* api.comment({ ...target, key: "ENG-9", body: "hi" });
+        expect(requests.map((req) => req.operation)).toEqual(["CheIssueScope", "CheCommentCreate"]);
+
+        requests.length = 0;
+        yield* api.setReaction({ ...target, key: "ENG-9", content: "thumbs-up", reacted: true });
+        expect(requests.map((req) => req.operation)).toEqual([
+          "CheIssueScope",
+          "CheReactionCreate",
+        ]);
+      }),
   );
 });
