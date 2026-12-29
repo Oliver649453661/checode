@@ -1,6 +1,8 @@
 import { afterEach, assert, describe, expect, it, vi } from "@effect/vitest";
 import { VcsProcessExitError } from "@cheche/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
 
@@ -1683,7 +1685,6 @@ layer("GitLabPullRequestCli.layer", (it) => {
       Effect.gen(function* () {
         mockedExecute
           .mockReturnValueOnce(Effect.succeed(output(mergeRequestJson({ state: "merged" }))))
-          .mockReturnValueOnce(Effect.succeed(labelPermission))
           .mockReturnValueOnce(Effect.succeed(output(answer)));
         const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
 
@@ -1694,7 +1695,8 @@ layer("GitLabPullRequestCli.layer", (it) => {
         });
 
         expect(detail.viewerCanDeleteBranch).toBe(expected);
-        expect(argsOfCall(2)).toContain("graphql");
+        expect(argsOfCall(1)).toContain("graphql");
+        expect(mockedExecute).toHaveBeenCalledTimes(2);
       }),
   );
 
@@ -2109,9 +2111,9 @@ layer("GitLabPullRequestCli.layer", (it) => {
     function answer(graphql: Effect.Effect<ReturnType<typeof output>, GitLabCli.GitLabCliError>) {
       mockedExecute.mockImplementation((request) =>
         request.args[1] === "graphql"
-          ? request.stdin?.includes("adminMergeRequest")
-            ? Effect.succeed(labelPermission)
-            : graphql
+          ? request.stdin?.includes("stages(first")
+            ? graphql
+            : Effect.succeed(labelPermission)
           : request.args[1]?.includes("/bridges")
             ? Effect.succeed(
                 output(
@@ -2175,6 +2177,8 @@ layer("GitLabPullRequestCli.layer", (it) => {
             url: "https://gitlab.com/acme/child/-/pipelines/10",
           },
         ]);
+        // Combined GraphQL fetches permissions, labels, stats, and stage checks in 1 spawn (+1 REST).
+        expect(mockedExecute).toHaveBeenCalledTimes(2);
       }),
     );
 
@@ -2210,6 +2214,146 @@ layer("GitLabPullRequestCli.layer", (it) => {
       }),
     );
   });
+
+  it.effect(
+    "consolidates labels, maintainer edits, stats, and checks into 1 GraphQL spawn and reruns checks concurrently",
+    () =>
+      Effect.gen(function* () {
+        const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
+        const jsonReply = (value: unknown) => Effect.succeed(output(JSON.stringify(value)));
+        const mrRef = { cwd: "/w", repository: "acme/web", number: 7 };
+        mockedExecute.mockImplementation((input) =>
+          input.args[1] === "graphql"
+            ? jsonReply({
+                data: {
+                  currentUser: { username: "bilal" },
+                  project: {
+                    visibility: "public",
+                    mergeRequest: {
+                      author: { username: "bilal" },
+                      userPermissions: {
+                        adminMergeRequest: true,
+                        removeSourceBranch: false,
+                        pushToSourceBranch: true,
+                      },
+                      sourceBranchProtected: false,
+                      sourceProject: { visibility: "public" },
+                      labels: {
+                        nodes: [{ title: "bug", color: "#d73a4a", description: "Defect" }],
+                      },
+                      diffStatsSummary: { additions: 12, deletions: 4 },
+                      headPipeline: {
+                        path: "/acme/web/-/pipelines/9",
+                        project: { id: "gid://gitlab/Project/12" },
+                        stages: {
+                          nodes: [
+                            {
+                              name: "test",
+                              status: "SUCCESS",
+                              jobs: {
+                                nodes: [
+                                  {
+                                    id: "gid://gitlab/Ci::Build/77",
+                                    name: "unit",
+                                    status: "SUCCESS",
+                                    webPath: "/acme/web/-/jobs/77",
+                                  },
+                                ],
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                },
+              })
+            : Effect.succeed(
+                output(
+                  mergeRequestJson({
+                    author,
+                    labels: ["bug"],
+                    source_project_id: 40,
+                    target_project_id: 12,
+                    allow_collaboration: true,
+                    head_pipeline: {
+                      id: 9,
+                      project_id: 12,
+                      status: "success",
+                      web_url: "https://gitlab.com/acme/web/-/pipelines/9",
+                    },
+                  }),
+                ),
+              ),
+        );
+        const detail = yield* cli.getMergeRequestDetail({ ...mrRef, downstreamChecks: true });
+        expect(mockedExecute).toHaveBeenCalledTimes(2);
+        expect(detail).toMatchObject({
+          viewerCanEditLabels: true,
+          viewerCanEditMaintainerEdits: true,
+          additions: 12,
+          deletions: 4,
+          diffStatsLoaded: true,
+          labels: [{ name: "bug", color: "#d73a4a", description: "Defect" }],
+          checks: [expect.objectContaining({ name: "test / unit", nativeId: "12/77" })],
+        });
+
+        // rerunChecks runs up to 4 retries concurrently instead of serially.
+        mockedExecute.mockReset();
+        let inFlight = 0;
+        let maxInFlight = 0;
+        const gate = yield* Deferred.make<void>();
+        mockedExecute.mockImplementation(() =>
+          Effect.gen(function* () {
+            inFlight += 1;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            if (inFlight >= 4) yield* Deferred.succeed(gate, undefined);
+            yield* Deferred.await(gate);
+            inFlight -= 1;
+            return output("{}");
+          }),
+        );
+        const checks = [1, 2, 3, 4].map((jobId) => ({
+          name: `job-${jobId}`,
+          url: `https://gitlab.com/acme/web/-/jobs/${jobId}`,
+          nativeId: `12/${jobId}`,
+        }));
+        const fiber = yield* Effect.forkChild(
+          cli.rerunChecks({ cwd: "/w", repository: "acme/web", host: "gitlab.com", checks }),
+        );
+        const results = yield* Fiber.join(fiber);
+        expect(maxInFlight).toBe(4);
+        expect(results.every((entry) => entry.rerun)).toBe(true);
+      }),
+  );
+
+  it.effect("bounds setReaction un-react award pagination on repeated pages and maxPages", () =>
+    Effect.gen(function* () {
+      const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
+      const jsonReply = (value: unknown) => Effect.succeed(output(JSON.stringify(value)));
+      const mrRef = { cwd: "/w", repository: "acme/web", number: 7 };
+      // Repeated identical page body triggers cycle guard on page 2.
+      let awardCalls = 0;
+      mockedExecute.mockImplementation((input) => {
+        if (input.args[1] === "user") return jsonReply({ username: "bilal" });
+        awardCalls += 1;
+        return jsonReply([{ id: 1, name: "thumbsup", user: { username: "other" } }]);
+      });
+      yield* cli.setReaction({ ...mrRef, content: "thumbs-up", reacted: false });
+      expect(awardCalls).toBe(2);
+
+      // Distinct non-matching pages stop at MAX_AWARD_PAGES (20).
+      mockedExecute.mockReset();
+      awardCalls = 0;
+      mockedExecute.mockImplementation((input) => {
+        if (input.args[1] === "user") return jsonReply({ username: "bilal" });
+        awardCalls += 1;
+        return jsonReply([{ id: awardCalls, name: "thumbsup", user: { username: "other" } }]);
+      });
+      yield* cli.setReaction({ ...mrRef, content: "thumbs-up", reacted: false });
+      expect(awardCalls).toBe(20);
+    }),
+  );
 });
 
 it("asks for a numeric reference's iid besides the recent issues and merge requests", () => {

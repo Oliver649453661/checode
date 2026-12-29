@@ -234,6 +234,7 @@ export class JiraApi extends Context.Service<
     readonly assignable: (
       project: string,
       filter?: { readonly query: string } | { readonly accountId: string },
+      stopWhen?: (batch: ReadonlyArray<JiraUser>) => boolean,
     ) => Effect.Effect<
       { readonly users: ReadonlyArray<JiraUser>; readonly truncated: boolean },
       IssueTrackerError
@@ -348,6 +349,7 @@ export const make = Effect.gen(function* () {
   const paged = Effect.fn("JiraApi.paged")(function* <A>(
     read: (startAt: number) => Effect.Effect<ReadonlyArray<A>, IssueTrackerError>,
     filtered = false,
+    stopWhen?: (batch: ReadonlyArray<A>) => boolean,
   ): Effect.fn.Return<
     { readonly items: ReadonlyArray<A>; readonly truncated: boolean },
     IssueTrackerError
@@ -356,7 +358,8 @@ export const make = Effect.gen(function* () {
     for (let page = 0; page < MAX_PAGES; page += 1) {
       const batch = yield* read(page * PAGE);
       items.push(...batch);
-      if (filtered ? batch.length === 0 : batch.length < PAGE) return { items, truncated: false };
+      if (stopWhen?.(batch) === true || (filtered ? batch.length === 0 : batch.length < PAGE))
+        return { items, truncated: false };
     }
     return { items, truncated: true };
   });
@@ -527,17 +530,24 @@ export const make = Effect.gen(function* () {
     }).pipe(Effect.map((page) => page.values)),
   ).pipe(Effect.map((page) => ({ names: page.items, truncated: page.truncated })));
 
-  const assignable: JiraApi["Service"]["assignable"] = (project, filter) =>
-    paged(
-      (startAt) =>
-        send("assignable", Schema.Array(User), {
+  const assignable: JiraApi["Service"]["assignable"] = (project, filter, stopWhen) =>
+    filter !== undefined && "accountId" in filter
+      ? send("assignable", Schema.Array(User), {
           method: "GET",
           path: "/rest/api/3/user/assignable/search",
-          query: { project, startAt, maxResults: PAGE, ...filter },
-        }),
-      // Jira drops users the caller may not see after paging, so a short page is not the last.
-      true,
-    ).pipe(Effect.map((page) => ({ users: page.items, truncated: page.truncated })));
+          query: { project, startAt: 0, maxResults: PAGE, accountId: filter.accountId },
+        }).pipe(Effect.map((users) => ({ users, truncated: false })))
+      : paged(
+          (startAt) =>
+            send("assignable", Schema.Array(User), {
+              method: "GET",
+              path: "/rest/api/3/user/assignable/search",
+              query: { project, startAt, maxResults: PAGE, ...filter },
+            }),
+          // Jira drops users the caller may not see after paging, so a short page is not the last.
+          true,
+          stopWhen,
+        ).pipe(Effect.map((page) => ({ users: page.items, truncated: page.truncated })));
 
   const findUsers: JiraApi["Service"]["findUsers"] = (query) =>
     send("findUsers", Schema.Array(User), {

@@ -77,6 +77,8 @@ const WRITE_ACTIONS: ReadonlySet<PullRequestAction> = new Set([
 ]);
 /** Timeline rows read before giving up on finding the latest auto-merge event. */
 const TIMELINE_LIMIT = 500;
+/** Caps per-comment reaction requests on active PRs (Forgejo has no batch reactions endpoint). */
+const MAX_REACTION_ENRICHMENTS = 50;
 const USER_SEARCH_LIMIT = 50;
 const ForgejoUserSearch = Schema.Struct({
   data: Schema.optional(Schema.NullOr(Schema.Array(ForgejoUser))),
@@ -528,39 +530,62 @@ export const make = Effect.gen(function* () {
         const allInline = reviewComments.flat();
         const inline = allInline.slice(0, 500);
         const entries = [
-          ...comments.items.map((comment) => ({
-            comment: forgejoComment(comment),
-            reactionId: String(comment.id),
-          })),
+          ...comments.items.map((comment) => {
+            const normalized = forgejoComment(comment);
+            return {
+              comment: normalized,
+              reactionId: normalized.body.trim().length > 0 ? String(comment.id) : undefined,
+            };
+          }),
           ...reviews.items
             .filter((review) => review.state !== "PENDING" && review.state !== "REQUEST_REVIEW")
-            .map((review) => ({
-              comment: forgejoReview(review),
-              reactionId: reviewCommentId(review),
-            })),
-          ...inline.map((comment) => ({
-            comment: {
+            .map((review) => {
+              const normalized = forgejoReview(review);
+              return {
+                comment: normalized,
+                reactionId: normalized.body.trim().length > 0 ? reviewCommentId(review) : undefined,
+              };
+            }),
+          ...inline.map((comment) => {
+            const normalized = {
               ...forgejoComment(comment),
               kind: "review-comment" as const,
               path: comment.path,
-            },
-            reactionId: String(comment.id),
-          })),
+            };
+            return {
+              comment: normalized,
+              reactionId: normalized.body.trim().length > 0 ? String(comment.id) : undefined,
+            };
+          }),
         ];
-        const enriched = yield* Effect.forEach(
-          entries,
-          ({ comment, reactionId }) =>
-            (reactionId === undefined
-              ? Effect.succeed([])
-              : readArray(
-                  { ...input, path: `${repoPath(input)}/issues/comments/${reactionId}/reactions` },
-                  ForgejoReaction,
-                )
+        const enrichable = entries
+          .flatMap((entry, index) =>
+            entry.reactionId === undefined
+              ? []
+              : [{ index, reactionId: entry.reactionId, createdAt: entry.comment.createdAt }],
+          )
+          .toSorted((a, b) => b.createdAt.localeCompare(a.createdAt) || b.index - a.index)
+          .slice(0, MAX_REACTION_ENRICHMENTS);
+        const reactionsByIndex = new Map<number, ReturnType<typeof forgejoReactions>>();
+        yield* Effect.forEach(
+          enrichable,
+          ({ index, reactionId }) =>
+            readArray(
+              { ...input, path: `${repoPath(input)}/issues/comments/${reactionId}/reactions` },
+              ForgejoReaction,
             ).pipe(
-              Effect.map((rows) => ({ ...comment, reactions: forgejoReactions(rows, viewer) })),
+              Effect.tap((rows) =>
+                Effect.sync(() => {
+                  reactionsByIndex.set(index, forgejoReactions(rows, viewer));
+                }),
+              ),
             ),
-          { concurrency: 4 },
+          { concurrency: 4, discard: true },
         );
+        const enriched = entries.map(({ comment }, index) => ({
+          ...comment,
+          reactions: reactionsByIndex.get(index) ?? [],
+        }));
         const byId = new Map(enriched.map((comment) => [comment.id, comment]));
         const timeline = enriched.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
         return {

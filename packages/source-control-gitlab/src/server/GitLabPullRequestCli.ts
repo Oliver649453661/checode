@@ -1,4 +1,5 @@
 import { removeAgentCredits } from "@cheche/source-control-core/server/mergeMessage";
+import { foldBoundedPages } from "@cheche/source-control-core/server/pagination";
 import { isCommitSha } from "@cheche/source-control-core/server/pullRequestUtils";
 import {
   diffFileSection,
@@ -42,7 +43,6 @@ import type {
 import * as GitLabCli from "./GitLabCli.ts";
 import {
   AWARD_EMOJI_GRAPHQL_QUERY,
-  PIPELINE_STAGES_GRAPHQL_QUERY,
   decodeAwardEmojiJson,
   decodeBranchJson,
   decodeCommitDiffRefsJson,
@@ -50,10 +50,10 @@ import {
   decodeDiffRefsJson,
   decodeRevertTargetJson,
   decodeDiscussionsJson,
-  decodeMaintainerEditsPermissionJson,
   decodeLabelNameJson,
   decodeLabelPermissionJson,
   decodeMergeMessagesJson,
+  decodeMergeRequestDetailExtrasJson,
   decodeMergeRequestDetailJson,
   decodeMergeRequestDiffsJson,
   decodeMergeRequestChangesJson,
@@ -66,7 +66,6 @@ import {
   decodeMutationErrorsJson,
   decodeNotesJson,
   decodeOwnAwardIdJson,
-  decodePipelineStageChecksJson,
   decodeProjectMergeCapabilitiesJson,
   decodeProjectLabelsJson,
   decodeProjectUsersJson,
@@ -77,12 +76,12 @@ import {
   decodeTriggerJobChecksJson,
   decodeViewerJson,
   gitLabAwardName,
-  MAINTAINER_EDITS_PERMISSION_GRAPHQL_QUERY,
   LABEL_PERMISSION_GRAPHQL_QUERY,
   MERGE_MESSAGES_GRAPHQL_QUERY,
   MERGE_REQUEST_FILE_STATS_GRAPHQL_QUERY,
   MERGE_REQUEST_WATCH_FINGERPRINT_GRAPHQL_QUERY,
   MERGE_REQUEST_STATS_GRAPHQL_QUERY,
+  mergeRequestDetailExtrasQuery,
   REPOSITORY_BLOBS_GRAPHQL_QUERY,
   LIST_ITEM_GRAPHQL_FIELDS,
   LIST_STATES_GRAPHQL_QUERY,
@@ -90,12 +89,12 @@ import {
   SOURCE_BRANCH_GRAPHQL_QUERY,
   type GitLabDiffRefs,
   type GitLabMergeRequestDetail,
+  type GitLabMergeRequestDetailExtras,
   type GitLabMergeRequestListItem,
   type GitLabMergeRequestListState,
   type GitLabProjectUsers,
 } from "./gitLabMergeRequestJson.ts";
 import {
-  type ProviderCheck,
   type ProviderCheckLog,
   type ProviderCheckReference,
   type ProviderCheckRerun,
@@ -1648,6 +1647,8 @@ export const make = Effect.gen(function* () {
       }),
     );
 
+  const MAX_AWARD_PAGES = 20;
+
   // Best-effort: an unanswered trigger job read, or a full page that may have left out the one
   // whose pipeline failed, adds no rows and leaves the detail as it was.
   const triggerJobChecks = (input: {
@@ -1674,28 +1675,6 @@ export const make = Effect.gen(function* () {
       ),
       [],
     );
-
-  // Best-effort: an unanswered stage read keeps the merge request's single pipeline check.
-  const pipelineStageChecks = (input: {
-    readonly cwd: string;
-    readonly host?: string | undefined;
-    readonly repository: string;
-    readonly number: number;
-    readonly url: string;
-  }): Effect.Effect<ReadonlyArray<ProviderCheck> | null, GitLabPullRequestCliError> =>
-    URL.canParse(input.url)
-      ? orWhenUnanswered(
-          graphqlRead({
-            cwd: input.cwd,
-            host: input.host,
-            operation: "getPipelineStageChecks",
-            query: PIPELINE_STAGES_GRAPHQL_QUERY,
-            variables: { fullPath: input.repository, iid: String(input.number) },
-            decode: (raw) => decodePipelineStageChecksJson(raw, new URL(input.url).origin),
-          }),
-          null,
-        )
-      : Effect.succeed(null);
 
   const projectUsers = (input: {
     readonly cwd: string;
@@ -2076,6 +2055,40 @@ export const make = Effect.gen(function* () {
       { viewerCanEditLabels: false, labels: null },
     );
 
+  const mergeRequestDetailExtras = (input: {
+    readonly cwd: string;
+    readonly host?: string | undefined;
+    readonly repository: string;
+    readonly number: number;
+    readonly includeMaintainerEdits: boolean;
+    readonly includeStageChecks: boolean;
+  }): Effect.Effect<GitLabMergeRequestDetailExtras, GitLabPullRequestCliError> =>
+    graphqlRead({
+      cwd: input.cwd,
+      host: input.host,
+      operation: "getMergeRequestDetailExtras",
+      query: mergeRequestDetailExtrasQuery({
+        includeMaintainerEdits: input.includeMaintainerEdits,
+        includeStageChecks: input.includeStageChecks,
+      }),
+      variables: { fullPath: input.repository, iid: String(input.number) },
+      decode: decodeMergeRequestDetailExtrasJson,
+    }).pipe(
+      // Older self-managed hosts may reject newer fields; fall back to labels/permission only.
+      Effect.catchIf(isOptionalReadFailure, () =>
+        labelPermission(input).pipe(
+          Effect.map((fallback): GitLabMergeRequestDetailExtras => ({
+            viewerCanEditLabels: fallback.viewerCanEditLabels,
+            labels: fallback.labels,
+            viewerCanDeleteBranch: false,
+            viewerCanEditMaintainerEdits: false,
+            diffStats: null,
+            stageChecksForOrigin: () => null,
+          })),
+        ),
+      ),
+    );
+
   const sourceBranch = (input: {
     readonly cwd: string;
     readonly host?: string | undefined;
@@ -2396,7 +2409,7 @@ export const make = Effect.gen(function* () {
             Effect.catchTags({ GitLabCliCommandError: (error) => Effect.succeed(error.detail) }),
             Effect.tap((detail) => Effect.sync(() => outcomes.set(path, detail))),
           ),
-        { discard: true },
+        { concurrency: 4, discard: true },
       );
       return located.map(({ check, path }) => {
         const detail = path === null ? CHECK_IS_NOT_A_JOB : (outcomes.get(path) ?? null);
@@ -2454,44 +2467,52 @@ export const make = Effect.gen(function* () {
 
     getMergeRequestDetail: Effect.fn("GitLabPullRequestCli.getMergeRequestDetail")(
       function* (input) {
+        const includeMaintainerEdits = input.maintainerEdits !== false;
+        const includeStageChecks = input.downstreamChecks !== false;
         const [read, extras] = yield* Effect.all(
-          [mergeRequestDetail(input), labelPermission(input)],
+          [
+            mergeRequestDetail(input),
+            mergeRequestDetailExtras({
+              ...input,
+              includeMaintainerEdits,
+              includeStageChecks,
+            }),
+          ],
           { concurrency: 2 },
         );
-        const labeled = { ...read, labels: colourLabels(read.labels, extras.labels) };
+        const labeled: GitLabMergeRequestDetail = {
+          ...read,
+          labels: colourLabels(read.labels, extras.labels),
+          ...(extras.diffStats === null
+            ? {}
+            : {
+                additions: extras.diffStats.additions,
+                deletions: extras.diffStats.deletions,
+                diffStatsLoaded: true,
+              }),
+        };
         const viewerCanEditLabels = extras.viewerCanEditLabels;
         // Only a closed or merged merge request offers its branch for deletion, and only an open
-        // fork's has maintainer edits to change, so each extra read is skipped elsewhere.
-        const detail =
+        // fork's has maintainer edits to change.
+        const detail: GitLabMergeRequestDetail =
           labeled.state === "open"
-            ? input.maintainerEdits === false || labeled.maintainerCanModify === undefined
+            ? !includeMaintainerEdits || labeled.maintainerCanModify === undefined
               ? { ...labeled, viewerCanEditLabels }
               : {
                   ...labeled,
                   viewerCanEditLabels,
-                  viewerCanEditMaintainerEdits: yield* orWhenUnanswered(
-                    graphqlRead({
-                      cwd: input.cwd,
-                      host: input.host,
-                      operation: "getMaintainerEditsPermission",
-                      query: MAINTAINER_EDITS_PERMISSION_GRAPHQL_QUERY,
-                      variables: { fullPath: input.repository, iid: String(input.number) },
-                      decode: decodeMaintainerEditsPermissionJson,
-                    }),
-                    false,
-                  ),
+                  viewerCanEditMaintainerEdits: extras.viewerCanEditMaintainerEdits,
                 }
             : {
                 ...labeled,
                 viewerCanEditLabels,
-                viewerCanDeleteBranch: yield* orWhenUnanswered(
-                  sourceBranch(input).pipe(Effect.map((source) => source?.canDelete === true)),
-                  false,
-                ),
+                viewerCanDeleteBranch: extras.viewerCanDeleteBranch,
               };
-        if (input.downstreamChecks === false || detail.headPipeline === undefined) return detail;
+        if (!includeStageChecks || detail.headPipeline === undefined) return detail;
         // The stages already carry each trigger job's downstream pipeline.
-        const stages = yield* pipelineStageChecks({ ...input, url: detail.url });
+        const stages = URL.canParse(detail.url)
+          ? extras.stageChecksForOrigin(new URL(detail.url).origin)
+          : null;
         if (stages !== null) return { ...detail, checks: stages };
         const downstream = yield* triggerJobChecks({
           cwd: input.cwd,
@@ -2555,40 +2576,67 @@ export const make = Effect.gen(function* () {
         return;
       }
       // GitLab deletes an award by its id and takes no emoji name there, so the reader's own
-      // award of that name is looked up first.
+      // award of that name is looked up first with a page cap and cycle guard.
       const viewer = yield* viewerUsername(input);
-      for (let page = 1; ; page++) {
-        const listed = yield* api({
-          cwd: input.cwd,
-          host: input.host,
-          path: `${subject}?${query([
-            ["per_page", String(MAX_PAGE_SIZE)],
-            ["page", String(page)],
-          ])}`,
-        });
-        const own = decodeOwnAwardIdJson(listed.stdout.trim(), {
-          content: input.content,
-          viewer,
-        });
-        if (!Result.isSuccess(own)) {
-          return yield* new GitLabMergeRequestReadError({
-            command: "glab",
-            cwd: input.cwd,
-            operation: "setReaction",
-            cause: own.failure,
-          });
-        }
-        if (own.success.id !== null) {
-          yield* api({
+      const seenBodies = new Set<string>();
+      const found = yield* foldBoundedPages<
+        number,
+        { readonly id: number | null; readonly empty: boolean; readonly repeated: boolean },
+        number | null,
+        GitLabPullRequestCliError,
+        never
+      >({
+        initialCursor: 1,
+        initialState: null,
+        maxPages: MAX_AWARD_PAGES,
+        cursorKey: (page) => String(page),
+        readPage: (page) =>
+          api({
             cwd: input.cwd,
             host: input.host,
-            path: `${subject}/${own.success.id}`,
-            method: "DELETE",
-          });
-          return;
-        }
-        // An empty raw page establishes exhaustion even when the host caps page size.
-        if (own.success.empty) return;
+            path: `${subject}?${query([
+              ["per_page", String(MAX_PAGE_SIZE)],
+              ["page", String(page)],
+            ])}`,
+          }).pipe(
+            Effect.flatMap((listed) => {
+              const raw = listed.stdout.trim();
+              const own = decodeOwnAwardIdJson(raw, {
+                content: input.content,
+                viewer,
+              });
+              if (!Result.isSuccess(own)) {
+                return Effect.fail(
+                  new GitLabMergeRequestReadError({
+                    command: "glab",
+                    cwd: input.cwd,
+                    operation: "setReaction",
+                    cause: own.failure,
+                  }),
+                );
+              }
+              const repeated = !own.success.empty && seenBodies.has(raw);
+              if (!own.success.empty) seenBodies.add(raw);
+              return Effect.succeed({
+                page: { ...own.success, repeated },
+                nextCursor:
+                  own.success.id !== null || own.success.empty || repeated ? null : page + 1,
+              });
+            }),
+          ),
+        combine: (state, page) => ({
+          state: page.id ?? state,
+          stop: page.id !== null || page.empty || page.repeated,
+          ...(page.repeated ? { truncated: true } : {}),
+        }),
+      });
+      if (found.state !== null) {
+        yield* api({
+          cwd: input.cwd,
+          host: input.host,
+          path: `${subject}/${found.state}`,
+          method: "DELETE",
+        });
       }
     }),
 

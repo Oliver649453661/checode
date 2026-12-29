@@ -29,6 +29,10 @@
       "types": "./src/server/mergeMessage.ts",
       "import": "./src/server/mergeMessage.ts"
     },
+    "./server/pagination": {
+      "types": "./src/server/pagination.ts",
+      "import": "./src/server/pagination.ts"
+    },
     "./server/pullRequestUtils": {
       "types": "./src/server/pullRequestUtils.ts",
       "import": "./src/server/pullRequestUtils.ts"

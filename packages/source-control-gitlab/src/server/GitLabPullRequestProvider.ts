@@ -269,7 +269,7 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  // REST omits line counts; the CLI recovers optional stats failures per batch.
+  // REST omits line counts; reuse counts carried by the detail GraphQL query and fall back only when absent.
   const mergeRequestWithStats = (
     input: {
       readonly cwd: string;
@@ -279,19 +279,23 @@ export const make = Effect.gen(function* () {
     },
     detail = cli.getMergeRequestDetail(input),
   ) =>
-    Effect.all(
-      [
-        detail,
-        cli.listMergeRequestStats({ cwd: input.cwd, host: input.host, changeRequests: [input] }),
-      ],
-      {
-        concurrency: 2,
-      },
-    ).pipe(
-      Effect.map(([mergeRequest, [stat]]) =>
-        stat === undefined
-          ? mergeRequest
-          : { ...mergeRequest, additions: stat.additions, deletions: stat.deletions },
+    detail.pipe(
+      Effect.filterOrElse(
+        (mergeRequest) => mergeRequest.diffStatsLoaded === true,
+        (mergeRequest) =>
+          cli
+            .listMergeRequestStats({
+              cwd: input.cwd,
+              host: input.host,
+              changeRequests: [input],
+            })
+            .pipe(
+              Effect.map(([stat]) =>
+                stat === undefined
+                  ? mergeRequest
+                  : { ...mergeRequest, additions: stat.additions, deletions: stat.deletions },
+              ),
+            ),
       ),
     );
 

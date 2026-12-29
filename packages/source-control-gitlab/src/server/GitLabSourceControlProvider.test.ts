@@ -1,5 +1,6 @@
 import { SourceControlProviderKind } from "@cheche/contracts";
 import { normalizeGitRemoteUrl } from "@cheche/shared/git";
+import { SpawnExecutableResolution } from "@cheche/shared/shell";
 import { refineUnknownRemoteProvider } from "@cheche/source-control-core/server/discovery";
 import { processOutput } from "@cheche/source-control-testing/TestSourceControlHost";
 import { assert, it } from "@effect/vitest";
@@ -98,6 +99,7 @@ it.effect.each([
                 },
               },
             }).pipe(
+              Effect.provideService(SpawnExecutableResolution, (cmd) => `/usr/bin/${cmd}`),
               Effect.map(({ provider }) =>
                 provider ? { ...input.context, provider } : input.context,
               ),

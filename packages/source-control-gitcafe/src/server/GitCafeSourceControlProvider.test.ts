@@ -336,4 +336,109 @@ describe("GitCafeSourceControlProvider", () => {
       ),
     );
   });
+
+  it.effect(
+    "skips getPull when listing without a fork filter and enforces page cap and cycle guard",
+    () => {
+      const requestedPaths: Array<string> = [];
+      const row = (number: number) => ({
+        number,
+        title: `PR ${number}`,
+        state: "open",
+        draft: false,
+        sourceBranch: "feature",
+        targetBranch: "main",
+        headOid: "a".repeat(40),
+        updatedAt: "2026-09-12T12:00:00Z",
+      });
+      const context = {
+        provider: {
+          kind: SourceControlProviderKind.make("gitcafe"),
+          name: "GitCafe",
+          baseUrl: "https://git.cafe",
+        },
+        remoteName: "origin",
+        remoteUrl: "https://git.cafe/team/project.git",
+      };
+      const client = HttpClient.make((request) => {
+        const url = new URL(request.url);
+        requestedPaths.push(`${url.pathname}${url.search}`);
+        if (url.pathname.endsWith("/pulls/2")) {
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(
+                encodeJson({
+                  ...row(2),
+                  sourceRepo: { owner: "fork", name: "project" },
+                  closedAt: null,
+                  mergedAt: null,
+                }),
+              ),
+            ),
+          );
+        }
+        const after = url.searchParams.get("after");
+        if (after === "loop") {
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(encodeJson({ items: [row(1)], next: "loop" })),
+            ),
+          );
+        }
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(
+              encodeJson({
+                items: [row(2)],
+                next: url.searchParams.get("state") === "closed" ? "loop" : null,
+              }),
+            ),
+          ),
+        );
+      });
+      return Effect.gen(function* () {
+        const provider = yield* GitCafeSourceControlProvider.make;
+        // Without a fork filter, no per-PR GET /pulls/:number request is sent.
+        const plain = yield* provider.listChangeRequests({
+          cwd: "/repo",
+          context,
+          headSelector: "feature",
+          state: "open",
+        });
+        assert.deepStrictEqual(
+          plain.map((pr) => pr.number),
+          [2],
+        );
+        assert.isFalse(requestedPaths.some((p) => /\/pulls\/\d+$/.test(p)));
+
+        // With a fork filter, getPull resolves fork ownership.
+        const forked = yield* provider.listChangeRequests({
+          cwd: "/repo",
+          context,
+          headSelector: "fork:feature",
+          state: "open",
+        });
+        assert.deepStrictEqual(
+          forked.map((pr) => [pr.number, pr.headRepositoryOwnerLogin]),
+          [[2, "fork"]],
+        );
+        assert.isTrue(requestedPaths.some((p) => p.endsWith("/pulls/2")));
+
+        // Repeating `next` cursor ("loop") stops cleanly instead of looping forever.
+        requestedPaths.length = 0;
+        const cyclic = yield* provider.listChangeRequests({
+          cwd: "/repo",
+          context,
+          headSelector: "feature",
+          state: "closed",
+          limit: 10,
+        });
+        assert.strictEqual(cyclic.length, 2);
+        assert.strictEqual(requestedPaths.length, 2);
+      }).pipe(Effect.provide(layerFor(client)));
+    },
+  );
 });

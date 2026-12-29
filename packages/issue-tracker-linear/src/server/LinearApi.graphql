@@ -183,6 +183,16 @@ query CheIssue($id: String!, $comments: Int!) {
   }
 }
 
+query CheIssueScope($id: String!) {
+  issue(id: $id) {
+    id
+    identifier
+    team {
+      key
+    }
+  }
+}
+
 query CheComments($id: String!, $first: Int!, $after: String) {
   issue(id: $id) {
     comments(first: $first, after: $after, orderBy: createdAt) {

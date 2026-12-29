@@ -1,8 +1,11 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -19,6 +22,7 @@ import {
   parseTailscaleServeRoutesTo,
   parseTailscaleStatus,
   probeTailscaleHttpsEndpoint,
+  readTailscaleExitNode,
   readTailscaleStatus,
   TailscaleCommandExitError,
 } from "./tailscale.ts";
@@ -382,6 +386,153 @@ describe("tailscale", () => {
 
         yield* Scope.close(scope, Exit.void);
         assert.isNull(currentRoot);
+      }),
+  );
+
+  it.effect(
+    "manageTailscaleServe returns without repair loop or shutdown spawns when tailscale is missing",
+    () =>
+      Effect.gen(function* () {
+        let spawns = 0;
+        const missingLayer = Layer.mergeAll(
+          layerSpawner(
+            ChildProcessSpawner.make(() => {
+              spawns += 1;
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "NotFound",
+                  module: "ChildProcess",
+                  method: "spawn",
+                  description: "ENOENT",
+                }),
+              );
+            }),
+          ),
+          Layer.succeed(NetService.NetService, NetService.make()),
+        );
+        const scope = yield* Scope.make("sequential");
+        yield* manageTailscaleServe({ localPort: 3773, servePort: 8443 }).pipe(
+          Scope.provide(scope),
+          Effect.provide(missingLayer),
+        );
+        assert.strictEqual(spawns, 1);
+
+        // Advancing time triggers zero repair polls because the binary was absent at startup.
+        yield* TestClock.adjust(Duration.hours(1));
+        assert.strictEqual(spawns, 1);
+
+        // Closing the scope triggers zero teardown spawns.
+        yield* Scope.close(scope, Exit.void);
+        assert.strictEqual(spawns, 1);
+      }),
+  );
+
+  it.effect(
+    "manageTailscaleServe backs off steady-state checks (30s -> 1m -> 5m -> 15m) while keeping 30s for other",
+    () =>
+      Effect.gen(function* () {
+        let statusPolls = 0;
+        const layer = Layer.mergeAll(
+          layerMockSpawner((_command, args) => {
+            if (args[0] === "status") return { stdout: tailscaleStatusJson };
+            if (args[1] === "status") {
+              statusPolls += 1;
+              return { stdout: "{}" };
+            }
+            return { stdout: "" };
+          }),
+          Layer.succeed(NetService.NetService, NetService.make()),
+        );
+
+        const scope = yield* Scope.make("sequential");
+        yield* manageTailscaleServe({ localPort: 3773, servePort: 8443 }).pipe(
+          Scope.provide(scope),
+          Effect.provide(layer),
+        );
+        assert.strictEqual(statusPolls, 1);
+
+        // Backoff ladder: 30s (poll 2), +1m (poll 3), +5m (poll 4), +15m (poll 5) => 21m30s total.
+        yield* TestClock.adjust(Duration.seconds(30));
+        assert.strictEqual(statusPolls, 2);
+        yield* TestClock.adjust(Duration.seconds(30));
+        assert.strictEqual(statusPolls, 2);
+        yield* TestClock.adjust(Duration.seconds(30));
+        assert.strictEqual(statusPolls, 3);
+        yield* TestClock.adjust(Duration.minutes(5));
+        assert.strictEqual(statusPolls, 4);
+        yield* TestClock.adjust(Duration.minutes(14));
+        assert.strictEqual(statusPolls, 4);
+        yield* TestClock.adjust(Duration.minutes(1));
+        assert.strictEqual(statusPolls, 5);
+
+        yield* Scope.close(scope, Exit.void);
+      }),
+  );
+
+  it.effect(
+    "coalesces concurrent and short-TTL tailscale status --json reads across status and exit node",
+    () =>
+      Effect.gen(function* () {
+        const statusWithExit = JSON.stringify({
+          BackendState: "Running",
+          Self: {
+            DNSName: "desktop.tail.ts.net.",
+            TailscaleIPs: ["100.100.100.100"],
+            CapMap: { https: null },
+          },
+          ExitNodeStatus: { Online: true },
+          Peer: {
+            p1: { ExitNode: true, DNSName: "exit-box.tail.ts.net.", HostName: "exit-box" },
+          },
+        });
+        let spawns = 0;
+        let shouldFail = false;
+        const releaseFirst = yield* Deferred.make<void>();
+        const firstStarted = yield* Deferred.make<void>();
+        const layer = layerSpawner(
+          ChildProcessSpawner.make(() => {
+            spawns += 1;
+            const call = spawns;
+            if (shouldFail) {
+              return Effect.succeed(mockHandle({ code: 1, stderr: "not logged in" }));
+            }
+            if (call === 1) {
+              return Effect.gen(function* () {
+                yield* Deferred.succeed(firstStarted, undefined);
+                yield* Deferred.await(releaseFirst);
+                return mockHandle({ stdout: statusWithExit });
+              });
+            }
+            return Effect.succeed(mockHandle({ stdout: statusWithExit }));
+          }),
+        );
+
+        // Concurrent status + exit-node reads share one in-flight spawn.
+        const combined = yield* Effect.all([readTailscaleStatus, readTailscaleExitNode], {
+          concurrency: 2,
+        }).pipe(Effect.provide(layer), Effect.forkChild);
+        yield* Deferred.await(firstStarted);
+        yield* Deferred.succeed(releaseFirst, undefined);
+        const [status, exitNode] = yield* Fiber.join(combined);
+        assert.strictEqual(spawns, 1);
+        assert.strictEqual(status.magicDnsName, "desktop.tail.ts.net");
+        assert.deepStrictEqual(exitNode, { name: "exit-box", online: true });
+
+        // Within the 4s TTL, another read reuses the cached JSON with 0 extra spawns.
+        yield* TestClock.adjust(Duration.seconds(2));
+        yield* readTailscaleStatus.pipe(Effect.provide(layer));
+        assert.strictEqual(spawns, 1);
+
+        // After TTL expires, errors are NOT cached and the next call retries fresh.
+        yield* TestClock.adjust(Duration.seconds(3));
+        shouldFail = true;
+        const failed = yield* readTailscaleStatus.pipe(Effect.flip, Effect.provide(layer));
+        assert.instanceOf(failed, TailscaleCommandExitError);
+        assert.strictEqual(spawns, 2);
+
+        shouldFail = false;
+        yield* readTailscaleExitNode.pipe(Effect.provide(layer));
+        assert.strictEqual(spawns, 3);
       }),
   );
 });

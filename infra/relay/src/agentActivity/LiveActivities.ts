@@ -10,6 +10,7 @@ import {
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Function from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -156,11 +157,10 @@ export class LiveActivities extends Context.Service<
   }
 >()("checode-relay/agentActivity/LiveActivities") {}
 
-const decodeJsonString = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
-const encodeJsonValue = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const encodeJsonValueExit = Schema.encodeExit(Schema.fromJsonString(Schema.Unknown));
 
-const encodeRelayAgentActivityAggregateStateJson = Schema.encodeEffect(
-  Schema.fromJsonString(RelayAgentActivityAggregateStateSchema),
+const encodeRelayAgentActivityAggregateState = Schema.encodeEffect(
+  RelayAgentActivityAggregateStateSchema,
 );
 
 const targetColumns = {
@@ -192,18 +192,36 @@ const normalizeTargetRows = <
 >(
   rows: ReadonlyArray<Row>,
 ) =>
-  Effect.forEach(
-    rows,
-    (row) =>
-      Effect.all({
-        preferences_json: encodeJsonValue(row.preferences_json),
-        last_aggregate_json:
-          row.last_aggregate_json === null
-            ? Effect.succeed(null)
-            : encodeJsonValue(row.last_aggregate_json),
-      }).pipe(Effect.map((json) => ({ ...row, ...json }))),
-    { concurrency: "unbounded" },
-  );
+  Effect.suspend(() => {
+    const normalized: Array<
+      Omit<Row, "preferences_json" | "last_aggregate_json"> & {
+        readonly preferences_json: string;
+        readonly last_aggregate_json: string | null;
+      }
+    > = [];
+    for (const row of rows) {
+      let preferences_json: string;
+      if (typeof row.preferences_json === "string") {
+        preferences_json = row.preferences_json;
+      } else {
+        const encoded = encodeJsonValueExit(row.preferences_json);
+        if (Exit.isFailure(encoded)) return Effect.failCause(encoded.cause);
+        preferences_json = encoded.value;
+      }
+      let last_aggregate_json: string | null;
+      if (row.last_aggregate_json === null) {
+        last_aggregate_json = null;
+      } else if (typeof row.last_aggregate_json === "string") {
+        last_aggregate_json = row.last_aggregate_json;
+      } else {
+        const encoded = encodeJsonValueExit(row.last_aggregate_json);
+        if (Exit.isFailure(encoded)) return Effect.failCause(encoded.cause);
+        last_aggregate_json = encoded.value;
+      }
+      normalized.push({ ...row, preferences_json, last_aggregate_json });
+    }
+    return Effect.succeed(normalized);
+  });
 
 function groupDeliveryTargetsByUser(
   rows: ReadonlyArray<
@@ -393,9 +411,13 @@ const make = Effect.gen(function* () {
         const aggregateJson =
           input.aggregate === null
             ? null
-            : yield* encodeRelayAgentActivityAggregateStateJson(input.aggregate).pipe(
-                Effect.flatMap(decodeJsonString),
-                Effect.map(Function.cast<unknown, RelayAgentActivityAggregateState>),
+            : yield* encodeRelayAgentActivityAggregateState(input.aggregate).pipe(
+                Effect.map(
+                  Function.cast<
+                    typeof RelayAgentActivityAggregateStateSchema.Encoded,
+                    RelayAgentActivityAggregateState
+                  >,
+                ),
               );
 
         yield* db

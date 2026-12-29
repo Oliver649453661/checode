@@ -345,6 +345,26 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
      * The issue a write names, refused unless it sits in the bound team: an identifier from
      * another team, or one that moved away, still resolves in Linear.
      */
+    const verifyTeamScope = <
+      T extends { readonly identifier: string; readonly team: { readonly key: string } },
+    >(
+      operation: string,
+      scope: string,
+      issue: T | null,
+    ) => {
+      if (issue === null) return Effect.fail(notFound(operation));
+      const team = scope.trim().toUpperCase();
+      if (issue.team.key !== team) {
+        return Effect.fail(
+          failed(
+            operation,
+            `${issue.identifier} belongs to Linear team ${issue.team.key}, not ${team}.`,
+          ),
+        );
+      }
+      return Effect.succeed(issue);
+    };
+
     const requireTeamIssue = Effect.fn("LinearIssueTracker.requireTeamIssue")(function* (
       operation: string,
       input: { readonly scope: string; readonly key: string },
@@ -352,15 +372,16 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
       const identifier = yield* requireIdentifier(operation, input.key);
       // One comment, not none: Linear refuses a page of zero.
       const issue = yield* linear.getIssue(identifier, 1);
-      if (issue === null) return yield* notFound(operation);
-      const team = input.scope.trim().toUpperCase();
-      if (issue.team.key !== team) {
-        return yield* failed(
-          operation,
-          `${issue.identifier} belongs to Linear team ${issue.team.key}, not ${team}.`,
-        );
-      }
-      return issue;
+      return yield* verifyTeamScope(operation, input.scope, issue);
+    });
+
+    const requireTeamIssueScope = Effect.fn("LinearIssueTracker.requireTeamIssueScope")(function* (
+      operation: string,
+      input: { readonly scope: string; readonly key: string },
+    ) {
+      const identifier = yield* requireIdentifier(operation, input.key);
+      const issue = yield* linear.getIssueScope(identifier);
+      return yield* verifyTeamScope(operation, input.scope, issue);
     });
 
     const requireTeam = (operation: string, scope: string) =>
@@ -554,17 +575,23 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
       }),
 
       comment: Effect.fn("LinearIssueTracker.comment")(function* (input) {
-        const issue = yield* requireTeamIssue("comment", input);
+        const issue = yield* requireTeamIssueScope("comment", input);
         yield* linear.createComment({ issueId: issue.id, body: input.body });
       }),
 
       update: Effect.fn("LinearIssueTracker.update")(function* (input) {
-        const { identifier } = yield* requireTeamIssue("update", input);
-        const scope =
-          input.labels !== undefined || input.assignees !== undefined
-            ? yield* requireTeam("update", input.scope)
-            : null;
-        yield* linear.updateIssue(identifier, {
+        const identifier = yield* requireIdentifier("update", input.key);
+        const needsTeam = input.labels !== undefined || input.assignees !== undefined;
+        const [issue, scope] = yield* Effect.all(
+          [
+            linear
+              .getIssueScope(identifier)
+              .pipe(Effect.flatMap((found) => verifyTeamScope("update", input.scope, found))),
+            needsTeam ? requireTeam("update", input.scope) : Effect.succeed(null),
+          ],
+          { concurrency: 2 },
+        );
+        yield* linear.updateIssue(issue.identifier, {
           ...(input.title === undefined ? {} : { title: input.title }),
           ...(input.body === undefined ? {} : { description: input.body }),
           ...(scope === null || input.labels === undefined
@@ -577,16 +604,15 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, LinearApi.Lin
       }),
 
       setState: Effect.fn("LinearIssueTracker.setState")(function* (input) {
-        const { identifier } = yield* requireTeamIssue("setState", input);
-        const scope = yield* requireTeam("setState", input.scope);
-        const wanted = scope.team.states.nodes.find((state) => state.name === input.state);
+        const issue = yield* requireTeamIssue("setState", input);
+        const wanted = issue.team.states.nodes.find((state) => state.name === input.state);
         if (wanted === undefined)
           return yield* failed("setState", `This team's workflow has no "${input.state}" state.`);
-        yield* linear.updateIssue(identifier, { stateId: wanted.id });
+        yield* linear.updateIssue(issue.identifier, { stateId: wanted.id });
       }),
 
       setReaction: Effect.fn("LinearIssueTracker.setReaction")(function* (input) {
-        const issue = yield* requireTeamIssue("setReaction", input);
+        const issue = yield* requireTeamIssueScope("setReaction", input);
         const emoji = EMOJI_BY_CONTENT[input.content];
         const target =
           input.subjectId === undefined ? { issueId: issue.id } : { commentId: input.subjectId };

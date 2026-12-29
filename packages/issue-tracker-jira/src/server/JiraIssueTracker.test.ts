@@ -445,4 +445,51 @@ describe("JiraIssueTracker", () => {
         });
       }),
   );
+
+  it.effect(
+    "resolves assignees via filtered assignable/search in a single call for queries and account IDs",
+    () =>
+      Effect.gen(function* () {
+        const accountUser = user("557058:1234-abcd", "Alice");
+        const { tracker, requests } = fakeJira({
+          "GET /rest/api/3/issue/createmeta/ENG/issuetypes": () => ({
+            issueTypes: [{ id: "3", name: "Task" }],
+          }),
+          "GET /rest/api/3/user/assignable/search": ({ query }) =>
+            query.get("accountId") === "557058:1234-abcd"
+              ? [accountUser]
+              : query.get("query") === "theo@acme.test"
+                ? [THEO]
+                : [],
+          "POST /rest/api/3/issue": () => ({ id: "1", key: "ENG-10" }),
+          "PUT /rest/api/3/issue/ENG-10": () => undefined,
+        });
+        const api = yield* tracker;
+        yield* api.create({
+          ...target,
+          title: "Query assignee",
+          body: "",
+          labels: [],
+          assignees: ["theo@acme.test"],
+        });
+        const queryCalls = requests.filter(
+          (req) => req.path === "/rest/api/3/user/assignable/search",
+        );
+        expect(queryCalls).toHaveLength(1);
+        expect(queryCalls[0]?.query.get("query")).toBe("theo@acme.test");
+
+        requests.length = 0;
+        yield* api.update({
+          ...target,
+          key: "ENG-10",
+          assignees: ["557058:1234-abcd"],
+        });
+        const idCalls = requests.filter((req) => req.path === "/rest/api/3/user/assignable/search");
+        expect(idCalls).toHaveLength(1);
+        expect(idCalls[0]?.query.get("accountId")).toBe("557058:1234-abcd");
+        expect(requests.at(-1)?.body).toEqual({
+          fields: { assignee: { accountId: "557058:1234-abcd" } },
+        });
+      }),
+  );
 });

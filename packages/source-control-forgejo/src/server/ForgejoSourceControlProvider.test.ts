@@ -653,6 +653,90 @@ it.effect("finds a merged Forgejo pull request whose head branch was deleted", (
   ),
 );
 
+it.effect("caps unfiltered and filtered PR scans at 20 pages and stops on repeated pages", () => {
+  const repo = { full_name: "maria/project", owner: { login: "maria" } };
+  const makePull = (number: number, head: string) => ({
+    number,
+    title: `PR ${number}`,
+    html_url: `https://forgejo.test/maria/project/pulls/${number}`,
+    state: "open",
+    merged: false,
+    updated_at: "2026-10-12T00:00:00Z",
+    base: { ref: "main", label: "main", sha: "b", repo },
+    head: { ref: head, label: head, sha: "h", repo },
+  });
+  const makeLayer = (api: ForgejoCli.ForgejoCli["Service"]["api"]) =>
+    Layer.mergeAll(
+      Layer.succeed(FileSystem.FileSystem, FileSystem.makeNoop({})),
+      TestSourceControlHost.layer({ process: {} }),
+      Layer.mock(ForgejoCli.ForgejoCli)({
+        resolveRepository: () =>
+          Effect.succeed({
+            login: "work",
+            repository: "maria/project",
+            baseUrl: "https://forgejo.test",
+          }),
+        api,
+      }),
+    );
+
+  return Effect.gen(function* () {
+    // 1. Unfiltered scan stops at MAX_PULL_SCAN_PAGES (20) even when the server never runs dry.
+    let unfilteredPages = 0;
+    const cappedProvider = yield* ForgejoSourceControlProvider.make.pipe(
+      Effect.provide(
+        makeLayer((input) => {
+          const single = /\/pulls\/(\d+)$/.exec(input.path)?.[1];
+          if (single !== undefined) {
+            return encodeJsonEffect(makePull(Number(single), "other")).pipe(
+              Effect.orDie,
+              Effect.map(processOutput),
+            );
+          }
+          unfilteredPages++;
+          const page = Number(new URLSearchParams(input.path.split("?")[1]).get("page"));
+          return encodeJsonEffect([makePull(page * 100, "other")]).pipe(
+            Effect.orDie,
+            Effect.map(processOutput),
+          );
+        }),
+      ),
+    );
+    assert.deepStrictEqual(
+      yield* cappedProvider.listChangeRequests({
+        cwd: "/repo",
+        headSelector: "feature",
+        state: "all",
+      }),
+      [],
+    );
+    // Page 1 is reused as firstPage when switching from filtered -> unfiltered scan, so total is 20.
+    assert.strictEqual(unfilteredPages, 20);
+
+    // 2. Repeated page cycle guard stops immediately on page 2 for both filtered and unfiltered.
+    let filteredRequests = 0;
+    const cyclicFiltered = yield* ForgejoSourceControlProvider.make.pipe(
+      Effect.provide(
+        makeLayer(() => {
+          filteredRequests++;
+          return encodeJsonEffect([makePull(42, "feature")]).pipe(
+            Effect.orDie,
+            Effect.map(processOutput),
+          );
+        }),
+      ),
+    );
+    const matches = yield* cyclicFiltered.listChangeRequests({
+      cwd: "/repo",
+      headSelector: "feature",
+      state: "open",
+      limit: 5,
+    });
+    assert.strictEqual(filteredRequests, 2);
+    assert.strictEqual(matches.length, 1);
+  });
+});
+
 it.effect(
   "loads Forgejo reactions on comments, reviews and inline threads and resolves review mutations",
   () => {
@@ -788,7 +872,7 @@ it.effect(
         500,
       );
       assert.strictEqual(bounded.commentsTruncated, true);
-      assert.strictEqual(reactionReads, 502);
+      assert.strictEqual(reactionReads, 50);
     }).pipe(
       Effect.provide(
         Layer.mock(ForgejoCli.ForgejoCli)({

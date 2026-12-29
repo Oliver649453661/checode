@@ -1222,6 +1222,115 @@ server.listen(Number(flag("--port") ?? 0), host, () => {
       assert.isTrue(yield* isRunning(holder.pid), `disconnecting signalled ${kind}`);
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
+
+  it.effect(
+    "skips remote log-tail SSH spawn on tunnel command exit errors, writes pairing runner atomically, and bounds finalizer stop timeout to 5s",
+    () =>
+      Effect.gen(function* () {
+        const sshTarget = { alias: "devbox", hostname: "devbox", username: "julius", port: 22 };
+        const mgrLayer = (spawner: ChildProcessSpawner.ChildProcessSpawner["Service"]) =>
+          Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Layer.succeed(HttpClient.HttpClient, testHttpClient),
+            Layer.succeed(NetService.NetService, testNetService),
+            SshAuth.SshPasswordPrompt.disabledLayer,
+            SshTunnel.SshEnvironmentManager.layer({ resolveCliRunner: Effect.succeed(ARCHIVE) }),
+          );
+
+        // 1. Tunnel exit with SshCommandError must NOT spawn a follow-up `sh -s` log-tail SSH call.
+        const tunnelFailCommands: Array<ReadonlyArray<string>> = [];
+        const authFailSpawner = ChildProcessSpawner.make((c) => {
+          const args = commandArgs(c);
+          tunnelFailCommands.push(args);
+          if (args.includes("-G")) return Effect.succeed(makeSuccessfulProcess(""));
+          if (args.includes("-N")) {
+            return Effect.succeed({
+              ...makeSuccessfulProcess(""),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(255)),
+              stderr: Stream.make(
+                new TextEncoder().encode(
+                  "julius@devbox: Permission denied (publickey,password).\n",
+                ),
+              ),
+            });
+          }
+          return Effect.succeed(makeSuccessfulProcess('{"remotePort":3773}\n'));
+        });
+        const failRes = yield* Effect.result(
+          Effect.flatMap(SshTunnel.SshEnvironmentManager, (m) => m.ensureEnvironment(sshTarget)),
+        ).pipe(Effect.provide(mgrLayer(authFailSpawner)), Effect.scoped);
+        assert.isTrue(Result.isFailure(failRes));
+        // Only -G, launch (-c), and -N tunnel should run — zero `sh -s` log-tail calls.
+        assert.isFalse(
+          tunnelFailCommands.some((args) => args.includes("sh") && args.includes("-s")),
+        );
+
+        // 2. REMOTE_PAIRING_SCRIPT writes runner via temp file + atomic mv instead of truncating RUNNER_FILE.
+        const pairingScripts: Array<string> = [];
+        const pairingSpawner = ChildProcessSpawner.make((c) => {
+          const args = commandArgs(c);
+          if (args.includes("-G")) return Effect.succeed(makeSuccessfulProcess(""));
+          if (args.includes("-N")) return Effect.succeed(makeRunningProcess(() => undefined));
+          const stdinOpt = c._tag === "StandardCommand" ? c.options.stdin : undefined;
+          const readStdin =
+            stdinOpt !== undefined &&
+            typeof stdinOpt === "object" &&
+            "stream" in stdinOpt &&
+            Stream.isStream(stdinOpt.stream)
+              ? stdinOpt.stream.pipe(
+                  Stream.decodeText(),
+                  Stream.runFold(
+                    () => "",
+                    (acc, chunk) => acc + chunk,
+                  ),
+                  Effect.orElseSucceed(() => ""),
+                )
+              : Effect.succeed("");
+          return readStdin.pipe(
+            Effect.map((script) => {
+              if (script.includes("auth pairing create")) {
+                pairingScripts.push(script);
+                return makeSuccessfulProcess('{"credential":"tok-1"}\n');
+              }
+              return makeSuccessfulProcess('{"remotePort":3773}\n');
+            }),
+          );
+        });
+        yield* Effect.gen(function* () {
+          const m = yield* SshTunnel.SshEnvironmentManager;
+          yield* m.ensureEnvironment(sshTarget, { issuePairingToken: true });
+        }).pipe(Effect.provide(mgrLayer(pairingSpawner)), Effect.scoped);
+        assert.strictEqual(pairingScripts.length, 1);
+        assert.notInclude(pairingScripts[0]!, 'cat >"$RUNNER_FILE"');
+        assert.include(pairingScripts[0]!, 'RUNNER_TMP="$STATE_DIR/run-che.pairing.$$"');
+        assert.include(pairingScripts[0]!, 'mv -f "$RUNNER_TMP" "$RUNNER_FILE"');
+
+        // 3. entryScope finalizer stopRemoteServer times out at 5s instead of hanging 60s.
+        const stopStarted = yield* Deferred.make<void>();
+        const hangStopSpawner = ChildProcessSpawner.make((c) => {
+          const args = commandArgs(c);
+          if (args.includes("-G")) return Effect.succeed(makeSuccessfulProcess(""));
+          if (args.includes("-N")) return Effect.succeed(makeRunningProcess(() => undefined));
+          if (args.includes("sh") && args.includes("-s")) {
+            return Deferred.succeed(stopStarted, undefined).pipe(
+              Effect.as(makeRunningProcess(() => undefined)),
+            );
+          }
+          return Effect.succeed(makeSuccessfulProcess('{"remotePort":3773}\n'));
+        });
+        const closeFiber = yield* Effect.gen(function* () {
+          const m = yield* SshTunnel.SshEnvironmentManager;
+          yield* m.ensureEnvironment(sshTarget);
+          yield* m.closeAllTunnels;
+        }).pipe(Effect.provide(mgrLayer(hangStopSpawner)), Effect.scoped, Effect.forkChild);
+        yield* Deferred.await(stopStarted);
+        // 5s stop timeout + 1s forceKillAfter => completes well below 10s (vs old 60s default).
+        yield* TestClock.adjust(Duration.seconds(7));
+        yield* Fiber.join(closeFiber);
+      }),
+  );
 });
 
 // On macOS, Node can bind 127.0.0.1:<port> while another process (such as the

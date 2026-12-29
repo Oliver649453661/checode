@@ -26,6 +26,10 @@ import type {
 
 import * as BitbucketApi from "./BitbucketApi.ts";
 import { parseDiffFileRevisions } from "@cheche/source-control-core/server/diffFileRevisions";
+import {
+  collectBoundedPages,
+  foldBoundedPages,
+} from "@cheche/source-control-core/server/pagination";
 import { sortChecks } from "@cheche/source-control-core/server/pullRequestChecks";
 import {
   buildReviewThreads,
@@ -124,6 +128,8 @@ const MAX_PAGE_SIZE = 50;
 const MAX_LIST_PAGES = 10;
 const CONVERSATION_PAGE_SIZE = 50;
 const CONVERSATION_PAGES = 10;
+const MAX_ITEM_PAGES = 20;
+const MAX_DIFFSTAT_PAGES = 20;
 const DIFF_MAX_BYTES = 8 * 1024 * 1024;
 /** Must expire before the caller's version cache so refreshes reach Bitbucket. */
 const REVISION_PATCH_TTL = Duration.seconds(5);
@@ -387,35 +393,6 @@ export const make = Effect.gen(function* () {
       : Effect.fail(segments.failure);
   };
 
-  const listPage = (input: {
-    readonly url: string;
-    readonly limit: number;
-    readonly page: number;
-    readonly collected: ReadonlyArray<BitbucketPullRequest>;
-  }): Effect.Effect<BitbucketPullRequestBatch, BitbucketPullRequestApiError> =>
-    bitbucket.request({ method: "GET", url: input.url }).pipe(
-      Effect.flatMap((response) => {
-        const decoded = decodePullRequestPageJson(response.body);
-        if (!Result.isSuccess(decoded)) {
-          return Effect.fail(
-            new BitbucketPullRequestReadError({
-              operation: "listPullRequests",
-              cause: decoded.failure,
-            }),
-          );
-        }
-        const collected = [...input.collected, ...decoded.success.items];
-        const next = decoded.success.next;
-        if (next === null || collected.length >= input.limit || input.page >= MAX_LIST_PAGES) {
-          return Effect.succeed({
-            items: collected.slice(0, input.limit),
-            truncated: next !== null || collected.length > input.limit,
-          });
-        }
-        return listPage({ ...input, url: next, page: input.page + 1, collected });
-      }),
-    );
-
   const readPage = <A>(input: {
     readonly operation: string;
     readonly url: string;
@@ -435,12 +412,33 @@ export const make = Effect.gen(function* () {
       }),
     );
 
+  // Normalize relative initial paths and full `next` URLs to the same cursor key so page-1 loops stop at once.
+  const pageCursorKey = (url: string) => {
+    const parsed = URL.parse(url, "https://api.bitbucket.org/2.0");
+    if (parsed === null) return url;
+    return `${parsed.pathname.replace(/^\/2\.0(?=\/)/u, "")}${parsed.search}`;
+  };
+
+  const listPage = (input: {
+    readonly url: string;
+    readonly limit: number;
+  }): Effect.Effect<BitbucketPullRequestBatch, BitbucketPullRequestApiError> =>
+    collectBoundedPages({
+      initialCursor: input.url,
+      maxPages: MAX_LIST_PAGES,
+      cursorKey: pageCursorKey,
+      limit: input.limit,
+      readPage: (url) =>
+        readPage({
+          operation: "listPullRequests",
+          url,
+          decode: decodePullRequestPageJson,
+        }).pipe(Effect.map((page) => ({ items: page.items, nextCursor: page.next }))),
+    }).pipe(Effect.map(({ items, truncated }) => ({ items, truncated })));
+
   /** Replies and parents can span pages; assemble threads after pagination. */
   const commentsPage = (input: {
     readonly url: string;
-    readonly page: number;
-    readonly comments: ReadonlyArray<PullRequestComment>;
-    readonly entries: ReadonlyArray<BitbucketRawComment>;
   }): Effect.Effect<
     {
       readonly comments: ReadonlyArray<PullRequestComment>;
@@ -449,19 +447,29 @@ export const make = Effect.gen(function* () {
     },
     BitbucketPullRequestApiError
   > =>
-    readPage({ operation: "listComments", url: input.url, decode: decodeCommentsJson }).pipe(
-      Effect.flatMap((page) => {
-        const comments = [...input.comments, ...page.comments];
-        const entries = [...input.entries, ...page.entries];
-        if (page.next !== null && input.page < CONVERSATION_PAGES) {
-          return commentsPage({ url: page.next, page: input.page + 1, comments, entries });
-        }
-        return Effect.succeed({
-          comments,
-          threads: buildReviewThreads(entries),
-          truncated: page.next !== null,
-        });
-      }),
+    foldBoundedPages({
+      initialCursor: input.url,
+      initialState: {
+        comments: [] as Array<PullRequestComment>,
+        entries: [] as Array<BitbucketRawComment>,
+      },
+      maxPages: CONVERSATION_PAGES,
+      cursorKey: pageCursorKey,
+      readPage: (url) =>
+        readPage({ operation: "listComments", url, decode: decodeCommentsJson }).pipe(
+          Effect.map((page) => ({ page, nextCursor: page.next })),
+        ),
+      combine: (state, page) => {
+        for (const comment of page.comments) state.comments.push(comment);
+        for (const entry of page.entries) state.entries.push(entry);
+        return { state };
+      },
+    }).pipe(
+      Effect.map(({ state, truncated }) => ({
+        comments: state.comments,
+        threads: buildReviewThreads(state.entries),
+        truncated,
+      })),
     );
 
   const itemPages = <A>(input: {
@@ -470,37 +478,40 @@ export const make = Effect.gen(function* () {
     readonly decode: (
       body: string,
     ) => Result.Result<{ readonly items: ReadonlyArray<A>; readonly next: string | null }, unknown>;
-    readonly items: ReadonlyArray<A>;
     /** Each commit page is oldest-first. */
     readonly prepend: boolean;
   }): Effect.Effect<ReadonlyArray<A>, BitbucketPullRequestApiError> =>
-    readPage({ operation: input.operation, url: input.url, decode: input.decode }).pipe(
-      Effect.flatMap((page) => {
-        const items = input.prepend
-          ? [...page.items, ...input.items]
-          : [...input.items, ...page.items];
-        return page.next === null
-          ? Effect.succeed(items)
-          : itemPages({ ...input, url: page.next, items });
-      }),
-    );
+    collectBoundedPages({
+      initialCursor: input.url,
+      maxPages: MAX_ITEM_PAGES,
+      cursorKey: pageCursorKey,
+      prepend: input.prepend,
+      readPage: (url) =>
+        readPage({ operation: input.operation, url, decode: input.decode }).pipe(
+          Effect.map((page) => ({ items: page.items, nextCursor: page.next })),
+        ),
+    }).pipe(Effect.map(({ items }) => items));
 
   const diffStatPages = (input: {
     readonly url: string;
-    readonly totals: BitbucketDiffStat;
   }): Effect.Effect<BitbucketDiffStat, BitbucketPullRequestApiError> =>
-    readPage({ operation: "getDiffStat", url: input.url, decode: decodeDiffstatJson }).pipe(
-      Effect.flatMap((page) => {
-        const totals = {
-          additions: input.totals.additions + page.additions,
-          deletions: input.totals.deletions + page.deletions,
-          changedFiles: input.totals.changedFiles + page.changedFiles,
-        };
-        return page.next === null
-          ? Effect.succeed(totals)
-          : diffStatPages({ url: page.next, totals });
+    foldBoundedPages({
+      initialCursor: input.url,
+      initialState: { additions: 0, deletions: 0, changedFiles: 0 },
+      maxPages: MAX_DIFFSTAT_PAGES,
+      cursorKey: pageCursorKey,
+      readPage: (url) =>
+        readPage({ operation: "getDiffStat", url, decode: decodeDiffstatJson }).pipe(
+          Effect.map((page) => ({ page, nextCursor: page.next })),
+        ),
+      combine: (totals, page) => ({
+        state: {
+          additions: totals.additions + page.additions,
+          deletions: totals.deletions + page.deletions,
+          changedFiles: totals.changedFiles + page.changedFiles,
+        },
       }),
-    );
+    }).pipe(Effect.map(({ state }) => state));
 
   const pullRequestDiff = (input: {
     readonly repository: string;
@@ -569,7 +580,6 @@ export const make = Effect.gen(function* () {
       operation: "listReviewerCandidates",
       url: membersUrl(workspace),
       decode: decodeWorkspaceMembersJson,
-      items: [],
       prepend: false,
     });
 
@@ -606,8 +616,6 @@ export const make = Effect.gen(function* () {
             predicates.length === 0 ? "" : `&q=${encodeURIComponent(predicates.join(" AND "))}`
           }`,
           limit: input.limit,
-          page: 1,
-          collected: [],
         });
       });
     }),
@@ -664,7 +672,6 @@ export const make = Effect.gen(function* () {
       return withRepository(input.repository, (path) =>
         diffStatPages({
           url: `${path}/pullrequests/${input.number}/diffstat?pagelen=${MAX_PAGE_SIZE}`,
-          totals: { additions: 0, deletions: 0, changedFiles: 0 },
         }),
       );
     }),
@@ -683,9 +690,6 @@ export const make = Effect.gen(function* () {
       return withRepository(input.repository, (path) =>
         commentsPage({
           url: `${path}/pullrequests/${input.number}/comments?pagelen=${CONVERSATION_PAGE_SIZE}`,
-          page: 1,
-          comments: [],
-          entries: [],
         }),
       );
     }),
@@ -696,7 +700,6 @@ export const make = Effect.gen(function* () {
           operation: "listCommits",
           url: `${path}/pullrequests/${input.number}/commits?pagelen=${CONVERSATION_PAGE_SIZE}`,
           decode: decodeCommitsJson,
-          items: [],
           prepend: true,
         }),
       );
@@ -708,7 +711,6 @@ export const make = Effect.gen(function* () {
           operation: "listChecks",
           url: `${path}/pullrequests/${input.number}/statuses?pagelen=${CONVERSATION_PAGE_SIZE}`,
           decode: decodeStatusesJson,
-          items: [],
           prepend: false,
         }).pipe(Effect.map(sortChecks)),
       );
