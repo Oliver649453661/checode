@@ -1,6 +1,12 @@
 // Scan skills without opening an ACP session and starting its MCP servers.
 
 import type { ServerProviderSkill } from "@cheche/contracts";
+import {
+  isSymlinkLoopError,
+  isWithinSkillDirectory,
+  normalizeSkillPathForComparison,
+  readSkillFrontmatterText,
+} from "@cheche/provider-core/server/skillScanner";
 import * as ByteSize from "effect/ByteSize";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -51,13 +57,6 @@ class CursorSkillsProbeError extends Schema.TaggedError<CursorSkillsProbeError>(
   }
 }
 
-const isSymlinkLoop = ({ reason }: PlatformError.PlatformError) =>
-  reason._tag === "BadResource" &&
-  typeof reason.cause === "object" &&
-  reason.cause !== null &&
-  "code" in reason.cause &&
-  reason.cause.code === "ELOOP";
-
 const orUndefined = <A, R>(
   effect: Effect.Effect<A, PlatformError.PlatformError, R>,
   budget?: CursorSkillScanBudget,
@@ -67,7 +66,7 @@ const orUndefined = <A, R>(
     Effect.catchTags({
       PlatformError: (error) => {
         // A symlink loop (ELOOP, mapped to BadResource) resolves nowhere, like a dangling link.
-        const unresolved = error.reason._tag === "NotFound" || isSymlinkLoop(error);
+        const unresolved = error.reason._tag === "NotFound" || isSymlinkLoopError(error);
         if (!unresolved && budget) budget.incomplete = true;
         return Effect.void.pipe(Effect.as(undefined));
       },
@@ -139,13 +138,15 @@ const discoverSkillsInRoot = Effect.fn("discoverCursorSkillsInRoot")(function* (
 }): Effect.fn.Return<ReadonlyArray<ServerProviderSkill>, never, FileSystem.FileSystem | Path.Path> {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const isWindows = (yield* HostProcess.Platform) === "win32";
   const skills: ServerProviderSkill[] = [];
   if (input.budget.exhausted) return skills;
   const rootDirectory = yield* orUndefined(fileSystem.realPath(input.directory), input.budget);
   if (!rootDirectory) return skills;
   // Symlinked roots may share a tree; do not charge its scan budget twice.
-  if (input.scannedRoots.has(rootDirectory)) return skills;
-  input.scannedRoots.add(rootDirectory);
+  const scanKey = normalizeSkillPathForComparison(rootDirectory, path.sep, isWindows);
+  if (input.scannedRoots.has(scanKey)) return skills;
+  input.scannedRoots.add(scanKey);
   const visitedDirectories = new Set<string>();
 
   const visit = Effect.fn("visitCursorSkillDirectory", { attributes: routineSpan })(function* (
@@ -157,14 +158,19 @@ const discoverSkillsInRoot = Effect.fn("discoverCursorSkillsInRoot")(function* (
     if (!resolvedDirectory) {
       return;
     }
-    if (visitedDirectories.has(resolvedDirectory)) {
+    const visitKey = normalizeSkillPathForComparison(resolvedDirectory, path.sep, isWindows);
+    if (visitedDirectories.has(visitKey)) {
       return;
     }
-    visitedDirectories.add(resolvedDirectory);
+    visitedDirectories.add(visitKey);
     // Outside-root symlinks expose only their own SKILL.md; never traverse the target tree.
-    const insideRoot =
-      resolvedDirectory === rootDirectory ||
-      resolvedDirectory.startsWith(`${rootDirectory}${path.sep}`);
+    const insideRoot = isWithinSkillDirectory(
+      resolvedDirectory,
+      rootDirectory,
+      path.sep,
+      isWindows,
+      true,
+    );
 
     if (input.budget.remainingStats === 0) {
       input.budget.exhausted = true;
@@ -175,11 +181,24 @@ const discoverSkillsInRoot = Effect.fn("discoverCursorSkillsInRoot")(function* (
     const skillInfo = yield* orUndefined(fileSystem.stat(skillPath), input.budget);
     if (skillInfo?.type === "File") {
       let frontmatter: CursorSkillFrontmatter | undefined = { cliVisible: true };
-      if (skillInfo.size <= MAX_SKILL_BYTES && skillInfo.size <= input.budget.remainingBytes) {
-        const contents = yield* orUndefined(fileSystem.readFileString(skillPath));
-        if (contents !== undefined) {
-          input.budget.remainingBytes -= skillInfo.size;
-          frontmatter = parseSkillFrontmatter(contents);
+      const byteLimit = Math.min(Number(MAX_SKILL_BYTES), Number(input.budget.remainingBytes));
+      if (byteLimit > 0) {
+        const readResult = yield* orUndefined(
+          readSkillFrontmatterText({
+            filePath: skillPath,
+            maxBytes: byteLimit,
+            mode: "leading-fence",
+          }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem)),
+        );
+        if (readResult !== undefined) {
+          const charged = BigInt(readResult.bytesRead);
+          input.budget.remainingBytes =
+            charged >= input.budget.remainingBytes ? 0n : input.budget.remainingBytes - charged;
+          if (!readResult.exceededLimit) {
+            frontmatter = readResult.hasFrontmatter
+              ? parseSkillFrontmatter(readResult.text)
+              : { cliVisible: true };
+          }
         }
       }
       const name = path.basename(directory).trim();

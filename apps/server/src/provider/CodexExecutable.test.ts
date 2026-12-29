@@ -534,4 +534,74 @@ describe("CodexExecutable", () => {
       expect(yield* discover).toMatchObject({ executablePath, version: "0.171.0" });
     }),
   );
+
+  it.effect(
+    "probes multiple candidates in a tier concurrently up to 4 and picks highest version",
+    () =>
+      Effect.gen(function* () {
+        const binRoot = "C:\\Users\\tester\\AppData\\Local\\OpenAI\\Codex\\bin";
+        const entries = ["a", "b", "c", "d", "e", "f"];
+        const files: Record<string, string> = {};
+        for (const entry of entries) {
+          files[`${binRoot}\\${entry}\\codex.exe`] = `native-${entry}`;
+        }
+        let active = 0;
+        let peak = 0;
+        const versionByDir: Record<string, string> = {
+          a: "codex-cli 0.168.0",
+          b: "codex-cli 0.170.0",
+          c: "codex-cli 0.171.0",
+          d: "codex-cli 0.169.0",
+          e: "codex-cli 0.172.0",
+          f: "codex-cli 0.167.0",
+        };
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command)) return Effect.die("expected standard");
+          const isVersion = command.args[0] === "--version";
+          const match = /\\bin\\([a-f])\\codex\.exe$/i.exec(command.command);
+          const dirKey = match?.[1] ?? "a";
+          return Effect.gen(function* () {
+            active += 1;
+            peak = Math.max(peak, active);
+            yield* Effect.yieldNow;
+            active -= 1;
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(100),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: Stream.encodeText(Stream.make(isVersion ? `${versionByDir[dirKey]}\n` : "")),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            });
+          });
+        });
+        const fs = makeWindowsVirtualFs({
+          files,
+          directories: { [binRoot]: entries },
+        });
+        const discovered = yield* resolveLocalCodexExecutable({
+          platform: "win32",
+          environment: { PATH: "", USERPROFILE: "C:\\Users\\tester" },
+          cache: new Map(),
+          compatibility: bundledCompatibility,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, NodePath.win32 as unknown as Path.Path),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(WindowsAppxInstallLocations, () => Effect.succeed([])),
+        );
+        expect(discovered).toMatchObject({
+          executablePath: `${binRoot}\\e\\codex.exe`,
+          version: "0.172.0",
+        });
+        expect(peak).toBeGreaterThan(1);
+        expect(peak).toBeLessThanOrEqual(4);
+      }),
+  );
 });

@@ -2,6 +2,12 @@
 import * as NodePath from "node:path";
 
 import type { ServerProviderCompatibilityAdvisory } from "@cheche/contracts";
+import {
+  isLauncherExecutable,
+  localBinaryFingerprint,
+  readPersistedLocalBinaryProbe,
+  writePersistedLocalBinaryProbe,
+} from "@cheche/provider-core/server/localBinaryProbe";
 import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { compareSemverVersions } from "@cheche/shared/semver";
@@ -25,12 +31,6 @@ const WINDOWS_CODEX_MSIX_PACKAGE = /^OpenAI\.Codex_(\d+(?:\.\d+)*)_/iu;
 const WINDOWS_CODEX_APPX_NAME = "OpenAI.Codex";
 const WINDOWS_APPX_CACHE_TTL_MS = 60_000;
 
-const Version = Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/u));
-const LocalProbeRecord = Schema.fromJsonString(
-  Schema.Struct({ executablePath: Schema.String, fingerprint: Schema.String, version: Version }),
-);
-const decodeLocalProbeRecord = Schema.decodeEffect(LocalProbeRecord);
-const encodeLocalProbeRecord = Schema.encodeEffect(LocalProbeRecord);
 const decodeNpmCodexPackage = Schema.decodeEffect(
   Schema.fromJsonString(
     Schema.Struct({ name: Schema.Literal("@openai/codex"), version: Schema.String }),
@@ -90,6 +90,7 @@ const queryWindowsAppxInstallLocations: WindowsAppxInstallLocationsLookup = (
         env: environment,
         extendEnv: true,
         shell: false,
+        forceKillAfter: "2 seconds",
       }),
     );
     const [stdout, , exitCode] = yield* Effect.all(
@@ -212,38 +213,12 @@ const detectLocalCodexKind = Effect.fn("CodexExecutable.detectLocalKind")(
   function* (realExecutablePath: string, platform: NodeJS.Platform) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const baseName =
-      platform === "win32"
-        ? NodePath.win32.basename(realExecutablePath)
-        : path.basename(realExecutablePath);
-    if (/^(?:volta-shim|mise|aqua-proxy)(?:\.exe)?$/iu.test(baseName)) {
+    if (yield* isLauncherExecutable({ realExecutablePath, platform, fs, path })) {
       return "launcher" as const;
     }
     if (platform === "win32") {
-      if (NodePath.win32.extname(realExecutablePath).toLowerCase() !== ".exe") {
-        return "launcher" as const;
-      }
-      for (const extension of [".bunx", ".shim"]) {
-        const marker = yield* fs
-          .stat(realExecutablePath.slice(0, -4) + extension)
-          .pipe(Effect.option);
-        if (
-          Option.isSome(marker) &&
-          marker.value.type === "File" &&
-          Number(marker.value.size) > 0
-        ) {
-          return "launcher" as const;
-        }
-      }
       const info = yield* fs.stat(realExecutablePath);
       return info.type === "File" && Number(info.size) > 0 ? ("native" as const) : null;
-    }
-    const header = yield* fs.open(realExecutablePath, { flag: "r" }).pipe(
-      Effect.flatMap((file) => file.readAlloc(2)),
-      Effect.orElseSucceed(() => Option.none()),
-    );
-    if (Option.isSome(header) && header.value[0] === 0x23 && header.value[1] === 0x21) {
-      return "launcher" as const;
     }
     const info = yield* fs.stat(
       path.join(path.dirname(realExecutablePath), "codex-code-mode-host"),
@@ -301,6 +276,7 @@ const runCodexProbeCommand = Effect.fn("CodexExecutable.runProbeCommand")(functi
       env: environment,
       extendEnv: true,
       shell: resolved.shell,
+      forceKillAfter: "1 second",
     }),
   );
   const [output, , exitCode] = yield* Effect.all(
@@ -356,10 +332,7 @@ export const resolveLocalCodexExecutable = Effect.fn("CodexExecutable.resolveLoc
     const persistedRecord =
       options.localProbePath === undefined
         ? null
-        : yield* fs.readFileString(options.localProbePath).pipe(
-            Effect.flatMap(decodeLocalProbeRecord),
-            Effect.orElseSucceed(() => null),
-          );
+        : yield* readPersistedLocalBinaryProbe(options.localProbePath, fs);
 
     const probeCandidate = Effect.fn("CodexExecutable.probeCandidate")(
       function* (executablePath: string) {
@@ -388,7 +361,11 @@ export const resolveLocalCodexExecutable = Effect.fn("CodexExecutable.resolveLoc
             ? yield* readNpmCodexVersion(executablePath, realExecutablePath, platform)
             : null;
         const persists = kind === "native" || npmVersion !== null;
-        const fingerprint = `${realExecutablePath}:${info.size}:${Option.getOrUndefined(info.mtime)?.getTime()}:${Option.getOrUndefined(info.ino)}:${npmVersion ?? ""}`;
+        const fingerprint = localBinaryFingerprint({
+          realExecutablePath,
+          info,
+          extra: npmVersion,
+        });
 
         const cached = options.cache?.get(executablePath);
         let candidate: DiscoveredLocalCodexExecutable | null;
@@ -453,21 +430,27 @@ export const resolveLocalCodexExecutable = Effect.fn("CodexExecutable.resolveLoc
     const evaluateTier = Effect.fn("CodexExecutable.evaluateTier")(function* (
       candidates: ReadonlyArray<string>,
     ) {
-      const supported: Array<{
-        readonly executable: DiscoveredLocalCodexExecutable;
-        readonly order: number;
-      }> = [];
+      const uniqueCandidates: Array<{ readonly candidate: string; readonly order: number }> = [];
       for (const [order, rawCandidate] of candidates.entries()) {
         const candidate = rawCandidate.trim();
         if (candidate.length === 0) continue;
         const key = normalizeCandidateKey(candidate);
         if (seen.has(key)) continue;
         seen.add(key);
-        const result = yield* probeCandidate(candidate);
-        if (result !== null) {
-          supported.push({ executable: result, order });
-        }
+        uniqueCandidates.push({ candidate, order });
       }
+      if (uniqueCandidates.length === 0) return null;
+      const probed = yield* Effect.forEach(
+        uniqueCandidates,
+        ({ candidate, order }) =>
+          probeCandidate(candidate).pipe(
+            Effect.map((executable) => (executable === null ? null : { executable, order })),
+          ),
+        { concurrency: 4 },
+      );
+      const supported = probed.filter(
+        (entry): entry is NonNullable<typeof entry> => entry !== null,
+      );
       if (supported.length === 0) return null;
       supported.sort(
         (left, right) =>
@@ -483,16 +466,15 @@ export const resolveLocalCodexExecutable = Effect.fn("CodexExecutable.resolveLoc
           persistedRecord.fingerprint !== winner.fingerprint ||
           persistedRecord.version !== winner.version)
       ) {
-        yield* fs.makeDirectory(path.dirname(options.localProbePath), { recursive: true }).pipe(
-          Effect.andThen(
-            encodeLocalProbeRecord({
-              executablePath: winner.executablePath,
-              fingerprint: winner.fingerprint,
-              version: winner.version,
-            }),
-          ),
-          Effect.flatMap((record) => fs.writeFileString(options.localProbePath!, record)),
-          Effect.ignore,
+        yield* writePersistedLocalBinaryProbe(
+          options.localProbePath,
+          {
+            executablePath: winner.executablePath,
+            fingerprint: winner.fingerprint,
+            version: winner.version,
+          },
+          fs,
+          path,
         );
       }
       return winner;

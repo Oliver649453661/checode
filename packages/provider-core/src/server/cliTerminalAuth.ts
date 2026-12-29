@@ -142,6 +142,8 @@ export const makeCliTerminalAuthController = Effect.fn("CliTerminalAuth.make")(f
                 extendEnv: false,
                 shell: resolved.shell,
                 stdin: "ignore",
+                stdout: "ignore",
+                stderr: "ignore",
                 forceKillAfter: "2 seconds",
               }),
             );

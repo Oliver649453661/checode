@@ -1,4 +1,5 @@
 import { resolveProviderProbeTimeoutMs } from "@cheche/provider-core/server/snapshotProbe";
+import { probeCachedCliVersion } from "@cheche/provider-core/server/localBinaryProbe";
 import {
   type ModelCapabilities,
   ProviderDriverKind,
@@ -183,21 +184,39 @@ export function kiroAccountUsage(stdout: string, checkedAt: string): ServerProvi
   });
 }
 
+const runKiroVersionProbe = Effect.fn("KiroProvider.runKiroVersionProbe")(function* (
+  settings: KiroSettings,
+  environment: NodeJS.ProcessEnv,
+) {
+  return yield* probeCachedCliVersion({
+    command: settings.binaryPath || "kiro-cli",
+    environment,
+    cacheNamespace: "kiro:version",
+    shouldCache: (result) => result.code === 0 && parseCliVersionResult(result) !== null,
+    run: runKiroCli(settings, ["--version"], environment),
+  });
+});
+
 export const readKiroAccountUsage = Effect.fn("KiroProvider.readAccountUsage")(function* (
   settings: KiroSettings,
   environment: NodeJS.ProcessEnv,
+  knownVersion?: string | null,
 ) {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const env = providerProbeEnvironment(environment);
   return yield* Effect.gen(function* () {
-    const [versionRun, whoamiResult] = yield* Effect.all(
+    const normalizedKnownVersion = knownVersion?.trim() || null;
+    const [version, whoamiResult] = yield* Effect.all(
       [
-        runKiroCli(settings, ["--version"], env),
+        normalizedKnownVersion !== null
+          ? Effect.succeed(normalizedKnownVersion)
+          : runKiroVersionProbe(settings, env).pipe(
+              Effect.map((run) => parseCliVersionResult(run)),
+            ),
         runKiroCli(settings, ["whoami", "--format", "json"], env).pipe(Effect.result),
       ],
       { concurrency: 2 },
     );
-    const version = parseCliVersionResult(versionRun);
     // Older V3 engines may submit a non-interactive slash command as a model prompt.
     const engine = version?.startsWith("2.")
       ? "v2"
@@ -472,7 +491,7 @@ export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(func
   }
 
   const probeEnvironment = providerProbeEnvironment(environment);
-  const versionResult = yield* runKiroCli(settings, ["--version"], probeEnvironment).pipe(
+  const versionResult = yield* runKiroVersionProbe(settings, probeEnvironment).pipe(
     Effect.timeoutOption(
       resolveProviderProbeTimeoutMs("kiro", VERSION_PROBE_TIMEOUT_MS, environment),
     ),

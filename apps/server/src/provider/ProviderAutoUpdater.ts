@@ -181,12 +181,19 @@ export const make = Effect.fn("ProviderAutoUpdater.make")(function* (
       // Phase A: Check & auto-update CheCode-managed CLI runtimes (isolated versioned dirs;
       // downloading/installing a new version never disrupts running sessions).
       if (providerInstallation.getManagedState && providerInstallation.checkManagedUpdate) {
+        const getManagedState = providerInstallation.getManagedState;
+        const checkManagedUpdate = providerInstallation.checkManagedUpdate;
         const liveInstances = (yield* instances.listInstances).filter(
           (instance) => instance.enabled,
         );
+        const managedStates = yield* Effect.forEach(
+          liveInstances,
+          (instance) =>
+            getManagedState(instance.instanceId).pipe(Effect.map((state) => ({ instance, state }))),
+          { concurrency: 4 },
+        );
         const managedByDriver = new Map<ProviderDriverKind, (typeof liveInstances)[number]>();
-        for (const instance of liveInstances) {
-          const state = yield* providerInstallation.getManagedState(instance.instanceId);
+        for (const { instance, state } of managedStates) {
           if (state?.source !== "managed" || !state.installedVersion) continue;
           handledManagedInstanceIds.add(instance.instanceId);
           managedByDriver.set(
@@ -195,8 +202,17 @@ export const make = Effect.fn("ProviderAutoUpdater.make")(function* (
           );
         }
 
-        for (const [driver, instance] of managedByDriver) {
-          const checked = yield* providerInstallation.checkManagedUpdate(instance.instanceId);
+        const checkedUpdates = yield* Effect.forEach(
+          Array.from(managedByDriver.entries()),
+          ([driver, instance]) =>
+            checkManagedUpdate(instance.instanceId).pipe(
+              Effect.map((checked) => ({ driver, instance, checked })),
+            ),
+          { concurrency: 4 },
+        );
+
+        // Keep actual installs/swaps sequential under cycleLock.
+        for (const { driver, instance, checked } of checkedUpdates) {
           if (
             !autoUpdateEnabled ||
             !checked ||

@@ -1,4 +1,5 @@
 import { resolveProviderProbeTimeoutMs } from "@cheche/provider-core/server/snapshotProbe";
+import { probeCachedCliVersion } from "@cheche/provider-core/server/localBinaryProbe";
 import { ServerProviderModel } from "@cheche/contracts";
 import { MuseSettings } from "../settings.ts";
 import { resolveSpawnCommand } from "@cheche/shared/shell";
@@ -76,18 +77,25 @@ export const checkMuseProviderStatus = Effect.fn("checkMuseProviderStatus")(func
       slashCommands: [COMPACT_SLASH_COMMAND],
       probe,
     });
-  const versionResult = yield* Effect.gen(function* () {
-    const spawnCommand = yield* resolveSpawnCommand(settings.binaryPath, ["--version"], {
-      env: museEnvironment,
-    });
-    return yield* spawnAndCollect(
-      settings.binaryPath,
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+  const versionResult = yield* probeCachedCliVersion({
+    command: settings.binaryPath || "muse",
+    environment: museEnvironment,
+    cacheNamespace: "muse:version",
+    shouldCache: (result) =>
+      result.code === 0 && parseCliVersionResult(result, parseMuseVersion) !== null,
+    run: Effect.gen(function* () {
+      const spawnCommand = yield* resolveSpawnCommand(settings.binaryPath, ["--version"], {
         env: museEnvironment,
-        shell: spawnCommand.shell,
-        ...(cwd ? { cwd } : {}),
-      }),
-    );
+      });
+      return yield* spawnAndCollect(
+        settings.binaryPath,
+        ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+          env: museEnvironment,
+          shell: spawnCommand.shell,
+          ...(cwd ? { cwd } : {}),
+        }),
+      );
+    }),
   }).pipe(
     Effect.timeoutOption(
       resolveProviderProbeTimeoutMs("muse", DEFAULT_TIMEOUT_MS, museEnvironment),

@@ -58,6 +58,7 @@ import {
   makeOpenCodeProtocolLogger,
   makeOpenCodeAdapterV2,
   OPENCODE_PROVIDER,
+  pruneOpenCodeMessageHistory,
 } from "./adapter.ts";
 import * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
 
@@ -4845,6 +4846,9 @@ it.live.each([true, false])("opens an authenticated OpenCode session (external=%
           ChildProcessSpawner.make((command) => {
             assert.isTrue(ChildProcess.isStandardCommand(command));
             if (!ChildProcess.isStandardCommand(command)) return Effect.die("Unexpected pipeline");
+            if (/(?:^|[\\/])taskkill(?:\.exe)?$/i.test(command.command)) {
+              return spawner.spawn(command);
+            }
             assert.include(command.args, "serve");
             assert.equal(command.options.env?.OPENCODE_SERVER_PASSWORD, password);
             managedStarts += 1;
@@ -4900,3 +4904,21 @@ it.live.each([true, false])("opens an authenticated OpenCode session (external=%
     ]),
   ),
 );
+
+describe("OpenCode message history bounds", () => {
+  it("prunes messageRoles and userMessageIds Set to 2,048 newest entries", () => {
+    const messageRoles = new Map<string, "user" | "assistant">();
+    const userMessageIds = new Set<string>();
+    for (let index = 0; index < 3_000; index += 1) {
+      messageRoles.set(`msg-${index}`, index % 2 === 0 ? "user" : "assistant");
+      userMessageIds.add(`user-${index}`);
+    }
+    pruneOpenCodeMessageHistory({ messageRoles, userMessageIds });
+    assert.strictEqual(messageRoles.size, 2_048);
+    assert.strictEqual(userMessageIds.size, 2_048);
+    assert.isFalse(messageRoles.has("msg-0"));
+    assert.isTrue(messageRoles.has("msg-2999"));
+    assert.isFalse(userMessageIds.has("user-0"));
+    assert.isTrue(userMessageIds.has("user-2999"));
+  });
+});

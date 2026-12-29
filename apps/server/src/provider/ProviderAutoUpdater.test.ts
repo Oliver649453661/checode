@@ -445,6 +445,160 @@ describe("ProviderAutoUpdater", () => {
       assert.deepStrictEqual(calls, [{ provider: CODEX_DRIVER, instanceId: externalCodexId }]);
     }).pipe(Effect.provide(updaterLayer));
   });
+
+  it.effect(
+    "parallelizes Phase A managed state and update checks up to concurrency 4 while installing sequentially",
+    () =>
+      Effect.gen(function* () {
+        const drivers = ["grok", "muse", "codex", "pi", "fx", "kiro"].map((name) => ({
+          driver: ProviderDriverKind.make(name),
+          id: ProviderInstanceId.make(name),
+        }));
+        const instances = drivers.map(({ driver, id }) => makeInstance(driver, id));
+        const managedStates = Object.fromEntries(
+          drivers.map(({ driver, id }) => [
+            id,
+            makeManagedInstallState({ driver, installedVersion: "1.0.0", version: "1.0.0" }),
+          ]),
+        );
+        const checkedStates = Object.fromEntries(
+          drivers.map(({ driver, id }) => [
+            id,
+            makeManagedInstallState({ driver, installedVersion: "1.0.0", version: "2.0.0" }),
+          ]),
+        );
+
+        let activeState = 0;
+        let peakState = 0;
+        let activeCheck = 0;
+        let peakCheck = 0;
+        let activeUpdate = 0;
+        let peakUpdate = 0;
+        const updatedDrivers: Array<string> = [];
+
+        const settingsLayer = ServerSettingsModule.layerTest({});
+        const instanceLayer = Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+          getInstance: (id) => Effect.succeed(instances.find((item) => item.instanceId === id)),
+          listInstances: Effect.succeed(instances),
+          listUnavailable: Effect.succeed([]),
+          streamChanges: Stream.empty,
+          subscribeChanges: PubSub.unbounded<void>().pipe(Effect.flatMap(PubSub.subscribe)),
+        });
+        const registryLayer = Layer.succeed(ProviderRegistry.ProviderRegistry, {
+          getProviders: Effect.succeed([]),
+          refresh: () => Effect.succeed([]),
+          refreshInstance: () => Effect.succeed([]),
+          reloadSecretsAndRefresh: () => Effect.succeed([]),
+          rebuildMissingAndRefresh: Effect.succeed([]),
+          applySecretAndRefresh: () => Effect.succeed([]),
+          refreshAfterUpdate: () => Effect.succeed([]),
+          refreshWorkspaceSnapshot: () => Effect.succeed([]),
+          runtimeModeLimits: () => Effect.succeed([]),
+          invalidateModelCaches: () => Effect.void,
+          refreshModelCatalog: Effect.void,
+          refreshUsageLimits: () => Effect.void,
+          getProviderMaintenanceCapabilitiesForInstance: (_instanceId, provider) =>
+            Effect.succeed(
+              makeManualOnlyProviderMaintenanceCapabilities({ provider, packageName: null }),
+            ),
+          setProviderMaintenanceActionState: () => Effect.succeed([]),
+          streamChanges: Stream.empty,
+        });
+        const installationLayer = Layer.succeed(ProviderInstallation.ProviderInstallation, {
+          start: ({ instanceId }) => Effect.succeed(managedStates[instanceId]!),
+          cancel: ({ instanceId }) => Effect.succeed(managedStates[instanceId]!),
+          subscribe: ({ instanceId }) => Stream.succeed(managedStates[instanceId]!),
+          remove: ({ instanceId }) => Effect.succeed(managedStates[instanceId]!),
+          getManagedState: (instanceId) =>
+            Effect.gen(function* () {
+              activeState += 1;
+              peakState = Math.max(peakState, activeState);
+              yield* Effect.yieldNow;
+              activeState -= 1;
+              return managedStates[instanceId];
+            }),
+          checkManagedUpdate: (instanceId) =>
+            Effect.gen(function* () {
+              activeCheck += 1;
+              peakCheck = Math.max(peakCheck, activeCheck);
+              yield* Effect.yieldNow;
+              activeCheck -= 1;
+              return checkedStates[instanceId];
+            }),
+        });
+        const gateLayer = Layer.succeed(ProviderInstallationGate.ProviderInstallationGate, {
+          execute: (_instanceId, effect) => effect,
+          update: (_instanceIds, effect) => effect,
+          isIdle: () => Effect.succeed(true),
+        });
+        const manifestLayer = Layer.succeed(ModelManifest.ModelManifest, {
+          current: Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
+          refresh: Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
+          forceRefresh: Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
+          refreshOnDemand: Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
+          refreshInBackground: Effect.void,
+        });
+        const maintenanceLayer = Layer.succeed(
+          ProviderMaintenanceRunner.ProviderMaintenanceRunner,
+          {
+            updateProvider: (input) =>
+              Effect.gen(function* () {
+                const provider = typeof input === "string" ? input : input.provider;
+                const targetInstanceId = typeof input === "string" ? undefined : input.instanceId;
+                activeUpdate += 1;
+                peakUpdate = Math.max(peakUpdate, activeUpdate);
+                updatedDrivers.push(String(provider));
+                yield* Effect.yieldNow;
+                activeUpdate -= 1;
+                return {
+                  providers: [
+                    makeProviderSnapshot({
+                      driver: provider,
+                      instanceId: targetInstanceId ?? ProviderInstanceId.make(String(provider)),
+                      updateState: {
+                        status: "succeeded",
+                        startedAt: "2026-12-03T00:00:00.000Z",
+                        finishedAt: "2026-12-03T00:00:01.000Z",
+                        message: "Provider updated.",
+                        output: null,
+                      },
+                    }),
+                  ],
+                };
+              }),
+          },
+        );
+
+        const updaterLayer = Layer.effect(
+          ProviderAutoUpdater.ProviderAutoUpdater,
+          ProviderAutoUpdater.make({ startBackgroundLoop: false }),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              settingsLayer,
+              instanceLayer,
+              registryLayer,
+              installationLayer,
+              gateLayer,
+              manifestLayer,
+              maintenanceLayer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const updater = yield* ProviderAutoUpdater.ProviderAutoUpdater;
+          yield* updater.runCycle;
+        }).pipe(Effect.provide(updaterLayer));
+
+        assert.isAbove(peakState, 1);
+        assert.isAtMost(peakState, 4);
+        assert.isAbove(peakCheck, 1);
+        assert.isAtMost(peakCheck, 4);
+        assert.strictEqual(peakUpdate, 1);
+        assert.strictEqual(updatedDrivers.length, 6);
+      }),
+  );
 });
 
 describe("ProviderInstallationGate.isIdle", () => {

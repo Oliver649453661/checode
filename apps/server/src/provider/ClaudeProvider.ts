@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { createModelCapabilities } from "@cheche/shared/model";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import { probeCachedCliVersion } from "@cheche/provider-core/server/localBinaryProbe";
 import * as LaunchedChild from "../process/launchedChild.ts";
 import * as SpawnWorker from "../process/SpawnWorker.ts";
 import { resolveSpawnCommand } from "@cheche/shared/shell";
@@ -619,9 +620,8 @@ const probeClaudeCapabilities = (
 
 type ClaudeCapabilitiesProbeError = Effect.Error<ReturnType<typeof probeClaudeCapabilities>>;
 
-const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
+const runClaudeVersionProbe = Effect.fn("runClaudeVersionProbe")(function* (
   claudeSettings: ClaudeSettings,
-  args: ReadonlyArray<string>,
   environment?: NodeJS.ProcessEnv,
   cwd?: string,
 ) {
@@ -630,15 +630,23 @@ const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
     claudeSettings.binaryPath || "claude",
     claudeEnvironment,
   );
-  const spawnCommand = yield* resolveSpawnCommand(executablePath, args, {
-    env: claudeEnvironment,
+  return yield* probeCachedCliVersion({
+    command: executablePath,
+    environment: claudeEnvironment,
+    cacheNamespace: "claude:version",
+    shouldCache: (result) => result.code === 0 && parseCliVersionResult(result) !== null,
+    run: Effect.gen(function* () {
+      const spawnCommand = yield* resolveSpawnCommand(executablePath, ["--version"], {
+        env: claudeEnvironment,
+      });
+      const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+        env: claudeEnvironment,
+        shell: spawnCommand.shell,
+        ...(cwd ? { cwd } : {}),
+      });
+      return yield* spawnAndCollect(executablePath, command);
+    }),
   });
-  const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-    env: claudeEnvironment,
-    shell: spawnCommand.shell,
-    ...(cwd ? { cwd } : {}),
-  });
-  return yield* spawnAndCollect(executablePath, command);
 });
 
 export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnapshot")(function* (
@@ -713,9 +721,8 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     });
   }
 
-  const versionProbe = yield* runClaudeCommand(
+  const versionProbe = yield* runClaudeVersionProbe(
     claudeSettings,
-    ["--version"],
     providerProbeEnvironment(resolvedEnvironment),
     cwd,
   ).pipe(

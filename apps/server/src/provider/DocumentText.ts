@@ -1,10 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the isolated parser process is an external runtime boundary.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeURL from "node:url";
-import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -43,7 +45,10 @@ export class DocumentText extends Context.Service<
   }
 >()("che/provider/DocumentText") {}
 
-const make = Effect.gen(function* () {
+export const makeDocumentText = Effect.fn("DocumentText.make")(function* (options?: {
+  readonly onInFlightChange?: (size: number) => void;
+}) {
+  const scope = yield* Effect.scope;
   const fs = yield* FileSystem.FileSystem;
   const executable = yield* HostProcess.ExecutablePath;
   const isExecutable = yield* HostProcess.IsExecutable;
@@ -109,18 +114,73 @@ const make = Effect.gen(function* () {
       );
     return sidecar;
   }, lock.withPermits(1));
-  const extracting = yield* Cache.make({ capacity: Infinity, timeToLive: 0, lookup: extract });
+
+  interface InFlightExtraction {
+    readonly deferred: Deferred.Deferred<string | undefined>;
+    readonly fiber: Fiber.Fiber<string | undefined, unknown>;
+    waiters: number;
+  }
+  const inFlight = new Map<string, InFlightExtraction>();
+  const deleteInFlight = (path: string, target: InFlightExtraction) => {
+    if (inFlight.get(path) === target) {
+      inFlight.delete(path);
+      options?.onInFlightChange?.(inFlight.size);
+    }
+  };
+  const runInFlight = Effect.fn("DocumentText.runInFlight")(function* (path: string) {
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        let entry = inFlight.get(path);
+        if (entry === undefined) {
+          const deferred = yield* Deferred.make<string | undefined>();
+          let settled = false;
+          let created!: InFlightExtraction;
+          const fiber = yield* extract(path).pipe(
+            Effect.onExit((exit) => {
+              settled = true;
+              if (created !== undefined) deleteInFlight(path, created);
+              return Deferred.succeed(deferred, Exit.isSuccess(exit) ? exit.value : undefined).pipe(
+                Effect.asVoid,
+              );
+            }),
+            Effect.forkIn(scope),
+          );
+          created = { deferred, fiber, waiters: 0 };
+          entry = created;
+          if (!settled) {
+            inFlight.set(path, created);
+            options?.onInFlightChange?.(inFlight.size);
+          }
+        }
+        entry.waiters += 1;
+        const current = entry;
+        return yield* restore(Deferred.await(current.deferred)).pipe(
+          Effect.ensuring(
+            Effect.suspend(() => {
+              current.waiters -= 1;
+              if (current.waiters === 0) {
+                deleteInFlight(path, current);
+                return Fiber.interrupt(current.fiber);
+              }
+              return Effect.void;
+            }),
+          ),
+        );
+      }),
+    );
+  });
+
   const ensure = Effect.fn("DocumentText.ensure")(
     function* (path: string) {
       const extension = path.split(".").at(-1)?.toLowerCase();
       if (!extension || !extensions.has(extension)) return;
       const sidecar = `${path}.txt`;
       if (yield* fs.exists(sidecar)) return sidecar;
-      return yield* Cache.get(extracting, path);
+      return yield* runInFlight(path);
     },
     Effect.orElseSucceed(() => undefined),
   );
   return DocumentText.of({ ensure });
 });
 
-export const layer = Layer.effect(DocumentText, make);
+export const layer = Layer.effect(DocumentText, makeDocumentText());

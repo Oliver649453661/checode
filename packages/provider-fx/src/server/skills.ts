@@ -6,12 +6,12 @@
  * @module provider-fx/server/skills
  */
 import type { ServerProviderSkill } from "@cheche/contracts";
+import { readSkillFrontmatterBytes } from "@cheche/provider-core/server/skillScanner";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
-import * as Stream from "effect/Stream";
 
 /**
  * fx's menu order: managed `~/.fx/skills`, then the workspace's `.fx/skills`
@@ -70,16 +70,6 @@ function decodeSkillFile(bytes: Uint8Array): string {
   }
 }
 
-function concatBytes(chunks: Iterable<Uint8Array>): Uint8Array {
-  const parts = [...chunks];
-  const bytes = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
-  let offset = 0;
-  for (const part of parts) {
-    bytes.set(part, offset);
-    offset += part.length;
-  }
-  return bytes;
-}
 function compareUtf8(left: string, right: string): number {
   const a = encoder.encode(left);
   const b = encoder.encode(right);
@@ -310,12 +300,14 @@ const discoverSkillsInRoot = Effect.fn("discoverFxSkillsInRoot")(function* (inpu
     // fx reads only the metadata prefix, so a long body never hides a skill.
     const prefix = yield* skipUnreadable(
       skillPath,
-      fileSystem
-        .stream(skillPath, { bytesToRead: MAX_FRONTMATTER_BYTES + 1 })
-        .pipe(Stream.runCollect, Effect.map(concatBytes)),
+      readSkillFrontmatterBytes({
+        filePath: skillPath,
+        maxBytes: MAX_FRONTMATTER_BYTES,
+        mode: "leading-fence",
+      }),
     );
     const metadata =
-      prefix === undefined ? undefined : parseSkillMetadata(decodeSkillFile(prefix), entry);
+      prefix === undefined ? undefined : parseSkillMetadata(decodeSkillFile(prefix.bytes), entry);
     if (metadata === undefined) continue;
     const folder = yield* skipUnreadable(
       skillPath,

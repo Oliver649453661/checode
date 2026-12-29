@@ -52,7 +52,7 @@ import {
 } from "../../textGeneration/AntigravityTextGeneration.ts";
 import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
-import { isLauncherExecutable } from "../localBinaryProbe.ts";
+import { isLauncherExecutable } from "@cheche/provider-core/server/localBinaryProbe";
 import { brokenRuntimeError } from "../providerCompatibility.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
 import {

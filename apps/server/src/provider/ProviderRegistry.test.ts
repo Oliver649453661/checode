@@ -3462,5 +3462,42 @@ it.layer(
         ),
       ),
     );
+
+    it.effect("caches claude --version probes across warm status checks", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-claude-version-cache-" });
+        const binaryPath = path.join(tempDir, platform === "win32" ? "claude.exe" : "claude");
+        yield* fs.writeFileString(binaryPath, "fake-claude-binary-v1");
+        yield* fs.chmod(binaryPath, 0o755);
+
+        let versionSpawns = 0;
+        const spawnerLayer = layerMockSpawner((args) => {
+          const joined = args.join(" ");
+          if (joined === "--version") {
+            versionSpawns += 1;
+            return { stdout: `2.1.${versionSpawns}\n`, stderr: "", code: 0 };
+          }
+          throw new Error(`Unexpected args: ${joined}`);
+        });
+
+        const settings = { ...defaultClaudeSettings, binaryPath };
+        const caps = claudeCapabilities();
+        const [first, second, third] = yield* Effect.gen(function* () {
+          const one = yield* checkClaudeProviderStatus(settings, caps);
+          const two = yield* checkClaudeProviderStatus(settings, caps);
+          yield* fs.writeFileString(binaryPath, "fake-claude-binary-v2-updated");
+          const three = yield* checkClaudeProviderStatus(settings, caps);
+          return [one, two, three] as const;
+        }).pipe(Effect.provide(spawnerLayer));
+
+        assert.strictEqual(first.version, "2.1.1");
+        assert.strictEqual(second.version, "2.1.1");
+        assert.strictEqual(third.version, "2.1.2");
+        assert.strictEqual(versionSpawns, 2);
+      }),
+    );
   });
 });

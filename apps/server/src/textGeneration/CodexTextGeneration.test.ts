@@ -57,6 +57,7 @@ interface FakeCodexInput {
   stdinMustContain?: string;
   stdinMustNotContain?: string;
   mcpServers?: ReadonlyArray<{ name: string; enabled: boolean }> | number;
+  mcpListCounterPath?: string;
   requiredCwd?: string;
   requireInstructions?: string;
   requireMcpServersOff?: ReadonlyArray<string>;
@@ -74,6 +75,7 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
     stdinMustContain: input.stdinMustContain ?? null,
     stdinMustNotContain: input.stdinMustNotContain ?? null,
     mcpServers: input.mcpServers ?? [],
+    mcpListCounterPath: input.mcpListCounterPath ?? null,
     requiredCwd: input.requiredCwd ?? null,
     requireInstructions: input.requireInstructions ?? null,
     requireMcpServersOff: input.requireMcpServersOff ?? [],
@@ -102,6 +104,9 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
               "}",
             ]),
         "if (isMcpList) {",
+        "  if (check.mcpListCounterPath !== null) {",
+        '    NodeFS.appendFileSync(check.mcpListCounterPath, "1\\n");',
+        "  }",
         '  if (typeof check.mcpServers === "number") process.exit(check.mcpServers);',
         "  process.stdout.write(JSON.stringify(check.mcpServers));",
         "  process.exit(0);",
@@ -453,6 +458,62 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
           expect(generated.branch).toBe("feat/background-generation");
         }),
     ),
+  );
+
+  it.effect(
+    "caches codex mcp list --json across calls and invalidates when config.toml changes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "checode-codex-mcp-cache-" });
+        const codexHome = path.join(tempDir, "codex-home");
+        const workspace = path.join(tempDir, "workspace");
+        const counterPath = path.join(tempDir, "mcp-list.count");
+        yield* fs.makeDirectory(codexHome, { recursive: true });
+        yield* fs.makeDirectory(workspace, { recursive: true });
+        yield* fs.writeFileString(path.join(codexHome, "config.toml"), 'model = "gpt-5"\n');
+        const codexPath = yield* makeFakeCodexBinary(tempDir, {
+          output: JSON.stringify({ title: "Cached MCP" }),
+          mcpServers: [{ name: "alpha", enabled: true }],
+          mcpListCounterPath: counterPath,
+        });
+        const config = decodeCodexSettings({
+          binaryPath: codexPath,
+          homePath: codexHome,
+        });
+        const textGeneration = yield* makeCodexTextGeneration(config, process.env);
+
+        const first = yield* textGeneration.generateThreadTitle({
+          cwd: workspace,
+          message: "First request",
+          modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+        });
+        const second = yield* textGeneration.generateThreadTitle({
+          cwd: workspace,
+          message: "Second request",
+          modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+        });
+        expect(first.title).toBe("Cached MCP");
+        expect(second.title).toBe("Cached MCP");
+        expect(
+          (yield* fs.readFileString(counterPath)).trim().split(/\r?\n/).filter(Boolean),
+        ).toHaveLength(1);
+
+        // Modifying $CODEX_HOME/config.toml changes stat fingerprint and invalidates the cache.
+        yield* fs.writeFileString(
+          path.join(codexHome, "config.toml"),
+          'model = "gpt-5"\n# changed config content\n',
+        );
+        yield* textGeneration.generateThreadTitle({
+          cwd: workspace,
+          message: "Third request after config change",
+          modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+        });
+        expect(
+          (yield* fs.readFileString(counterPath)).trim().split(/\r?\n/).filter(Boolean),
+        ).toHaveLength(2);
+      }).pipe(Effect.scoped),
   );
 });
 
