@@ -6,6 +6,7 @@ import {
 import type { FxSettings } from "../settings.ts";
 import { fxUsageLimits } from "./usageLimits.ts";
 import { makeUnavailableUsageLimits } from "@cheche/provider-core/server/usageLimits";
+import { probeCachedCliVersion } from "@cheche/provider-core/server/localBinaryProbe";
 import { createModelCapabilities } from "@cheche/shared/model";
 import { resolveSpawnCommand } from "@cheche/shared/shell";
 import * as DateTime from "effect/DateTime";
@@ -277,11 +278,15 @@ const probeFxBackend = Effect.fn("probeFxBackend")(function* (
   settings: FxSettings,
   environment: NodeJS.ProcessEnv,
   backend: { readonly id: string; readonly name: string; readonly login?: string },
+  preloadedStatus?: typeof FxStatus.Type,
 ) {
   const env = { ...environment, FX_PROVIDER: backend.id, FX_MODEL: FX_DEFAULT_MODEL_SLUG };
-  const status = Option.getOrUndefined(
-    Option.flatMap(yield* readFxCli(settings, ["status", "--json"], env), decodeFxStatus),
-  );
+  const status =
+    preloadedStatus !== undefined
+      ? preloadedStatus
+      : Option.getOrUndefined(
+          Option.flatMap(yield* readFxCli(settings, ["status", "--json"], env), decodeFxStatus),
+        );
   const auth = fxAuth(status?.auth).status;
   const signedIn = auth === "unknown" ? undefined : auth === "authenticated";
   const models =
@@ -326,7 +331,13 @@ export const checkFxProviderStatus = Effect.fn("checkFxProviderStatus")(function
   }
 
   const probeEnvironment = providerProbeEnvironment(environment);
-  const versionResult = yield* runFxCli(settings, ["--version"], probeEnvironment).pipe(
+  const versionResult = yield* probeCachedCliVersion({
+    command: settings.binaryPath || "fx",
+    environment: probeEnvironment,
+    cacheNamespace: "fx:version",
+    shouldCache: (result) => result.code === 0 && parseCliVersionResult(result) !== null,
+    run: runFxCli(settings, ["--version"], probeEnvironment),
+  }).pipe(
     Effect.timeoutOption(
       resolveProviderProbeTimeoutMs("fx", VERSION_PROBE_TIMEOUT_MS, environment),
     ),
@@ -360,13 +371,20 @@ export const checkFxProviderStatus = Effect.fn("checkFxProviderStatus")(function
       decodeFxStatus,
     ),
   );
+  const defaultBackendId = status !== undefined ? fxStatusBackend(status.model_source) : undefined;
   const backends = yield* Effect.forEach(
     [
       ...FX_BUILT_IN_BACKENDS,
       ...(yield* readFxConfiguredBackends(environment)).map((id) => ({ id, name: id })),
     ],
-    (backend) => probeFxBackend(settings, probeEnvironment, backend),
-    { concurrency: "unbounded" },
+    (backend) =>
+      probeFxBackend(
+        settings,
+        probeEnvironment,
+        backend,
+        backend.id === defaultBackendId ? status : undefined,
+      ),
+    { concurrency: 4 },
   );
   const defaultModel = nonEmptyTrimmed(status?.model);
   const defaultBackend = backends.find(

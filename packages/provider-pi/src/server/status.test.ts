@@ -4,6 +4,8 @@ import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -343,9 +345,10 @@ describe("PiProvider", () => {
         },
         { models: [{ provider: "anthropic", id: "claude-sonnet-4" }] },
       );
-      const snapshot = yield* checkPiProviderStatus(settings).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      );
+      const snapshot = yield* checkPiProviderStatus({
+        ...settings,
+        launchArgs: "--extension /fake/demo-extension.ts",
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
       assert.deepEqual(
         snapshot.models.map((model) => [model.slug, model.supportsTextGeneration]),
         [
@@ -435,5 +438,70 @@ describe("PiProvider", () => {
           row.models,
         );
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "skips warm --version and redundant --no-extensions RPC spawns when no extensions exist or unchanged",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "che-pi-cache-" });
+        const fakePi = path.join(dir, "pi.exe");
+        yield* fs.writeFileString(fakePi, "fake-binary");
+        const agentDir = path.join(dir, "agent");
+        yield* fs.makeDirectory(agentDir, { recursive: true });
+
+        let versionSpawns = 0;
+        let noExtSpawns = 0;
+        const baseSpawner = yield* piDiscoverySpawner(
+          {
+            models: [
+              { provider: "anthropic", id: "claude-sonnet-4" },
+              { provider: "demo", id: "demo-model" },
+            ],
+          },
+          { models: [{ provider: "anthropic", id: "claude-sonnet-4" }] },
+        );
+        const spawner = ChildProcessSpawner.make((command) => {
+          const args = ChildProcess.isStandardCommand(command) ? command.args : [];
+          if (args.includes("--version")) versionSpawns += 1;
+          if (args.includes("--no-extensions")) noExtSpawns += 1;
+          return baseSpawner.spawn(command);
+        });
+
+        const piSettings = { ...settings, binaryPath: fakePi };
+        const env = { PI_CODING_AGENT_DIR: agentDir };
+        // Without extensions: 0 --no-extensions spawns; 2nd call has 0 warm --version spawns.
+        yield* checkPiProviderStatus(piSettings, env).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        yield* checkPiProviderStatus(piSettings, env).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        assert.equal(versionSpawns, 1);
+        assert.equal(noExtSpawns, 0);
+
+        // Add an extension file: 1st call runs --no-extensions once, 2nd warm unchanged call skips it.
+        const extDir = path.join(agentDir, "extensions");
+        yield* fs.makeDirectory(extDir, { recursive: true });
+        yield* fs.writeFileString(path.join(extDir, "demo.ts"), "export {};");
+        yield* checkPiProviderStatus(piSettings, env).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const warmSnap = yield* checkPiProviderStatus(piSettings, env).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        assert.equal(versionSpawns, 1);
+        assert.equal(noExtSpawns, 1);
+        assert.deepEqual(
+          warmSnap.models.map((model) => [model.slug, model.supportsTextGeneration]),
+          [
+            ["default", undefined],
+            ["anthropic/claude-sonnet-4", undefined],
+            ["demo/demo-model", false],
+          ],
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

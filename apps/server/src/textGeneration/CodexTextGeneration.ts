@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Synchronous SHA-256 hash for MCP list cache key.
+import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -13,7 +15,7 @@ import {
   type ServerProvider,
   TextGenerationError,
 } from "@cheche/contracts";
-import { resolveSpawnCommand } from "@cheche/shared/shell";
+import { resolveCommandPath, resolveSpawnCommand } from "@cheche/shared/shell";
 import { compareSemverVersions, parseSemver } from "@cheche/shared/semver";
 
 import { resolveAttachmentPath } from "../attachmentStore.ts";
@@ -40,6 +42,21 @@ import * as HostProcess from "@cheche/shared/HostProcess";
 
 const CODEX_TIMEOUT_MS = 180_000;
 const CODEX_MCP_LIST_TIMEOUT_MS = 10_000;
+const encodeMcpLaunchArgs = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+const CODEX_MCP_LIST_CACHE_MAX_ENTRIES = 32;
+
+function readEnvValue(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  if (platform !== "win32") return env[key];
+  const lower = key.toLowerCase();
+  for (const [entryKey, value] of Object.entries(env)) {
+    if (entryKey.toLowerCase() === lower) return value;
+  }
+  return undefined;
+}
 // Plugins/apps add MCP servers; use trailing config overrides because --disable loses to user -c flags.
 // Codex also reads the legacy connectors key for apps.
 const CODEX_NO_PLUGIN_ARGS = [
@@ -62,9 +79,11 @@ const codexMcpServersOff = (names: ReadonlyArray<string>): string | null =>
     : `mcp_servers={${names.map((name) => `${JSON.stringify(name)}={enabled=false}`).join(",")}}`;
 // Codex splits -c keys at the first "=" and on every dot, so only those names take a dotted flag.
 const codexMcpServerOffFlags = (names: ReadonlyArray<string>) =>
-  names
-    .filter((name) => !name.includes(".") && !name.includes("="))
-    .flatMap((name) => ["--config", `mcp_servers.${name}.enabled=false`]);
+  names.flatMap((name) =>
+    name.includes(".") || name.includes("=")
+      ? []
+      : ["--config", `mcp_servers.${name}.enabled=false`],
+  );
 const encodeJsonString = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 type CodexTextGenerationSnapshot = Pick<ServerProvider, "models" | "version" | "installedVersion">;
 // Codex's own snake_case feature names; Codex special-cases an ephemeral "thread_title".
@@ -196,6 +215,23 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     return imagePaths;
   });
 
+  const mcpListCache = new Map<
+    string,
+    { readonly configFingerprint: string; readonly enabledServers: ReadonlyArray<string> }
+  >();
+
+  const hasExplicitConfigOverride = (launchArgs: ReadonlyArray<string>) =>
+    launchArgs.some(
+      (arg) =>
+        arg === "-c" || arg === "--config" || arg.startsWith("-c=") || arg.startsWith("--config="),
+    );
+
+  const statConfigFingerprint = (filePath: string) =>
+    fileSystem.stat(filePath).pipe(
+      Effect.map((info) => `1:${info.size}:${Option.getOrUndefined(info.mtime)?.getTime() ?? ""}`),
+      Effect.orElseSucceed(() => "0"),
+    );
+
   // No override turns every MCP server off, so a run whose servers cannot be listed would leave
   // them able to act on the prompt; it fails instead.
   const listEnabledMcpServers = Effect.fn("listEnabledMcpServers")(function* (input: {
@@ -217,6 +253,47 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           ),
         ),
       );
+    const cacheable = !hasExplicitConfigOverride(input.launchArgs);
+    let cacheKey: string | undefined;
+    let configFingerprint: string | undefined;
+    if (cacheable) {
+      const platform = yield* HostProcess.Platform;
+      const resolvedBinary = yield* resolveCommandPath(input.binary, { env: input.env }).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      const binaryRealpath =
+        resolvedBinary === null
+          ? input.binary
+          : yield* fileSystem
+              .realPath(resolvedBinary)
+              .pipe(Effect.orElseSucceed(() => resolvedBinary));
+      const homeDir =
+        readEnvValue(input.env, "HOME", platform)?.trim() ||
+        (platform === "win32"
+          ? readEnvValue(input.env, "USERPROFILE", platform)?.trim()
+          : undefined) ||
+        (yield* HostProcess.HomeDirectory);
+      const codexHome =
+        readEnvValue(input.env, "CODEX_HOME", platform)?.trim() || path.join(homeDir, ".codex");
+      const launchArgsHash = NodeCrypto.createHash("sha256")
+        .update(encodeMcpLaunchArgs(input.launchArgs))
+        .digest("hex");
+      cacheKey = [binaryRealpath, codexHome, homeDir, input.cwd, launchArgsHash].join("\0");
+      const [userConfigFp, cwdConfigFp] = yield* Effect.all(
+        [
+          statConfigFingerprint(path.join(codexHome, "config.toml")),
+          statConfigFingerprint(path.join(input.cwd, ".codex", "config.toml")),
+        ],
+        { concurrency: 2 },
+      );
+      configFingerprint = `${userConfigFp}\0${cwdConfigFp}`;
+      const cached = mcpListCache.get(cacheKey);
+      if (cached !== undefined && cached.configFingerprint === configFingerprint) {
+        mcpListCache.delete(cacheKey);
+        mcpListCache.set(cacheKey, cached);
+        return cached.enabledServers;
+      }
+    }
     const listed = yield* Effect.gen(function* () {
       const spawnCommand = yield* resolveSpawnCommand(
         input.binary,
@@ -250,7 +327,16 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     const servers = yield* decodeCodexMcpServers(listed.value.stdout).pipe(
       Effect.catch((cause) => failed("decode", cause)),
     );
-    return servers.filter((server) => server.enabled).map((server) => server.name);
+    const enabledServers = servers.filter((server) => server.enabled).map((server) => server.name);
+    if (cacheKey !== undefined && configFingerprint !== undefined) {
+      mcpListCache.delete(cacheKey);
+      mcpListCache.set(cacheKey, { configFingerprint, enabledServers });
+      if (mcpListCache.size > CODEX_MCP_LIST_CACHE_MAX_ENTRIES) {
+        const oldest = mcpListCache.keys().next().value;
+        if (oldest !== undefined) mcpListCache.delete(oldest);
+      }
+    }
+    return enabledServers;
   });
 
   const runCodexJson = Effect.fn("runCodexJson")(function* <S extends Schema.Top>({

@@ -4,17 +4,20 @@ import { assert, describe, it } from "@effect/vitest";
 import { KiroSettings } from "@cheche/provider-kiro/settings";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { checkKiroProviderStatus } from "@cheche/provider-kiro/testing";
+import { checkKiroProviderStatus, readKiroAccountUsage } from "@cheche/provider-kiro/testing";
 
 const encoder = new TextEncoder();
-const settings = Schema.decodeSync(KiroSettings)({ enabled: true });
+const decodeKiroSettings = Schema.decodeSync(KiroSettings);
+const settings = decodeKiroSettings({ enabled: true });
 
 interface CliOutput {
   readonly stdout: string;
@@ -243,5 +246,49 @@ describe("KiroProvider", () => {
         ["default"],
       );
     }),
+  );
+
+  it.effect(
+    "caches kiro --version on warm status refreshes and skips redundant --version in readKiroAccountUsage",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "che-kiro-cache-" });
+        const fakeKiro = path.join(dir, "kiro-cli.exe");
+        yield* fs.writeFileString(fakeKiro, "fake-kiro");
+
+        const cli = kiroCli({
+          "--version": { stdout: "kiro-cli 3.2.0\n", code: 0 },
+          "whoami --format json": { stdout: '{"accountType":"SocialGitHub"}\n', code: 0 },
+          "chat --list-models --format json": { stdout: KIRO_MODEL_LIST, code: 0 },
+          "chat --agent-engine=v3 --no-interactive /usage": {
+            stdout: "Estimated Usage\nCovered in plan (10 of 100 credits)\n",
+            code: 0,
+          },
+        });
+        const kiroSettings = decodeKiroSettings({
+          enabled: true,
+          binaryPath: fakeKiro,
+        });
+        const first = yield* checkKiroProviderStatus(kiroSettings, {}).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, cli.spawner),
+        );
+        const second = yield* checkKiroProviderStatus(kiroSettings, {}).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, cli.spawner),
+        );
+        // Both omitting knownVersion (hits binary probe cache) and passing knownVersion spawn 0 --version calls.
+        const usageCached = yield* readKiroAccountUsage(kiroSettings, {}).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, cli.spawner),
+        );
+        const usageKnown = yield* readKiroAccountUsage(kiroSettings, {}, "3.2.0").pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, cli.spawner),
+        );
+        assert.equal(first.version, "3.2.0");
+        assert.equal(second.version, "3.2.0");
+        assert.equal(usageCached.windows[0]?.usedPercent, 10);
+        assert.equal(usageKnown.windows[0]?.usedPercent, 10);
+        assert.equal(cli.invoked.filter((args) => args === "--version").length, 1);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });

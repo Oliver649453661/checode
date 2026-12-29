@@ -1,10 +1,13 @@
 import type { ServerProviderSkill } from "@cheche/contracts";
+import {
+  isSymlinkLoopError,
+  readSkillFrontmatterText,
+} from "@cheche/provider-core/server/skillScanner";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
 import { parse as parseYamlDocument } from "yaml";
 
 /** Match Python os.path.expanduser: USERPROFILE, then HOMEDRIVE+HOMEPATH on Windows; HOME elsewhere. */
@@ -38,8 +41,6 @@ const MAX_SKILL_BYTES = 1_000_000;
 const MAX_SCAN_BYTES = 8_000_000;
 const MAX_SCAN_ENTRIES = 10_000;
 const MAX_INHERIT_DEPTH = 10;
-// Typical frontmatter fits in one chunk, so most skills cost about this much of the scan budget.
-const SKILL_READ_CHUNK_BYTES = 1024;
 
 const SkillFrontmatter = Schema.Struct({
   name: Schema.optional(Schema.NullOr(Schema.String)),
@@ -107,14 +108,6 @@ interface ScanBudget {
   remainingEntries: number;
 }
 
-// A symlink loop (ELOOP, mapped to BadResource) resolves nowhere, like a dangling link.
-const isSymlinkLoop = ({ reason }: PlatformError.PlatformError) =>
-  reason._tag === "BadResource" &&
-  typeof reason.cause === "object" &&
-  reason.cause !== null &&
-  "code" in reason.cause &&
-  reason.cause.code === "ELOOP";
-
 const readIfPresent = <A, R>(
   effect: Effect.Effect<A, PlatformError.PlatformError, R>,
   path: string,
@@ -122,7 +115,7 @@ const readIfPresent = <A, R>(
   effect.pipe(
     Effect.catchTags({
       PlatformError: (cause) =>
-        cause.reason._tag === "NotFound" || isSymlinkLoop(cause)
+        cause.reason._tag === "NotFound" || isSymlinkLoopError(cause)
           ? Effect.undefined
           : Effect.fail(
               new AntigravitySkillsProbeError({ reason: "filesystem-error", path, cause }),
@@ -161,27 +154,6 @@ function skillPathSortKey(entry: string) {
   );
 }
 
-const DASH = 0x2d;
-
-/** Finds the byte offset after the second `---`, as parseSkillFrontmatter's indexOf calls do. */
-function makeFrontmatterEndFinder() {
-  let bytesSeen = 0;
-  let dashes = 0;
-  let markers = 0;
-  return (chunk: Uint8Array) => {
-    for (const byte of chunk) {
-      bytesSeen += 1;
-      dashes = byte === DASH ? dashes + 1 : 0;
-      if (dashes === 3) {
-        dashes = 0;
-        markers += 1;
-        if (markers === 2) return bytesSeen;
-      }
-    }
-    return undefined;
-  };
-}
-
 /** Reads through the frontmatter only, so skill bodies do not spend the scan budget. */
 const readSkillFrontmatter = Effect.fn("readAntigravitySkill")(function* (
   skillPath: string,
@@ -192,27 +164,23 @@ const readSkillFrontmatter = Effect.fn("readAntigravitySkill")(function* (
   if (info?.type !== "File") return undefined;
 
   const byteLimit = Math.min(MAX_SKILL_BYTES, budget.remainingBytes);
-  const findFrontmatterEnd = makeFrontmatterEndFinder();
-  let frontmatterEnd: number | undefined;
-  const chunks = yield* readIfPresent(
-    fileSystem
-      .stream(skillPath, { bytesToRead: byteLimit + 1, chunkSize: SKILL_READ_CHUNK_BYTES })
-      .pipe(
-        Stream.takeUntil((chunk) => (frontmatterEnd = findFrontmatterEnd(chunk)) !== undefined),
-        Stream.runCollect,
-      ),
+  const result = yield* readIfPresent(
+    readSkillFrontmatterText({
+      filePath: skillPath,
+      maxBytes: byteLimit,
+      mode: "anywhere",
+    }),
     skillPath,
   );
-  if (chunks === undefined) return undefined;
-  const bytes = Buffer.concat(chunks);
-  budget.remainingBytes -= bytes.byteLength;
-  if ((frontmatterEnd ?? bytes.byteLength) > byteLimit) {
+  if (result === undefined) return undefined;
+  budget.remainingBytes -= result.bytesRead;
+  if (result.exceededLimit) {
     return yield* new AntigravitySkillsProbeError({
       reason: "scan-budget-exhausted",
       path: skillPath,
     });
   }
-  return bytes.toString("utf8", 0, frontmatterEnd);
+  return result.text;
 });
 
 interface SkillEntryFilter {

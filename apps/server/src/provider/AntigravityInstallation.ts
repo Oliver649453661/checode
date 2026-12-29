@@ -60,7 +60,7 @@ import {
   isLauncherExecutable,
   localBinaryFingerprint,
   makeLocalBinaryProbeCache,
-} from "./localBinaryProbe.ts";
+} from "@cheche/provider-core/server/localBinaryProbe";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
 const DOWNLOAD_TIMEOUT = "45 minutes";

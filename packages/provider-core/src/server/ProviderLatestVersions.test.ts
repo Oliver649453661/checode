@@ -78,4 +78,44 @@ describe("ProviderLatestVersions", () => {
       expect(lookups).toBe(3);
     }),
   );
+
+  it.effect("interrupts superseded in-flight fibers on invalidate and invalidateAll", () =>
+    Effect.gen(function* () {
+      const latestVersions = yield* ProviderLatestVersions.make();
+      const startedA = yield* Deferred.make<void>();
+      const interruptedA = yield* Deferred.make<void>();
+      const startedB = yield* Deferred.make<void>();
+      const interruptedB = yield* Deferred.make<void>();
+
+      const fiberA = yield* Effect.forkChild(
+        latestVersions.cached(
+          "@example/a",
+          Deferred.succeed(startedA, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() => Deferred.succeed(interruptedA, undefined)),
+          ),
+        ),
+        { startImmediately: true },
+      );
+      yield* Deferred.await(startedA);
+      yield* latestVersions.invalidate("@example/a");
+      yield* Deferred.await(interruptedA);
+      yield* Fiber.interrupt(fiberA);
+
+      const fiberB = yield* Effect.forkChild(
+        latestVersions.cached(
+          "@example/b",
+          Deferred.succeed(startedB, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() => Deferred.succeed(interruptedB, undefined)),
+          ),
+        ),
+        { startImmediately: true },
+      );
+      yield* Deferred.await(startedB);
+      yield* latestVersions.invalidateAll;
+      yield* Deferred.await(interruptedB);
+      yield* Fiber.interrupt(fiberB);
+    }),
+  );
 });

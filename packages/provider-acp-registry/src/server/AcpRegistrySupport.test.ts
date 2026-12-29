@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off -- builds synthetic tar.gz/zip security test fixtures
+import * as NodeZlib from "node:zlib";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
@@ -11,6 +13,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -1559,4 +1562,252 @@ describe("on a Windows host", () => {
       Effect.ensuring(Effect.sync(() => getReport.mockRestore())),
     );
   });
+});
+
+function buildSyntheticTarGz(
+  entries: ReadonlyArray<{
+    readonly name: string;
+    readonly typeflag: "0" | "2" | "5";
+    readonly body?: Buffer;
+    readonly linkname?: string;
+  }>,
+): Uint8Array {
+  const blocks: Array<Buffer> = [];
+  for (const entry of entries) {
+    const body = entry.body ?? Buffer.alloc(0);
+    const header = Buffer.alloc(512, 0);
+    header.write(entry.name, 0, Math.min(100, entry.name.length), "utf8");
+    header.write("0000755\0", 100, 8, "ascii");
+    header.write("0000000\0", 108, 8, "ascii");
+    header.write("0000000\0", 116, 8, "ascii");
+    header.write(`${body.length.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+    header.write("00000000000\0", 136, 12, "ascii");
+    header.fill(0x20, 148, 156);
+    header[156] = entry.typeflag.charCodeAt(0);
+    if (entry.linkname) {
+      header.write(entry.linkname, 157, Math.min(100, entry.linkname.length), "utf8");
+    }
+    header.write("ustar\0", 257, 6, "ascii");
+    header.write("00", 263, 2, "ascii");
+    let checksum = 0;
+    for (let index = 0; index < 512; index += 1) checksum += header[index]!;
+    header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+    blocks.push(header);
+    if (body.length > 0) {
+      blocks.push(body);
+      const pad = (512 - (body.length % 512)) % 512;
+      if (pad > 0) blocks.push(Buffer.alloc(pad, 0));
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return new Uint8Array(NodeZlib.gzipSync(Buffer.concat(blocks)));
+}
+
+function buildSyntheticZip(
+  entries: ReadonlyArray<{
+    readonly name: string;
+    readonly body: Buffer;
+    readonly isSymlink?: boolean;
+  }>,
+): Uint8Array {
+  const local: Array<Buffer> = [];
+  const central: Array<Buffer> = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const crc = NodeZlib.crc32(entry.body);
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(entry.body.length, 18);
+    lfh.writeUInt32LE(entry.body.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE((3 << 8) | 20, 4); // UNIX creator
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(entry.body.length, 20);
+    cdh.writeUInt32LE(entry.body.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    const unixMode = entry.isSymlink ? 0o120777 : 0o100755;
+    cdh.writeUInt32LE((unixMode << 16) >>> 0, 38);
+    cdh.writeUInt32LE(offset, 42);
+
+    local.push(lfh, nameBuf, entry.body);
+    central.push(cdh, nameBuf);
+    offset += lfh.length + nameBuf.length + entry.body.length;
+  }
+  const cdBuf = Buffer.concat(central);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return new Uint8Array(Buffer.concat([...local, cdBuf, eocd]));
+}
+
+const archiveHttp = (agent: AcpRegistrySupport.AcpRegistryAgent, archive: Uint8Array) =>
+  HttpClient.make((req) =>
+    Effect.succeed(
+      HttpClientResponse.fromWeb(
+        req,
+        req.url === registryUrl ? new Response(makeRegistry(agent)) : new Response(archive.slice()),
+      ),
+    ),
+  );
+
+describe("AcpRegistrySupport hardening & caching", () => {
+  it.effect(
+    "rejects symlink tar.gz and zip archives before extraction with zero writes outside root",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "che-acp-slip-" });
+        const outsideTarget = `${dir}/outside-escape-target`;
+        const outsideFile = `${outsideTarget}/pwned.txt`;
+        yield* fs.makeDirectory(outsideTarget, { recursive: true });
+
+        const symlinkTar = buildSyntheticTarGz([
+          { name: "escape", typeflag: "2", linkname: outsideTarget },
+          { name: "escape/pwned.txt", typeflag: "0", body: Buffer.from("compromised") },
+          { name: "agent", typeflag: "0", body: Buffer.from("#!/bin/sh\n") },
+        ]);
+        const tarAgent = makeAgent({
+          binary: {
+            "linux-x86_64": { archive: "https://registry.test/slip.tar.gz", cmd: "./agent" },
+          },
+        });
+        const tarCatalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+          cacheDir: `${dir}/tar-cache`,
+          toolsDir: `${dir}/tar-tools`,
+          registryUrl,
+        }).pipe(Effect.provideService(HttpClient.HttpClient, archiveHttp(tarAgent, symlinkTar)));
+        const tarErr = yield* tarCatalog.prepare({ agentId: tarAgent.id }).pipe(Effect.flip);
+        expect(tarErr.reason).toBe("archive_invalid");
+        expect(yield* fs.exists(outsideFile)).toBe(false);
+
+        const symlinkZip = buildSyntheticZip([
+          { name: "escape", body: Buffer.from(outsideTarget), isSymlink: true },
+          { name: "escape/pwned.txt", body: Buffer.from("compromised") },
+          { name: "agent", body: Buffer.from("#!/bin/sh\n") },
+        ]);
+        const zipAgent = makeAgent({
+          binary: {
+            "linux-x86_64": { archive: "https://registry.test/slip.zip", cmd: "./agent" },
+          },
+        });
+        const zipCatalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+          cacheDir: `${dir}/zip-cache`,
+          toolsDir: `${dir}/zip-tools`,
+          registryUrl,
+        }).pipe(Effect.provideService(HttpClient.HttpClient, archiveHttp(zipAgent, symlinkZip)));
+        const zipErr = yield* zipCatalog.prepare({ agentId: zipAgent.id }).pipe(Effect.flip);
+        expect(zipErr.reason).toBe("archive_invalid");
+        expect(yield* fs.exists(outsideFile)).toBe(false);
+
+        // Also verify decompressed byte cap rejects oversized archives before extraction.
+        const bigTar = buildSyntheticTarGz([
+          { name: "agent", typeflag: "0", body: Buffer.alloc(64 * 1024, 0x41) },
+        ]);
+        const cappedCatalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+          cacheDir: `${dir}/cap-cache`,
+          toolsDir: `${dir}/cap-tools`,
+          registryUrl,
+          maxExtractedBytes: 4 * 1024,
+        }).pipe(Effect.provideService(HttpClient.HttpClient, archiveHttp(tarAgent, bigTar)));
+        const capErr = yield* cappedCatalog.prepare({ agentId: tarAgent.id }).pipe(Effect.flip);
+        expect(capErr.reason).toBe("archive_invalid");
+      }).pipe(Effect.scoped, Effect.provide(layerResolver(() => Effect.die("unused")))),
+  );
+
+  it.effect("preserves prior installation via rollback when atomic swap rename fails", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "che-acp-rollback-" });
+      const toolsDir = `${dir}/tools`;
+      const installRoot = `${toolsDir}/example-agent/1.2.3/linux-x86_64`;
+      const priorFile = `${installRoot}/prior-marker.txt`;
+      yield* fs.makeDirectory(installRoot, { recursive: true });
+      yield* fs.writeFileString(priorFile, "keep-me");
+
+      let failCommit = true;
+      const failingFs: FileSystem.FileSystem = {
+        ...fs,
+        rename: (from, to) =>
+          failCommit && to === installRoot && from.includes("-install-")
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Busy",
+                  module: "FileSystem",
+                  method: "rename",
+                  pathOrDescriptor: to,
+                }),
+              )
+            : fs.rename(from, to),
+      };
+      const agent = makeAgent({
+        binary: {
+          "linux-x86_64": { archive: "https://registry.test/example.bin", cmd: "./bin/agent" },
+        },
+      });
+      const bytes = new TextEncoder().encode("#!/bin/sh\necho v2\n");
+      const catalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+        cacheDir: `${dir}/cache`,
+        toolsDir,
+        registryUrl,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, failingFs),
+        Effect.provideService(HttpClient.HttpClient, archiveHttp(agent, bytes)),
+      );
+      const err = yield* catalog.prepare({ agentId: agent.id }).pipe(Effect.flip);
+      expect(err.reason).toBe("install_failed");
+      // Prior install must remain completely intact after rollback.
+      expect(yield* fs.readFileString(priorFile)).toBe("keep-me");
+      failCommit = false;
+    }).pipe(Effect.scoped, Effect.provide(layerResolver(() => Effect.die("unused")))),
+  );
+
+  it.effect("honors uvx install receipts so a second resolve spawns 0 uv processes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "che-acp-uv-cache-" });
+      const uv = yield* makeFakeUvToolchain(dir);
+      const uvAgent = makeAgent({ uvx: { package: "fast-agent-acp==0.10.1", args: ["--acp"] } });
+      let uvSpawns = 0;
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const countingSpawner = ChildProcessSpawner.make((cmd) => {
+        if (ChildProcess.isStandardCommand(cmd) && /(?:^|[\\/])uv(?:\.exe)?$/i.test(cmd.command)) {
+          uvSpawns += 1;
+        }
+        return delegate.spawn(cmd);
+      });
+      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+        cacheDir: dir,
+        toolsDir: `${dir}/tools`,
+        registryUrl,
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, uv.environment),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, countingSpawner),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((r) =>
+            Effect.succeed(HttpClientResponse.fromWeb(r, new Response(makeRegistry(uvAgent)))),
+          ),
+        ),
+      );
+
+      const first = yield* resolver.resolve(settings(), "/ws", uv.environment);
+      expect(first.spawn.command).toBe(uv.executablePath);
+      const spawnsAfterFirst = uvSpawns;
+      expect(spawnsAfterFirst).toBeGreaterThan(0);
+
+      const second = yield* resolver.resolve(settings(), "/ws", uv.environment);
+      expect(second.spawn.command).toBe(uv.executablePath);
+      expect(uvSpawns).toBe(spawnsAfterFirst);
+    }).pipe(Effect.scoped, Effect.provide(layerResolver(() => Effect.die("unused")))),
+  );
 });

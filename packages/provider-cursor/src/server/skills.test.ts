@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import type * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import { symlinksSupported } from "@cheche/shared/testing/symlinks";
 
 import {
@@ -175,4 +176,64 @@ describe("Cursor skills", () => {
       "please /review this",
     );
   });
+
+  it("streams only the frontmatter of a 500 KB SKILL.md without reading the body", async () =>
+    await runNode(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const userHome = yield* fileSystem
+          .makeTempDirectoryScoped({ directory: NodeOS.tmpdir(), prefix: "cursor-stream-home-" })
+          .pipe(Effect.flatMap((directory) => fileSystem.realPath(directory)));
+        const workspace = yield* fileSystem
+          .makeTempDirectoryScoped({ directory: NodeOS.tmpdir(), prefix: "cursor-stream-ws-" })
+          .pipe(Effect.flatMap((directory) => fileSystem.realPath(directory)));
+        const skillDir = path.join(workspace, ".cursor", "skills", "large-skill");
+        const skillFile = path.join(skillDir, "SKILL.md");
+        yield* fileSystem.makeDirectory(skillDir, { recursive: true });
+        yield* fileSystem.writeFileString(
+          skillFile,
+          `---\nname: Large Skill\ndescription: Frontmatter only read\n---\n${"A".repeat(500_000)}\n`,
+        );
+
+        let fullReadsOnSkill = 0;
+        let streamedBytesOnSkill = 0;
+        const instrumentedFs: FileSystem.FileSystem = {
+          ...fileSystem,
+          readFileString: (filePath, encoding) => {
+            if (path.resolve(filePath) === path.resolve(skillFile)) fullReadsOnSkill += 1;
+            return fileSystem.readFileString(filePath, encoding);
+          },
+          stream: (filePath, options) => {
+            const source = fileSystem.stream(filePath, options);
+            return path.resolve(filePath) === path.resolve(skillFile)
+              ? source.pipe(
+                  Stream.tap((chunk) =>
+                    Effect.sync(() => {
+                      streamedBytesOnSkill += chunk.byteLength;
+                    }),
+                  ),
+                )
+              : source;
+          },
+        };
+
+        const skills = yield* discoverCursorSkills(workspace, { HOME: userHome }).pipe(
+          Effect.provideService(FileSystem.FileSystem, instrumentedFs),
+        );
+        expect(skills).toEqual([
+          {
+            name: "large-skill",
+            displayName: "Large Skill",
+            description: "Frontmatter only read",
+            path: skillFile,
+            scope: "project",
+            enabled: true,
+          },
+        ]);
+        expect(fullReadsOnSkill).toBe(0);
+        expect(streamedBytesOnSkill).toBeGreaterThan(0);
+        expect(streamedBytesOnSkill).toBeLessThanOrEqual(4_096);
+      }),
+    ));
 });

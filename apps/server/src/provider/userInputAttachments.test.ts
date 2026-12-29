@@ -2761,4 +2761,22 @@ describe("question answer paths", () => {
       expect(specialKey["__proto__"]).toContain(JSON.stringify(path));
     }).pipe(Effect.provide(layer)),
   );
+  it.effect(
+    "releases completed in-flight DocumentText entries immediately without retaining paths",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const observedSizes: Array<number> = [];
+        const documents = yield* DocumentText.makeDocumentText({
+          onInFlightChange: (size) => observedSizes.push(size),
+        });
+        for (let index = 0; index < 5; index += 1) {
+          const filePath = NodePath.join(config.attachmentsDir, `release-${index}.rtf`);
+          NodeFS.writeFileSync(filePath, String.raw`{\rtf1 Entry ${index}}`);
+          expect(yield* documents.ensure(filePath)).toBe(filePath + ".txt");
+        }
+        expect(observedSizes.length).toBeGreaterThan(0);
+        expect(observedSizes.at(-1)).toBe(0);
+      }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
 });

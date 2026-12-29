@@ -374,4 +374,62 @@ describe("CLIProxyAPI built-in management API", () => {
       expect(test.requests.every((request) => request.path.endsWith("/auth-files"))).toBe(true);
     }),
   );
+
+  it.effect("bounds routedModels HTTP lookups to concurrency 8 across many accounts", () =>
+    Effect.gen(function* () {
+      const manyAccounts = Array.from({ length: 20 }, (_, index) => ({
+        id: `acct-${index}.json`,
+        auth_index: `idx-${index}`,
+        provider: "codex",
+        email: `u${index}@example.com`,
+        id_token: { chatgpt_account_id: `account-${index}` },
+      }));
+      let activeModelRequests = 0;
+      let peakModelRequests = 0;
+      const http = HttpClient.make((request) =>
+        Effect.gen(function* () {
+          const url = new URL(request.url);
+          if (url.pathname.endsWith("/auth-files/models")) {
+            activeModelRequests += 1;
+            peakModelRequests = Math.max(peakModelRequests, activeModelRequests);
+            yield* Effect.yieldNow;
+            yield* Effect.yieldNow;
+            activeModelRequests -= 1;
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({ models: [{ id: "gpt-5" }] }),
+            );
+          }
+          if (url.pathname.endsWith("/auth-files")) {
+            return HttpClientResponse.fromWeb(request, Response.json({ files: manyAccounts }));
+          }
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({
+              status_code: 200,
+              body: encodeJson({
+                plan_type: "pro",
+                rate_limit: {
+                  secondary_window: {
+                    used_percent: 10,
+                    reset_at: 4070908800,
+                    limit_window_seconds: 604800,
+                  },
+                },
+              }),
+            }),
+          );
+        }),
+      );
+      const api = yield* makeCliproxyApi.pipe(
+        Effect.provideService(HttpClient.HttpClient, http),
+        Effect.provide(NodeCrypto.layer),
+      );
+      const { accounts: result } = yield* api.readAccounts(config);
+      expect(result).toHaveLength(20);
+      expect(result.every((entry) => entry.models?.includes("gpt-5"))).toBe(true);
+      expect(peakModelRequests).toBeGreaterThan(1);
+      expect(peakModelRequests).toBeLessThanOrEqual(8);
+    }),
+  );
 });

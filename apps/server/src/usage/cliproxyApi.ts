@@ -574,7 +574,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
               Effect.timeoutOption("2 seconds"),
               Effect.orElseSucceed(() => Option.none()),
             ),
-          { concurrency: "unbounded" },
+          { concurrency: 8 },
         ),
       ],
       { concurrency: 2 },
