@@ -1583,6 +1583,7 @@ it.effect("lists only current working tree roots of the requested repository", (
       yield* fs.makeDirectory(adminDir, { recursive: true });
       yield* fs.writeFileString(path.join(adminDir, "gitdir"), `${path.join(checkout, ".git")}\n`);
 
+      let probeCount = 0;
       const spawner = ChildProcessSpawner.make((command) => {
         if (!ChildProcess.isStandardCommand(command)) {
           return Effect.die("expected a standard Git command");
@@ -1603,21 +1604,21 @@ it.effect("lists only current working tree roots of the requested repository", (
             ),
           );
         }
-        if (command.args.includes("--git-common-dir")) {
+        if (command.args.includes("--show-toplevel")) {
+          probeCount += 1;
+          const cwd = command.options.cwd;
+          const worktreeRoot = cwd === subdirectory ? checkout : cwd;
+          const commonDir = cwd === unrelated ? unrelated : metadata;
+          assert.include(command.args, "--git-common-dir");
+          assert.include(command.args, "--absolute-git-dir");
           return Effect.succeed(
             makeSuccessfulHandle(
-              command.options.cwd === unrelated ? `${unrelated}\n` : `${metadata}\n`,
+              [String(cwd === metadata), "true", worktreeRoot, commonDir, adminDir, ""].join("\n"),
             ),
           );
         }
-        if (command.args.includes("--show-toplevel")) {
-          const cwd = command.options.cwd;
-          const worktreeRoot = cwd === subdirectory ? checkout : cwd;
-          const insideMetadata = cwd === metadata;
-          return Effect.succeed(makeSuccessfulHandle(`${insideMetadata}\ntrue\n${worktreeRoot}\n`));
-        }
-        if (command.args.includes("--absolute-git-dir")) {
-          return Effect.succeed(makeSuccessfulHandle(`${adminDir}\n`));
+        if (command.args.includes("--git-common-dir")) {
+          return Effect.succeed(makeSuccessfulHandle(metadata + "\n"));
         }
         return Effect.die("unexpected Git command");
       });
@@ -1625,6 +1626,7 @@ it.effect("lists only current working tree roots of the requested repository", (
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       );
       assert.deepEqual(yield* driver.listWorktreePaths(checkout), [checkout]);
+      assert.equal(probeCount, 5);
     }),
   ).pipe(
     Effect.provide(

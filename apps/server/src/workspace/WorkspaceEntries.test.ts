@@ -584,6 +584,32 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
     );
   });
 
+  it.effect("reuses the warm content FileFinder for path searches and listings", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir({ prefix: "checode-workspace-shared-finder-" });
+      yield* writeTextFile(cwd, "src/shared.ts", "export const sharedNeedle = 1;\n");
+      const createSpy = vi.spyOn(FileFinder, "create");
+      yield* Effect.addFinalizer(() => Effect.sync(() => createSpy.mockRestore()));
+
+      const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+      const content = yield* workspaceEntries.searchContents({
+        cwd,
+        query: "sharedNeedle",
+        limit: 50,
+        caseSensitive: true,
+        wholeWord: false,
+        useRegex: false,
+      });
+      expect(content.matches).toHaveLength(1);
+      const paths = yield* workspaceEntries.search({ cwd, query: "shared.ts", limit: 50 });
+      expect(paths.entries.map((entry) => entry.path)).toContain("src/shared.ts");
+      const listed = yield* workspaceEntries.list({ cwd });
+      expect(listed.entries.map((entry) => entry.path)).toContain("src/shared.ts");
+
+      expect(createSpy).toHaveBeenCalledTimes(1);
+    }),
+  );
+
   describe("browse", () => {
     it.effect("shows dot directories in directory mode and hidden-prefix mode", () =>
       Effect.gen(function* () {

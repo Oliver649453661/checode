@@ -9960,37 +9960,53 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           // Locked registrations can outlive their checkouts, and Git can list a separate metadata
           // directory as the main worktree. Probe the current directory before granting access.
           const physical = yield* fileSystem.realPath(worktree);
-          const result = yield* executeGit(
-            "GitVcsDriver.validateWorktreePath",
-            physical,
-            ["rev-parse", "--is-inside-git-dir", "--is-inside-work-tree", "--show-toplevel"],
-            { allowNonZeroExit: true, timeoutMs: 5_000 },
-          );
+          const probe = (extra: ReadonlyArray<string>) =>
+            executeGit(
+              "GitVcsDriver.validateWorktreePath",
+              physical,
+              [
+                "rev-parse",
+                "--is-inside-git-dir",
+                "--is-inside-work-tree",
+                "--show-toplevel",
+                ...extra,
+              ],
+              { allowNonZeroExit: true, timeoutMs: 5_000 },
+            );
+          const result = yield* probe(["--git-common-dir", "--absolute-git-dir"]);
           const prefix = "false\ntrue\n";
-          if (
-            result.exitCode !== 0 ||
-            result.stdoutTruncated ||
-            !result.stdout.startsWith(prefix)
-          ) {
+          if (result.exitCode !== 0 || result.stdoutTruncated || !result.stdout.startsWith(prefix))
             return false;
+          const fields = result.stdout.slice(prefix.length).replace(/\n$/, "").split("\n");
+          let root: string;
+          let candidateCommonDir: string | null;
+          let gitDirPath: string;
+          if (fields.length === 3) {
+            root = fields[0]!;
+            if (!fields[1]) return false;
+            candidateCommonDir = yield* resolveGitCommonDirOutput(physical, fields[1]);
+            gitDirPath = fields[2]!;
+          } else {
+            // Newlines are legal in paths. In that case ask Git for each path separately.
+            const top = yield* probe([]);
+            if (top.exitCode !== 0 || top.stdoutTruncated || !top.stdout.startsWith(prefix))
+              return false;
+            root = top.stdout.slice(prefix.length).replace(/\n$/, "");
+            candidateCommonDir = yield* readGitCommonDir(physical);
+            const gitDir = yield* executeGit(
+              "GitVcsDriver.validateWorktreePath.gitDir",
+              physical,
+              ["rev-parse", "--absolute-git-dir"],
+              { timeoutMs: 5_000 },
+            );
+            if (gitDir.stdoutTruncated) return false;
+            gitDirPath = gitDir.stdout.replace(/\n$/, "");
           }
-          const root = result.stdout.slice(prefix.length).replace(/\n$/, "");
-          if (!path.isAbsolute(root)) return false;
+          if (!path.isAbsolute(root) || !path.isAbsolute(gitDirPath)) return false;
           const physicalRoot = yield* fileSystem.realPath(root);
           if (path.relative(physicalRoot, physical) !== "") return false;
-          const candidateCommonDir = yield* readGitCommonDir(physical);
-          if (candidateCommonDir === null || path.relative(commonDir, candidateCommonDir) !== "") {
+          if (candidateCommonDir === null || path.relative(commonDir, candidateCommonDir) !== "")
             return false;
-          }
-
-          const gitDir = yield* executeGit(
-            "GitVcsDriver.validateWorktreePath.gitDir",
-            physical,
-            ["rev-parse", "--absolute-git-dir"],
-            { timeoutMs: 5_000 },
-          );
-          const gitDirPath = gitDir.stdout.replace(/\n$/, "");
-          if (gitDir.stdoutTruncated || !path.isAbsolute(gitDirPath)) return false;
           const adminDir = yield* fileSystem.realPath(gitDirPath);
           if (main) return path.relative(commonDir, adminDir) === "";
           // Git lists the main entry first. A linked entry must point back from its own admin dir.

@@ -276,6 +276,16 @@ class NodePtyProcess implements PtyAdapter.PtyProcess {
     this.process.kill(this.platform === "win32" ? undefined : signal);
   }
 
+  pause(): void {
+    if (this.exitEvent) return;
+    this.process.pause();
+  }
+
+  resume(): void {
+    if (this.exitEvent) return;
+    this.process.resume();
+  }
+
   onData(callback: (data: string) => void): () => void {
     if (this.platform !== "win32") {
       const disposable = this.process.onData(callback);

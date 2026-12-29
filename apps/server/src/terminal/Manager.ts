@@ -119,6 +119,8 @@ const DEFAULT_HISTORY_BYTE_LIMIT = 8 * 1024 * 1024;
 const MAX_HISTORY_FILENAME_BYTES = 143;
 const MAX_HISTORY_CHUNK_LENGTH = 16 * 1024;
 const MAX_OUTPUT_DELTA_ENTRIES = 4_096;
+const PTY_INGRESS_HIGH_WATER_CHARS = 2 * 1024 * 1024;
+const PTY_INGRESS_LOW_WATER_CHARS = 512 * 1024;
 const DEFAULT_PERSIST_DEBOUNCE_MS = 250;
 const DEFAULT_SUBPROCESS_POLL_INTERVAL_MS = 1_000;
 const MAX_SUBPROCESS_POLL_INTERVAL_MS = 60_000;
@@ -365,6 +367,8 @@ interface TerminalSessionState {
   pendingHistoryControlSequence: string;
   pendingProcessEvents: Array<PendingProcessEvent | undefined>;
   pendingProcessEventIndex: number;
+  pendingProcessOutputChars: number;
+  ptyPaused: boolean;
   processEventDrainRunning: boolean;
   exitCode: number | null;
   exitSignal: number | null;
@@ -680,6 +684,42 @@ function cleanupProcessHandles(session: TerminalSessionState): void {
   session.unsubscribeExit = null;
 }
 
+function pausePtyIngressIfNeeded(session: TerminalSessionState): void {
+  if (
+    !session.ptyPaused &&
+    session.pendingProcessOutputChars >= PTY_INGRESS_HIGH_WATER_CHARS &&
+    session.process?.pause
+  ) {
+    session.ptyPaused = true;
+    try {
+      session.process.pause();
+    } catch {
+      session.ptyPaused = false;
+    }
+  }
+}
+
+function resumePtyIngressIfNeeded(session: TerminalSessionState, force = false): void {
+  if (
+    session.ptyPaused &&
+    (force || session.pendingProcessOutputChars <= PTY_INGRESS_LOW_WATER_CHARS)
+  ) {
+    session.ptyPaused = false;
+    try {
+      session.process?.resume?.();
+    } catch {
+      // Process already exited or closed; nothing left to resume.
+    }
+  }
+}
+
+function resetPendingProcessEvents(session: TerminalSessionState): void {
+  session.pendingProcessEvents = [];
+  session.pendingProcessEventIndex = 0;
+  session.pendingProcessOutputChars = 0;
+  resumePtyIngressIfNeeded(session, true);
+}
+
 function enqueueProcessEvent(
   session: TerminalSessionState,
   expectedPid: number,
@@ -690,6 +730,10 @@ function enqueueProcessEvent(
   }
 
   session.pendingProcessEvents.push(event);
+  if (event.type === "output") {
+    session.pendingProcessOutputChars += event.data.length;
+    pausePtyIngressIfNeeded(session);
+  }
   if (session.processEventDrainRunning) {
     return false;
   }
@@ -3172,16 +3216,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     while (true) {
       const action: DrainProcessEventAction = yield* Effect.sync(() => {
         if (session.pid !== expectedPid || !session.process || session.status !== "running") {
-          session.pendingProcessEvents = [];
-          session.pendingProcessEventIndex = 0;
+          resetPendingProcessEvents(session);
           session.processEventDrainRunning = false;
           return { type: "idle" } as const;
         }
 
         const nextEvent = session.pendingProcessEvents[session.pendingProcessEventIndex];
         if (!nextEvent) {
-          session.pendingProcessEvents = [];
-          session.pendingProcessEventIndex = 0;
+          resetPendingProcessEvents(session);
           session.processEventDrainRunning = false;
           return { type: "idle" } as const;
         }
@@ -3196,6 +3238,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         }
 
         if (nextEvent.type === "output") {
+          session.pendingProcessOutputChars -= nextEvent.data.length;
           const sanitized = sanitizeTerminalHistoryChunk(
             session.pendingHistoryControlSequence,
             nextEvent.data,
@@ -3223,6 +3266,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         }
 
         const process = session.process;
+        resetPendingProcessEvents(session);
         cleanupProcessHandles(session);
         session.process = null;
         releasePaste(process);
@@ -3231,8 +3275,6 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         session.childCommandLabel = null;
         session.status = "exited";
         session.pendingHistoryControlSequence = "";
-        session.pendingProcessEvents = [];
-        session.pendingProcessEventIndex = 0;
         session.processEventDrainRunning = false;
         session.exitCode = Number.isInteger(nextEvent.event.exitCode)
           ? nextEvent.event.exitCode
@@ -3269,6 +3311,11 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           sequence: action.sequence,
           data: action.data,
         });
+        yield* Effect.sync(() => {
+          if (session.pid === expectedPid && session.status === "running") {
+            resumePtyIngressIfNeeded(session);
+          }
+        });
         continue;
       }
 
@@ -3296,6 +3343,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
     const updatedAt = yield* nowIso;
     yield* modifyManagerState((state) => {
+      resetPendingProcessEvents(session);
       cleanupProcessHandles(session);
       session.process = null;
       releasePaste(process);
@@ -3304,8 +3352,6 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       session.childCommandLabel = null;
       session.status = "exited";
       session.pendingHistoryControlSequence = "";
-      session.pendingProcessEvents = [];
-      session.pendingProcessEventIndex = 0;
       session.processEventDrainRunning = false;
       session.updatedAt = updatedAt;
       return [undefined, state] as const;
@@ -3456,8 +3502,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       session.exitSignal = null;
       session.hasRunningSubprocess = false;
       session.childCommandLabel = null;
-      session.pendingProcessEvents = [];
-      session.pendingProcessEventIndex = 0;
+      resetPendingProcessEvents(session);
       session.processEventDrainRunning = false;
       session.updatedAt = startingAt;
       return [undefined, state] as const;
@@ -3606,6 +3651,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       }
 
       yield* modifyManagerState((state) => {
+        resetPendingProcessEvents(session);
         cleanupProcessHandles(session);
         session.status = "error";
         session.startupError = message;
@@ -3613,8 +3659,6 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         session.process = null;
         session.hasRunningSubprocess = false;
         session.childCommandLabel = null;
-        session.pendingProcessEvents = [];
-        session.pendingProcessEventIndex = 0;
         session.processEventDrainRunning = false;
         advanceEventSequence(session);
         resetSessionGeneration(session);
@@ -3981,6 +4025,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         pendingHistoryControlSequence: "",
         pendingProcessEvents: [],
         pendingProcessEventIndex: 0,
+        pendingProcessOutputChars: 0,
+        ptyPaused: false,
         processEventDrainRunning: false,
         exitCode: null,
         exitSignal: null,
@@ -4051,8 +4097,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       liveSession.runtimeUnsetEnv = nextRuntimeUnsetEnv;
       liveSession.history.clear();
       liveSession.pendingHistoryControlSequence = "";
-      liveSession.pendingProcessEvents = [];
-      liveSession.pendingProcessEventIndex = 0;
+      resetPendingProcessEvents(liveSession);
       liveSession.processEventDrainRunning = false;
       resetSessionGeneration(liveSession);
       yield* persistHistory(liveSession.threadId, liveSession.terminalId, liveSession.history);
@@ -4062,8 +4107,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       liveSession.worktreePath = nextWorktreePath;
       liveSession.history.clear();
       liveSession.pendingHistoryControlSequence = "";
-      liveSession.pendingProcessEvents = [];
-      liveSession.pendingProcessEventIndex = 0;
+      resetPendingProcessEvents(liveSession);
       liveSession.processEventDrainRunning = false;
       resetSessionGeneration(liveSession);
       yield* persistHistory(liveSession.threadId, liveSession.terminalId, liveSession.history);
@@ -4789,6 +4833,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         session.history.clear();
         session.pendingProcessEvents = queuedExit ? [queuedExit] : [];
         session.pendingProcessEventIndex = 0;
+        session.pendingProcessOutputChars = 0;
+        resumePtyIngressIfNeeded(session, true);
         const eventStamp = advanceEventSequence(session);
         resetSessionGeneration(session);
         const pendingControlSequence = unfinishedSequenceReplay(
