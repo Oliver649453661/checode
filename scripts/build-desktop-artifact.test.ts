@@ -20,15 +20,22 @@ import {
   buildDesktopBundles,
   BundleNotSelfContainedError,
   BuildCommandFailedError,
+  cleanStagedInstallArtifacts,
   readWorkspaceConfig,
   createBuildConfig,
   DESKTOP_FILE_EXCLUSIONS,
+  MAC_FILE_EXCLUSIONS,
   packWindowsServerAsar,
+  pruneCursorSdkBuilds,
+  pruneStagedRuntime,
   renderMacPasskeyEntitlements,
+  resolveLinuxFileExclusions,
   resolveMacFileExclusions,
   resolveMacWebAuthnEntitlements,
   resolveMacPasskeySigningConfiguration,
   resolveMergedStageDependencies,
+  StagePackageMutationOutsideStageError,
+  stagePatchFiles,
   stageWslRuntimeArchive,
   validateLinuxPackagedPayload,
   validateMacPackagedPayload,
@@ -500,6 +507,183 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     );
   });
 
+  it.effect("prunes only redundant Cursor builds inside the staging directory", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-cursor-sdk-" });
+      const dist = path.join(root, "node_modules/@cursor/sdk/dist");
+      for (const build of ["esm", "bundled"]) {
+        yield* fs.makeDirectory(path.join(dist, build), { recursive: true });
+      }
+      yield* pruneCursorSdkBuilds(root);
+      assert.isTrue(yield* fs.exists(path.join(dist, "esm")));
+      yield* fs.makeDirectory(path.join(dist, "cjs"));
+      yield* fs.writeFileString(path.join(dist, "cjs/index.js"), "fixture");
+      if (symlinksSupported) {
+        const other = path.join(root, "other");
+        yield* fs.makeDirectory(other);
+        yield* fs.symlink(path.join(root, "node_modules"), path.join(other, "node_modules"));
+        yield* pruneCursorSdkBuilds(other);
+        assert.isTrue(yield* fs.exists(path.join(dist, "esm")));
+      }
+      yield* pruneCursorSdkBuilds(root);
+      assert.deepEqual(yield* fs.readDirectory(dist), ["cjs"]);
+      assert.isTrue(yield* fs.exists(path.join(dist, "cjs/index.js")));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("prunes staged tests and benchmarks, keeping loaders and source exports", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-runtime-" });
+      const modules = path.join(root, "node_modules");
+      const extras = [
+        "node-pty/test/pty.js",
+        "node-pty/lib/shared/terminal.test.js",
+        "node-pty/prebuilds/win32-x64/conpty.pdb",
+        "node-pty/prebuilds/win32-arm64/conpty_console_list.pdb",
+        "playwright-core/lib/vite/traceViewer/index.html",
+        "playwright-core/types/types.d.ts",
+        "speech-rule-engine/js/common/system.js",
+        "speech-rule-engine/mjs/common/system.js",
+        "undici/docs/api/Client.md",
+        "undici/tests/client.js",
+        "zod/src/v3/tests/Mocker.ts",
+        "zod/src/v3/benchmarks/primitives.ts",
+        "zod/src/v4/classic/tests/string.test.ts",
+        "zod/src/v4/core/tests/locales/en.test.ts",
+        "zod/src/v4/mini/tests/index.test.ts",
+      ];
+      const runtime = [
+        "node-pty/lib/terminal.js",
+        "node-pty/lib/worker/conoutSocketWorker.js",
+        "node-pty/prebuilds/win32-x64/pty.node",
+        "node-pty/third_party/conpty/1.0.0/win10-x64/OpenConsole.exe",
+        "node-pty/build/Release/conpty/OpenConsole.exe",
+        "playwright-core/index.js",
+        "playwright-core/lib/bootstrap.js",
+        "speech-rule-engine/lib/sre.js",
+        "speech-rule-engine/lib/mathmaps/en.json",
+        "undici/index.js",
+        "undici/lib/api/index.js",
+        "zod/LICENSE",
+        "zod/v3/index.cjs",
+        "zod/src/v4/classic/index.ts",
+        "other/src/v4/mini/tests/index.test.ts",
+        "koffi/src/koffi/src/static.cjs",
+        "koffi/src/koffi/src/static.js",
+        "other/docs/index.md",
+      ];
+      for (const file of [...extras, ...runtime]) {
+        const target = path.join(modules, file);
+        yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+        yield* fs.writeFileString(target, "fixture");
+      }
+      if (symlinksSupported) {
+        const other = path.join(root, "other");
+        yield* fs.makeDirectory(other);
+        yield* fs.symlink(modules, path.join(other, "node_modules"));
+        yield* pruneStagedRuntime(other);
+        for (const file of extras) assert.isTrue(yield* fs.exists(path.join(modules, file)), file);
+      }
+      yield* pruneStagedRuntime(root);
+      for (const file of extras) assert.isFalse(yield* fs.exists(path.join(modules, file)), file);
+      for (const file of runtime) assert.isTrue(yield* fs.exists(path.join(modules, file)), file);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("prunes redundant Windows ConPTY copies only when the target prebuild exists", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-conpty-prune-" });
+      const modules = path.join(root, "node_modules");
+      const files = [
+        "node-pty/prebuilds/win32-x64/conpty.node",
+        "node-pty/prebuilds/win32-x64/conpty/OpenConsole.exe",
+        "node-pty/prebuilds/win32-x64/conpty/conpty.dll",
+        "node-pty/third_party/conpty/1.25.0/win10-x64/OpenConsole.exe",
+        "node-pty/build/Release/conpty/OpenConsole.exe",
+      ];
+      for (const file of files) {
+        const target = path.join(modules, file);
+        yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+        yield* fs.writeFileString(target, "fixture");
+      }
+
+      // Missing win32-arm64/conpty.node leaves third_party and build/Release intact.
+      yield* pruneStagedRuntime(root, { target: { platform: "win", arch: "arm64" } });
+      assert.isTrue(
+        yield* fs.exists(
+          path.join(modules, "node-pty/third_party/conpty/1.25.0/win10-x64/OpenConsole.exe"),
+        ),
+      );
+      assert.isTrue(
+        yield* fs.exists(path.join(modules, "node-pty/build/Release/conpty/OpenConsole.exe")),
+      );
+
+      // Present win32-x64/conpty.node allows pruning redundant conpty copies while keeping the prebuild.
+      yield* pruneStagedRuntime(root, { target: { platform: "win", arch: "x64" } });
+      assert.isFalse(yield* fs.exists(path.join(modules, "node-pty/third_party/conpty")));
+      assert.isFalse(yield* fs.exists(path.join(modules, "node-pty/build/Release/conpty")));
+      assert.isTrue(
+        yield* fs.exists(path.join(modules, "node-pty/prebuilds/win32-x64/conpty.node")),
+      );
+      assert.isTrue(
+        yield* fs.exists(path.join(modules, "node-pty/prebuilds/win32-x64/conpty/OpenConsole.exe")),
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("stages only referenced patch files and cleans install artifacts after staging", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-stage-clean-" });
+      const repoRoot = path.join(root, "repo");
+      const stageDir = path.join(root, "stage");
+      yield* fs.makeDirectory(path.join(repoRoot, "patches"), { recursive: true });
+      yield* fs.makeDirectory(path.join(stageDir, "node_modules/pkg"), { recursive: true });
+      yield* fs.writeFileString(path.join(repoRoot, "patches/needed.patch"), "needed");
+      yield* fs.writeFileString(path.join(repoRoot, "patches/unused.patch"), "unused");
+
+      yield* stagePatchFiles(repoRoot, stageDir, { "needed@1.0.0": "patches/needed.patch" });
+      assert.isTrue(yield* fs.exists(path.join(stageDir, "patches/needed.patch")));
+      assert.isFalse(yield* fs.exists(path.join(stageDir, "patches/unused.patch")));
+
+      const traversal = yield* Effect.flip(
+        stagePatchFiles(repoRoot, stageDir, { "evil@1.0.0": "../escape.patch" }),
+      );
+      assert.instanceOf(traversal, StagePackageMutationOutsideStageError);
+
+      for (const artifact of [
+        "pnpm-workspace.yaml",
+        "pnpm-lock.yaml",
+        "node_modules/.modules.yaml",
+        "node_modules/.pnpm-workspace-state-v1.json",
+        "package.json",
+        "node_modules/pkg/index.js",
+      ]) {
+        yield* fs.writeFileString(path.join(stageDir, artifact), "fixture");
+      }
+
+      yield* cleanStagedInstallArtifacts(stageDir);
+      for (const removed of [
+        "patches",
+        "pnpm-workspace.yaml",
+        "pnpm-lock.yaml",
+        "node_modules/.modules.yaml",
+        "node_modules/.pnpm-workspace-state-v1.json",
+      ]) {
+        assert.isFalse(yield* fs.exists(path.join(stageDir, removed)), removed);
+      }
+      assert.isTrue(yield* fs.exists(path.join(stageDir, "package.json")));
+      assert.isTrue(yield* fs.exists(path.join(stageDir, "node_modules/pkg/index.js")));
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("ships Cursor platform assets outside asar for spawning and native loading", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -552,9 +736,33 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
-  it("drops the other architecture's Darwin prebuilds from single-architecture Mac builds", () => {
-    const excludes = (arch: "arm64" | "x64" | "universal", file: string) =>
+  it("drops staging metadata, unused prod-resources, and cross-platform prebuilds while keeping runtime icons", () => {
+    const desktopExcludes = (file: string) =>
+      DESKTOP_FILE_EXCLUSIONS.some((glob) => NodePath.matchesGlob(file, glob.slice(1)));
+    for (const file of [
+      "patches/node-pty@1.2.0.patch",
+      "pnpm-workspace.yaml",
+      "apps/desktop/prod-resources/kde-capture/che-kde-snap-shot",
+      "apps/desktop/prod-resources/hyprland-capture/che-hyprland-snap-shot",
+      "apps/desktop/prod-resources/icons/256x256.png",
+      "apps/desktop/prod-resources/icon.icns",
+    ]) {
+      assert.isTrue(desktopExcludes(file), file);
+    }
+    for (const kept of [
+      "apps/desktop/prod-resources/icon.png",
+      "apps/desktop/prod-resources/icon.ico",
+    ]) {
+      assert.isFalse(desktopExcludes(kept), kept);
+    }
+
+    const macExcludes = (arch: "arm64" | "x64" | "universal", file: string) =>
       resolveMacFileExclusions(arch).some((glob) => NodePath.matchesGlob(file, glob.slice(1)));
+    assert.isTrue(
+      MAC_FILE_EXCLUSIONS.some((glob) =>
+        NodePath.matchesGlob("node_modules/node-pty/prebuilds/linux-x64/pty.node", glob.slice(1)),
+      ),
+    );
     const x64 = [
       "node_modules/node-pty/prebuilds/darwin-x64/pty.node",
       "node_modules/objc-js/prebuilds/darwin-x64/node.napi.node",
@@ -565,15 +773,24 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ];
 
     for (const file of x64) {
-      assert.isTrue(excludes("arm64", file), file);
-      assert.isFalse(excludes("x64", file), file);
-      assert.isFalse(excludes("universal", file), file);
+      assert.isTrue(macExcludes("arm64", file), file);
+      assert.isFalse(macExcludes("x64", file), file);
+      assert.isFalse(macExcludes("universal", file), file);
     }
     for (const file of arm64) {
-      assert.isTrue(excludes("x64", file), file);
-      assert.isFalse(excludes("arm64", file), file);
-      assert.isFalse(excludes("universal", file), file);
+      assert.isTrue(macExcludes("x64", file), file);
+      assert.isFalse(macExcludes("arm64", file), file);
+      assert.isFalse(macExcludes("universal", file), file);
     }
+
+    const linuxExcludes = (arch: "arm64" | "x64", file: string) =>
+      resolveLinuxFileExclusions(arch).some((glob) => NodePath.matchesGlob(file, glob.slice(1)));
+    assert.isTrue(linuxExcludes("x64", "node_modules/node-pty/prebuilds/linux-arm64/pty.node"));
+    assert.isFalse(linuxExcludes("x64", "node_modules/node-pty/prebuilds/linux-x64/pty.node"));
+    assert.isTrue(linuxExcludes("arm64", "node_modules/node-pty/prebuilds/linux-x64/pty.node"));
+    assert.isFalse(linuxExcludes("arm64", "node_modules/node-pty/prebuilds/linux-arm64/pty.node"));
+    assert.isTrue(linuxExcludes("x64", "node_modules/node-pty/prebuilds/darwin-arm64/pty.node"));
+    assert.isTrue(linuxExcludes("x64", "node_modules/node-pty/prebuilds/win32-x64/conpty.node"));
   });
 
   it.effect("unpacks target Windows natives while excluding the other architecture", () =>
@@ -586,12 +803,22 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         });
         const sourceDir = path.join(tempDir, "server");
         const nativeFiles = [
+          "patches/unused.patch",
+          "pnpm-lock.yaml",
+          "pnpm-workspace.yaml",
+          "node_modules/pkg/index.d.ts",
+          "node_modules/pkg/index.d.cts",
+          "node_modules/pkg/index.d.mts",
+          "node_modules/node-pty/prebuilds/win32-x64/conpty.pdb",
           "node_modules/node-pty/prebuilds/win32-x64/conpty/OpenConsole.exe",
           "node_modules/node-pty/prebuilds/win32-arm64/conpty/OpenConsole.exe",
           "node_modules/node-pty/third_party/conpty/1.0.0/win10-x64/OpenConsole.exe",
           "node_modules/node-pty/third_party/conpty/1.0.0/win10-arm64/OpenConsole.exe",
+          "node_modules/node-pty/build/Release/conpty/OpenConsole.exe",
           "node_modules/node-pty/prebuilds/win32-x64/pty.node",
+          "node_modules/node-pty/prebuilds/darwin-arm64/pty.node",
           "node_modules/node-pty/prebuilds/linux-x64/pty.node",
+          "node_modules/other-native/prebuilds/linux-x64/addon.node",
         ];
 
         for (const nativeFile of nativeFiles) {
@@ -618,23 +845,53 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           ),
         );
         assert.isFalse(
-          yield* fs.exists(path.join(unpackedRoot, "node_modules/node-pty/prebuilds/linux-x64")),
+          yield* fs.exists(
+            path.join(unpackedRoot, "node_modules/other-native/prebuilds/linux-x64"),
+          ),
         );
         assert.equal(
           extractFile(
             asarPath,
-            path.join("node_modules", "node-pty", "prebuilds", "linux-x64", "pty.node"),
+            path.join("node_modules", "other-native", "prebuilds", "linux-x64", "addon.node"),
           ).toString(),
           "\x7fELF",
         );
+        for (const excluded of [
+          ["patches", "unused.patch"],
+          ["pnpm-lock.yaml"],
+          ["pnpm-workspace.yaml"],
+          ["node_modules", "pkg", "index.d.ts"],
+          ["node_modules", "pkg", "index.d.cts"],
+          ["node_modules", "pkg", "index.d.mts"],
+          ["node_modules", "node-pty", "prebuilds", "win32-x64", "conpty.pdb"],
+          ["node_modules", "node-pty", "prebuilds", "win32-arm64", "conpty", "OpenConsole.exe"],
+          ["node_modules", "node-pty", "prebuilds", "darwin-arm64", "pty.node"],
+          ["node_modules", "node-pty", "prebuilds", "linux-x64", "pty.node"],
+          [
+            "node_modules",
+            "node-pty",
+            "third_party",
+            "conpty",
+            "1.0.0",
+            "win10-x64",
+            "OpenConsole.exe",
+          ],
+          ["node_modules", "node-pty", "build", "Release", "conpty", "OpenConsole.exe"],
+        ]) {
+          assert.throws(
+            () => extractFile(asarPath, path.join(...excluded)),
+            undefined,
+            undefined,
+            `expected ${excluded.join("/")} to be excluded from server.asar`,
+          );
+        }
         assert.isFalse(
           yield* fs.exists(path.join(unpackedRoot, "node_modules/node-pty/prebuilds/win32-arm64")),
         );
         assert.isFalse(
-          yield* fs.exists(
-            path.join(unpackedRoot, "node_modules/node-pty/third_party/conpty/1.0.0/win10-arm64"),
-          ),
+          yield* fs.exists(path.join(unpackedRoot, "node_modules/node-pty/third_party")),
         );
+        assert.isFalse(yield* fs.exists(path.join(unpackedRoot, "node_modules/node-pty/build")));
       }),
     ),
   );

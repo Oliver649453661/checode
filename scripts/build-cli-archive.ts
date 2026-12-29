@@ -22,10 +22,14 @@ import rootPackageJson from "../package.json" with { type: "json" };
 import serverPackageJson from "../apps/server/package.json" with { type: "json" };
 
 import {
+  assertStagedPathWithinStageDir,
+  cleanStagedInstallArtifacts,
   createStagePatchedDependencies,
   createStageWorkspaceConfig,
+  pruneStagedRuntime,
   resolveFffNativeDependencies,
   STAGE_INSTALL_ARGS,
+  stagePatchFiles,
 } from "./build-desktop-artifact.ts";
 import { assertLinuxArm64PageCompatibility } from "./lib/linux-arm64-sea.ts";
 import { selectCliRuntimeExternalDependencies } from "./lib/cli-external-packages.ts";
@@ -47,6 +51,7 @@ const WorkspaceConfig = Schema.Struct({
 const decodeWorkspaceConfig = Schema.decodeEffect(fromYaml(WorkspaceConfig));
 const encodeJsonString = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const StageWorkspaceConfig = Schema.Struct({
+  enableGlobalVirtualStore: Schema.optional(Schema.Boolean),
   supportedArchitectures: Schema.Struct({
     os: Schema.Array(Schema.String),
     cpu: Schema.Array(Schema.String),
@@ -189,9 +194,7 @@ const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (inpu
       nodeLinker: "hoisted",
     }),
   );
-  if (Object.keys(patchedDependencies).length > 0) {
-    yield* fs.copy(path.join(input.repoRoot, "patches"), path.join(input.stageDir, "patches"));
-  }
+  yield* stagePatchFiles(input.repoRoot, input.stageDir, patchedDependencies);
 
   const install = yield* resolveSpawnCommand("vp", [...STAGE_INSTALL_ARGS]);
   yield* runCommand(
@@ -203,7 +206,12 @@ const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (inpu
     }),
     "vp install --prod (cli archive runtime externals)",
   );
+  yield* cleanStagedInstallArtifacts(input.stageDir);
 
+  yield* pruneStagedRuntime(input.stageDir, {
+    failOnExternal: true,
+    target: { platform: input.platform, arch: input.arch },
+  });
   const platformKey = cliArchivePlatformKey(input.platform, input.arch);
   const prebuildsDir = path.join(input.stageDir, "node_modules/node-pty/prebuilds");
   const foreignPrebuilds = (yield* fs
@@ -211,14 +219,12 @@ const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (inpu
     .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []))).filter(
     (entry) => entry !== platformKey,
   );
+  if (foreignPrebuilds.length > 0) {
+    yield* assertStagedPathWithinStageDir(input.stageDir, prebuildsDir, "prune node-pty prebuilds");
+  }
   for (const entry of [
     "package.json",
-    "pnpm-workspace.yaml",
-    "pnpm-lock.yaml",
-    "patches",
     "node_modules/.pnpm",
-    "node_modules/.modules.yaml",
-    "node_modules/.pnpm-workspace-state-v1.json",
     "node_modules/.bin",
     ...foreignPrebuilds.map((entry) => `node_modules/node-pty/prebuilds/${entry}`),
   ]) {
