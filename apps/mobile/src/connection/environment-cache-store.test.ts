@@ -6,6 +6,7 @@ import {
 } from "@cheche/client-runtime/platform";
 import {
   CommandId,
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
@@ -14,7 +15,9 @@ import {
   TurnItemId,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadDetailSnapshot,
+  type ServerConfig,
   type ThreadPullRequestLink,
+  type VcsListRefsResult,
 } from "@cheche/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -592,5 +595,135 @@ describe("mobile SQLite environment cache store", () => {
         setListScrolling(false, scrollOwner);
       }
     }),
+  );
+
+  it.effect(
+    "does not write shell, server config, or vcs-refs saves overtaken by clear, removal, or newer saves",
+    () =>
+      Effect.gen(function* () {
+        const memory = makeDatabase();
+        const store = yield* make().pipe(
+          Effect.provideService(MobileDatabase.MobileDatabase, memory.database),
+        );
+        const configWithCwd = (cwd: string): ServerConfig => ({
+          environment: {
+            environmentId: ENVIRONMENT_ID,
+            label: "Host",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "1.0.0",
+            capabilities: { repositoryIdentity: true },
+          },
+          auth: {
+            policy: "loopback-browser",
+            bootstrapMethods: [],
+            sessionMethods: ["browser-session-cookie"],
+            sessionCookieName: "che_session",
+          },
+          cwd,
+          keybindingsConfigPath: "/tmp/keybindings.json",
+          keybindings: [],
+          issues: [],
+          providers: [],
+          availableEditors: [],
+          observability: {
+            logsDirectoryPath: "/tmp/logs",
+            localTracingEnabled: false,
+            otlpTracesEnabled: false,
+            otlpMetricsEnabled: false,
+            otlpLogsEnabled: false,
+          },
+          settings: DEFAULT_SERVER_SETTINGS,
+        });
+        const refsWithBranch = (name: string): VcsListRefsResult => ({
+          refs: [
+            {
+              name,
+              current: true,
+              isDefault: false,
+              worktreePath: null,
+            },
+          ],
+          isRepo: true,
+          hasPrimaryRemote: false,
+          nextCursor: null,
+          totalCount: 1,
+        });
+        const scrollOwner = {};
+        setListScrolling(true, scrollOwner);
+        try {
+          const olderShell = yield* store
+            .saveShell(ENVIRONMENT_ID, { ...SHELL_SNAPSHOT, snapshotSequence: 1 })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          const newerShell = yield* store
+            .saveShell(ENVIRONMENT_ID, { ...SHELL_SNAPSHOT, snapshotSequence: 2 })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          const olderConfig = yield* store
+            .saveServerConfig(ENVIRONMENT_ID, configWithCwd("/old"))
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          const newerConfig = yield* store
+            .saveServerConfig(ENVIRONMENT_ID, configWithCwd("/new"))
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          const olderRefs = yield* store
+            .saveVcsRefs(ENVIRONMENT_ID, "/repo", refsWithBranch("old-branch"))
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          const newerRefs = yield* store
+            .saveVcsRefs(ENVIRONMENT_ID, "/repo", refsWithBranch("new-branch"))
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          const removedRefs = yield* store
+            .saveVcsRefs(ENVIRONMENT_ID, "/removed", refsWithBranch("ghost"))
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* store.removeVcsRefs(ENVIRONMENT_ID, "/removed");
+
+          setListScrolling(false, scrollOwner);
+          yield* Fiber.join(olderShell);
+          yield* Fiber.join(newerShell);
+          yield* Fiber.join(olderConfig);
+          yield* Fiber.join(newerConfig);
+          yield* Fiber.join(olderRefs);
+          yield* Fiber.join(newerRefs);
+          yield* Fiber.join(removedRefs);
+
+          expect(Option.getOrThrow(yield* store.loadShell(ENVIRONMENT_ID)).snapshotSequence).toBe(
+            2,
+          );
+          expect(Option.getOrThrow(yield* store.loadServerConfig(ENVIRONMENT_ID)).cwd).toBe("/new");
+          expect(
+            Option.getOrThrow(yield* store.loadVcsRefs(ENVIRONMENT_ID, "/repo")).refs[0]?.name,
+          ).toBe("new-branch");
+          expect(yield* store.loadVcsRefs(ENVIRONMENT_ID, "/removed")).toEqual(Option.none());
+
+          setListScrolling(true, scrollOwner);
+          const clearedShell = yield* store
+            .saveShell(ENVIRONMENT_ID, { ...SHELL_SNAPSHOT, snapshotSequence: 9 })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          const clearedConfig = yield* store
+            .saveServerConfig(ENVIRONMENT_ID, configWithCwd("/ghost"))
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          const clearedRefs = yield* store
+            .saveVcsRefs(ENVIRONMENT_ID, "/repo", refsWithBranch("ghost"))
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* store.clear(ENVIRONMENT_ID);
+
+          setListScrolling(false, scrollOwner);
+          yield* Fiber.join(clearedShell);
+          yield* Fiber.join(clearedConfig);
+          yield* Fiber.join(clearedRefs);
+
+          expect(yield* store.loadShell(ENVIRONMENT_ID)).toEqual(Option.none());
+          expect(yield* store.loadServerConfig(ENVIRONMENT_ID)).toEqual(Option.none());
+          expect(yield* store.loadVcsRefs(ENVIRONMENT_ID, "/repo")).toEqual(Option.none());
+
+          setListScrolling(true, scrollOwner);
+          const clearedKindRefs = yield* store
+            .saveVcsRefs(ENVIRONMENT_ID, "/repo-2", refsWithBranch("ghost-2"))
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* store.clearVcsRefs(ENVIRONMENT_ID);
+          setListScrolling(false, scrollOwner);
+          yield* Fiber.join(clearedKindRefs);
+          expect(yield* store.loadVcsRefs(ENVIRONMENT_ID, "/repo-2")).toEqual(Option.none());
+        } finally {
+          setListScrolling(false, scrollOwner);
+        }
+      }),
   );
 });

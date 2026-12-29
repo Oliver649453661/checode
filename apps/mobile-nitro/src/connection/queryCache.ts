@@ -43,6 +43,10 @@ export function createEnvironmentQueryStore(backend: QueryStoreBackend) {
   const maxEntries = backend.maxEntries ?? MAX_MEMORY_QUERY_ENTRIES;
   const memory = new Map<string, string>();
   const generations = new Map<EnvironmentId, number>();
+  // Monotonic per-key write version prevents stale disk reads or LRU evictions from
+  // clobbering newer memory entries or aborting newer deferred disk writes.
+  let nextWriteVersion = 0;
+  const writeVersions = new Map<string, number>();
 
   const cacheKey = (environmentId: EnvironmentId, key: string) => `${environmentId}\0${key}`;
   const remember = (fullKey: string, payload: string) => {
@@ -60,6 +64,9 @@ export function createEnvironmentQueryStore(backend: QueryStoreBackend) {
     for (const key of memory.keys()) {
       if (key.startsWith(prefix)) memory.delete(key);
     }
+    for (const key of writeVersions.keys()) {
+      if (key.startsWith(prefix)) writeVersions.delete(key);
+    }
   };
 
   const store = {
@@ -71,6 +78,7 @@ export function createEnvironmentQueryStore(backend: QueryStoreBackend) {
         return Option.some(cached);
       }
       const generation = generations.get(environmentId) ?? 0;
+      const version = writeVersions.get(fullKey) ?? 0;
       const raw = yield* Effect.tryPromise({
         try: () => backend.readFile(queryCachePath(environmentId, key)),
         catch: () => undefined,
@@ -78,9 +86,14 @@ export function createEnvironmentQueryStore(backend: QueryStoreBackend) {
       if (raw === undefined) return Option.none<string>();
       const decoded = decodeStoredQueryEntry(raw);
       if (Option.isNone(decoded) || decoded.value.key !== key) return Option.none<string>();
-      if ((generations.get(environmentId) ?? 0) === generation) {
-        remember(fullKey, decoded.value.payload);
+      if ((generations.get(environmentId) ?? 0) !== generation) {
+        return Option.none<string>();
       }
+      if ((writeVersions.get(fullKey) ?? 0) !== version) {
+        // A newer save landed while disk I/O was in flight; never overwrite memory with stale data.
+        return Option.fromUndefinedOr(memory.get(fullKey));
+      }
+      remember(fullKey, decoded.value.payload);
       return Option.some(decoded.value.payload);
     }),
     save: Effect.fn("NitroQueryCache.save")(function* (
@@ -90,9 +103,14 @@ export function createEnvironmentQueryStore(backend: QueryStoreBackend) {
     ) {
       const fullKey = cacheKey(environmentId, key);
       const generation = generations.get(environmentId) ?? 0;
+      const version = ++nextWriteVersion;
+      writeVersions.set(fullKey, version);
       remember(fullKey, payload);
       if (backend.waitUntilIdle !== undefined) yield* backend.waitUntilIdle;
-      if ((generations.get(environmentId) ?? 0) !== generation || memory.get(fullKey) !== payload) {
+      if (
+        (generations.get(environmentId) ?? 0) !== generation ||
+        writeVersions.get(fullKey) !== version
+      ) {
         return;
       }
       yield* Effect.tryPromise({

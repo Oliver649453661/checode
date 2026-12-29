@@ -66,21 +66,22 @@ function resolveRelative(
 interface ParsedImport {
   readonly specifier: string;
   readonly isDynamic: boolean;
+  readonly isTypeOnly: boolean;
 }
 
 function parseImports(source: string): ParsedImport[] {
   const parsed: ParsedImport[] = [];
-  const staticRe = /(?:^|\n)\s*(?:import|export)[\s\S]*?from\s+["']([^"']+)["']/g;
+  const staticRe = /(?:^|\n)\s*(?:import|export)(\s+type\b)?[\s\S]*?from\s+["']([^"']+)["']/g;
   const bareRe = /(?:^|\n)\s*import\s+["']([^"']+)["']/g;
   const dynamicRe = /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g;
   for (const match of source.matchAll(staticRe)) {
-    parsed.push({ specifier: match[1]!, isDynamic: false });
+    parsed.push({ specifier: match[2]!, isDynamic: false, isTypeOnly: match[1] !== undefined });
   }
   for (const match of source.matchAll(bareRe)) {
-    parsed.push({ specifier: match[1]!, isDynamic: false });
+    parsed.push({ specifier: match[1]!, isDynamic: false, isTypeOnly: false });
   }
   for (const match of source.matchAll(dynamicRe)) {
-    parsed.push({ specifier: match[1]!, isDynamic: true });
+    parsed.push({ specifier: match[1]!, isDynamic: true, isTypeOnly: false });
   }
   return parsed;
 }
@@ -99,6 +100,8 @@ interface PlatformGraph {
   readonly platform: Platform;
   readonly files: ReadonlyArray<string>;
   readonly staticEdges: ReadonlyMap<string, ReadonlyArray<string>>;
+  readonly staticValueEdges: ReadonlyMap<string, ReadonlyArray<string>>;
+  readonly staticValueSpecifiers: ReadonlyMap<string, ReadonlyArray<string>>;
   readonly crossLayerEdges: ReadonlySet<string>;
 }
 
@@ -108,10 +111,19 @@ function buildPlatformGraph(platform: Platform): PlatformGraph {
     .filter((file) => isRelevantForPlatform(file, platform))
     .sort();
   const staticEdges = new Map<string, string[]>();
+  const staticValueEdges = new Map<string, string[]>();
+  const staticValueSpecifiers = new Map<string, string[]>();
   const crossLayerEdges = new Set<string>();
   for (const file of files) {
     const targets = new Set<string>();
-    for (const { specifier, isDynamic } of parseImports(NodeFS.readFileSync(file, "utf8"))) {
+    const valueTargets = new Set<string>();
+    const valueSpecs = new Set<string>();
+    for (const { specifier, isDynamic, isTypeOnly } of parseImports(
+      NodeFS.readFileSync(file, "utf8"),
+    )) {
+      if (!isDynamic && !isTypeOnly) {
+        valueSpecs.add(specifier);
+      }
       const resolved = resolveRelative(file, specifier, extensionOrder);
       if (resolved === null || resolved === file) {
         continue;
@@ -131,11 +143,16 @@ function buildPlatformGraph(platform: Platform): PlatformGraph {
       }
       if (!isDynamic) {
         targets.add(resolved);
+        if (!isTypeOnly) {
+          valueTargets.add(resolved);
+        }
       }
     }
     staticEdges.set(file, [...targets]);
+    staticValueEdges.set(file, [...valueTargets]);
+    staticValueSpecifiers.set(file, [...valueSpecs]);
   }
-  return { platform, files, staticEdges, crossLayerEdges };
+  return { platform, files, staticEdges, staticValueEdges, staticValueSpecifiers, crossLayerEdges };
 }
 
 function findCycles(graph: PlatformGraph): ReadonlyArray<ReadonlyArray<string>> {
@@ -198,6 +215,48 @@ function findCycles(graph: PlatformGraph): ReadonlyArray<ReadonlyArray<string>> 
   return cycles;
 }
 
+const COLD_BOOT_FORBIDDEN_TARGETS = [
+  "@cheche/mobile-device-stream",
+  "react-native-pdf-jsi",
+  "@pierre/diffs",
+  "SettingsRouteScreen",
+] as const;
+
+function findColdBootLeaks(graph: PlatformGraph): ReadonlyArray<string> {
+  const entry = NodePath.resolve(SOURCE_ROOT, "App.tsx");
+  const parent = new Map<string, string | null>([[entry, null]]);
+  const queue = [entry];
+  const leaks: string[] = [];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const specifier of graph.staticValueSpecifiers.get(current) ?? []) {
+      const matched = COLD_BOOT_FORBIDDEN_TARGETS.find(
+        (target) =>
+          specifier === target ||
+          specifier.startsWith(`${target}/`) ||
+          specifier.endsWith(`/${target}`),
+      );
+      if (matched !== undefined) {
+        const chain: string[] = [];
+        let cursor: string | null = current;
+        while (cursor !== null) {
+          chain.unshift(NodePath.relative(SOURCE_ROOT, cursor));
+          cursor = parent.get(cursor) ?? null;
+        }
+        chain.push(specifier);
+        leaks.push(chain.join(" -> "));
+      }
+    }
+    for (const next of graph.staticValueEdges.get(current) ?? []) {
+      if (!parent.has(next)) {
+        parent.set(next, current);
+        queue.push(next);
+      }
+    }
+  }
+  return leaks;
+}
+
 const graphs = PLATFORMS.map(buildPlatformGraph);
 
 describe("mobile dependency graph", () => {
@@ -206,4 +265,12 @@ describe("mobile dependency graph", () => {
     expect(graph.files.length).toBeGreaterThan(500);
     expect(findCycles(graph)).toEqual([]);
   });
+
+  it.each(PLATFORMS)(
+    "keeps heavy lazy-route modules unreachable from cold-boot entry under %s resolution",
+    (platform) => {
+      const graph = graphs.find((candidate) => candidate.platform === platform)!;
+      expect(findColdBootLeaks(graph)).toEqual([]);
+    },
+  );
 });

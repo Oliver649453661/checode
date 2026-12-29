@@ -167,74 +167,90 @@ class HybridCheVoice : HybridCheVoiceSpec() {
 
   @SuppressLint("MissingPermission")
   override fun startRecording(maxSeconds: Double) {
-    val activity = currentActivity() ?: throw IllegalStateException("No active Android activity")
-    val file = preparedFile ?: throw IllegalStateException("No recording is prepared")
-    val minBuffer = AudioRecord.getMinBufferSize(
-      SAMPLE_RATE,
-      AudioFormat.CHANNEL_IN_MONO,
-      AudioFormat.ENCODING_PCM_16BIT,
-    )
-    val bufferSize = maxOf(minBuffer, SAMPLE_RATE * 2 / 4)
-    val recorder = AudioRecord(
-      MediaRecorder.AudioSource.VOICE_RECOGNITION,
-      SAMPLE_RATE,
-      AudioFormat.CHANNEL_IN_MONO,
-      AudioFormat.ENCODING_PCM_16BIT,
-      bufferSize,
-    )
-    if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-      recorder.release()
-      throw IllegalStateException("Could not initialize the microphone")
+    if (!recording.compareAndSet(false, true)) {
+      throw IllegalStateException("Recording is already in progress")
     }
-    val preferredId = preferredInputUid.toIntOrNull()
-    if (preferredId != null) {
-      val manager = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-      val device = manager?.getDevices(AudioManager.GET_DEVICES_INPUTS)
-        ?.firstOrNull { it.id == preferredId }
-      if (device != null) {
-        recorder.preferredDevice = device
+    var recorder: AudioRecord? = null
+    try {
+      val activity = currentActivity() ?: throw IllegalStateException("No active Android activity")
+      val file = preparedFile ?: throw IllegalStateException("No recording is prepared")
+      val minBuffer = AudioRecord.getMinBufferSize(
+        SAMPLE_RATE,
+        AudioFormat.CHANNEL_IN_MONO,
+        AudioFormat.ENCODING_PCM_16BIT,
+      )
+      val bufferSize = maxOf(minBuffer, SAMPLE_RATE * 2 / 4)
+      val created = AudioRecord(
+        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+        SAMPLE_RATE,
+        AudioFormat.CHANNEL_IN_MONO,
+        AudioFormat.ENCODING_PCM_16BIT,
+        bufferSize,
+      )
+      if (created.state != AudioRecord.STATE_INITIALIZED) {
+        created.release()
+        throw IllegalStateException("Could not initialize the microphone")
       }
-    }
-    audioRecord = recorder
-    recording.set(true)
-    bytesWritten.set(0L)
-    latestMeteringDb = -160.0
-    val maxBytes = (maxSeconds * BYTES_PER_SECOND).toLong().coerceAtLeast(BYTES_PER_SECOND.toLong())
-    recorder.startRecording()
+      recorder = created
+      val preferredId = preferredInputUid.toIntOrNull()
+      if (preferredId != null) {
+        val manager = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val device = manager?.getDevices(AudioManager.GET_DEVICES_INPUTS)
+          ?.firstOrNull { it.id == preferredId }
+        if (device != null) {
+          created.preferredDevice = device
+        }
+      }
+      audioRecord = created
+      bytesWritten.set(0L)
+      latestMeteringDb = -160.0
+      val maxBytes = (maxSeconds * BYTES_PER_SECOND).toLong().coerceAtLeast(BYTES_PER_SECOND.toLong())
+      created.startRecording()
 
-    val thread = Thread({
-      val buffer = ByteArray(bufferSize)
-      try {
-        FileOutputStream(file).use { output ->
-          while (recording.get()) {
-            val read = recorder.read(buffer, 0, buffer.size)
-            if (read <= 0) {
-              if (read < 0) break
-              continue
-            }
-            val remaining = (maxBytes - bytesWritten.get()).toInt()
-            val toWrite = minOf(read, remaining)
-            if (toWrite > 0) {
-              output.write(buffer, 0, toWrite)
-              bytesWritten.addAndGet(toWrite.toLong())
-              latestMeteringDb = computeDecibels(buffer, toWrite)
-            }
-            if (bytesWritten.get() >= maxBytes) {
-              recording.set(false)
-              break
+      val thread = Thread({
+        val buffer = ByteArray(bufferSize)
+        try {
+          FileOutputStream(file).use { output ->
+            while (recording.get()) {
+              val read = created.read(buffer, 0, buffer.size)
+              if (read <= 0) {
+                if (read < 0) break
+                continue
+              }
+              val remaining = (maxBytes - bytesWritten.get()).toInt()
+              val toWrite = minOf(read, remaining)
+              if (toWrite > 0) {
+                output.write(buffer, 0, toWrite)
+                bytesWritten.addAndGet(toWrite.toLong())
+                latestMeteringDb = computeDecibels(buffer, toWrite)
+              }
+              if (bytesWritten.get() >= maxBytes) {
+                recording.set(false)
+                break
+              }
             }
           }
+        } catch (_: Throwable) {
+          // Handled in finally below so recording state and AudioRecord always release.
+        } finally {
+          recording.set(false)
+          runCatching { created.stop() }
+          runCatching { created.release() }
+          if (audioRecord === created) audioRecord = null
+          if (captureThread === Thread.currentThread()) captureThread = null
         }
-      } catch (_: Throwable) {
-        recording.set(false)
-      } finally {
+      }, "che-voice-capture")
+      captureThread = thread
+      thread.start()
+    } catch (error: Throwable) {
+      recording.set(false)
+      if (recorder != null) {
         runCatching { recorder.stop() }
         runCatching { recorder.release() }
         if (audioRecord === recorder) audioRecord = null
       }
-    }, "che-voice-capture")
-    captureThread = thread
-    thread.start()
+      throw error
+    }
   }
 
   override fun stopRecording(): Promise<Unit> = Promise.async {

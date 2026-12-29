@@ -14,9 +14,8 @@ import { WorkspaceEmptyDetail } from "../WorkspaceEmptyDetail";
 import { ScreenContent } from "../../../components/ui/ScreenContent";
 import { useAndroidControlSizing } from "../../../components/ui/useAndroidControlSizing";
 import { HomeRouteScreen } from "../../home/HomeRouteScreen";
-import { PullRequestsScreen } from "../../pull-requests/PullRequestsScreen";
 import { ListSearchToolbar } from "./ListSearchToolbar.android";
-import { IssuesScreen } from "../../issues/IssuesScreen";
+import { lazyScreen } from "../../../lib/lazyScreen";
 import { useAdaptiveWorkspaceLayout } from "../AdaptiveWorkspaceLayout";
 import { WorkspaceSettledContentWidthContext } from "../workspace-content-width";
 import { AndroidWorkspaceNavigation, FloatingWorkspaceTabs } from "./AndroidWorkspaceNavigation";
@@ -35,6 +34,13 @@ import { useSelectWorkspaceTab } from "./useSelectWorkspaceTab";
 import { useHardwareBack } from "../../../lib/backHandler";
 
 const TABS: readonly WorkspaceTab[] = NAVIGATION_TAB_ORDER;
+
+const PullRequestsScreen = lazyScreen<
+  typeof import("../../pull-requests/PullRequestsScreen").PullRequestsScreen
+>(() => require("../../pull-requests/PullRequestsScreen").PullRequestsScreen);
+const IssuesScreen = lazyScreen<typeof import("../../issues/IssuesScreen").IssuesScreen>(
+  () => require("../../issues/IssuesScreen").IssuesScreen,
+);
 
 export function WorkspaceRootScreen() {
   return usePaneRole() === "sidebar" ? <AndroidWorkspaceSidebar /> : <WorkspaceRoot />;

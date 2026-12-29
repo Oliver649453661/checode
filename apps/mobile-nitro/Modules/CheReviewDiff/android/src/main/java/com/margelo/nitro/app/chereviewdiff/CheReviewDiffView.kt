@@ -17,6 +17,7 @@ import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
@@ -60,6 +61,11 @@ class CheReviewDiffView(context: Context) : FrameLayout(context) {
 
   @Volatile private var rowsDecodeGeneration = 0
   @Volatile private var tokensDecodeGeneration = 0
+  @Volatile private var destroyed = false
+  private val payloadDecodeExecutor = Executors.newSingleThreadExecutor { runnable ->
+    Thread(runnable, "che-review-diff-decode").apply { isDaemon = true }
+  }
+  private val pendingPatches = mutableMapOf<Any, (Boolean) -> Unit>()
 
   init {
     swipeRefresh.setOnRefreshListener { onPullToRefresh?.invoke() }
@@ -188,28 +194,40 @@ class CheReviewDiffView(context: Context) : FrameLayout(context) {
     applyPendingInitialScroll()
   }
 
+  private fun submitDecode(task: Runnable): Boolean {
+    if (destroyed || payloadDecodeExecutor.isShutdown) return false
+    return try {
+      payloadDecodeExecutor.execute(task)
+      true
+    } catch (_: RejectedExecutionException) {
+      false
+    }
+  }
+
   fun setRowsJson(value: String) {
     rowsDecodeGeneration += 1
     canvasView.setViewportEventsPaused(true)
     val generation = rowsDecodeGeneration
-    val isCancelled = { generation != rowsDecodeGeneration || Thread.currentThread().isInterrupted }
+    val isCancelled = {
+      destroyed || generation != rowsDecodeGeneration || Thread.currentThread().isInterrupted
+    }
     val prepareLayout = canvasView.prepareRows(isCancelled)
-    decodeExecutor.execute {
-      if (isCancelled()) return@execute
+    submitDecode {
+      if (isCancelled()) return@submitDecode
       val decoded = parseRowsResult(value, isCancelled)
-      if (isCancelled()) return@execute
+      if (isCancelled()) return@submitDecode
       if (decoded.error != null) {
         post {
-          if (generation == rowsDecodeGeneration) {
+          if (!destroyed && generation == rowsDecodeGeneration) {
             onDebug?.invoke("rows-decode-failed", decoded.error)
           }
         }
-        return@execute
+        return@submitDecode
       }
       val codeLayouts = prepareLayout(decoded.rows)
-      if (isCancelled()) return@execute
+      if (isCancelled()) return@submitDecode
       post {
-        if (generation != rowsDecodeGeneration) return@post
+        if (destroyed || generation != rowsDecodeGeneration) return@post
         canvasView.useCodeLayouts(codeLayouts)
         rows = decoded.rows
         lastVisibleFileId = null
@@ -221,42 +239,71 @@ class CheReviewDiffView(context: Context) : FrameLayout(context) {
   fun setTokensJson(value: String) {
     tokensDecodeGeneration += 1
     val generation = tokensDecodeGeneration
-    decodeExecutor.execute {
-      if (generation != tokensDecodeGeneration || Thread.currentThread().isInterrupted) return@execute
+    submitDecode {
+      if (destroyed || generation != tokensDecodeGeneration || Thread.currentThread().isInterrupted) {
+        return@submitDecode
+      }
       val decodedTokens = parseTokensObject(value)
       post {
-        if (generation != tokensDecodeGeneration) return@post
+        if (destroyed || generation != tokensDecodeGeneration) return@post
         canvasView.tokensByRowId = decodedTokens
       }
     }
   }
 
+  private fun finishPatch(request: Any, accepted: Boolean) {
+    val callback = synchronized(pendingPatches) { pendingPatches.remove(request) }
+    callback?.invoke(accepted)
+  }
+
   fun setTokensPatchJson(value: String, completion: (Boolean) -> Unit) {
+    // A queued decode can be dropped on shutdown, and a detached view can drop a post.
+    val request = Any()
+    synchronized(pendingPatches) { pendingPatches[request] = completion }
     val contentKey = contentResetKey
-    decodeExecutor.execute {
+    val submitted = submitDecode {
       try {
         val payload = JSONObject(value)
         val resetKey = payload.optString("resetKey")
         val decodedTokens = parseTokensObject(
           payload.optJSONObject("tokensByRowId") ?: JSONObject(),
         )
-        post {
-          if (contentKey != contentResetKey ||
+        val posted = post {
+          if (destroyed || contentKey != contentResetKey ||
             (resetKey.isNotEmpty() && resetKey != tokensResetKey)
           ) {
-            completion(false)
+            finishPatch(request, false)
             return@post
           }
           if (decodedTokens.isNotEmpty()) {
             canvasView.tokensByRowId = canvasView.tokensByRowId + decodedTokens
           }
-          completion(true)
+          finishPatch(request, true)
         }
+        if (!posted) finishPatch(request, false)
       } catch (error: Exception) {
-        post {
-          onDebug?.invoke("tokens-patch-failed", error.message ?: "decode error")
-          completion(false)
+        val posted = post {
+          if (!destroyed) onDebug?.invoke("tokens-patch-failed", error.message ?: "decode error")
+          finishPatch(request, false)
         }
+        if (!posted) finishPatch(request, false)
+      }
+    }
+    if (!submitted) finishPatch(request, false)
+  }
+
+  fun cleanup() {
+    destroyed = true
+    payloadDecodeExecutor.shutdownNow()
+    val remaining = synchronized(pendingPatches) {
+      pendingPatches.values.toList().also { pendingPatches.clear() }
+    }
+    // Invoke outside the lock so a bridge callback can safely re-enter the view.
+    for (callback in remaining) {
+      try {
+        callback(false)
+      } catch (_: Exception) {
+        android.util.Log.w("CheReviewDiff", "Could not finish a cancelled token patch")
       }
     }
   }
@@ -349,12 +396,6 @@ class CheReviewDiffView(context: Context) : FrameLayout(context) {
   }
 
   private fun dp(value: Float): Float = value * resources.displayMetrics.density
-
-  companion object {
-    private val decodeExecutor = Executors.newFixedThreadPool(2) { runnable ->
-      Thread(runnable, "che-review-diff-decode").apply { isDaemon = true }
-    }
-  }
 }
 
 private class DiffScrollContainer(context: Context) : FrameLayout(context) {

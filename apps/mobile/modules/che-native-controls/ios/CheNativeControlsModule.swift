@@ -113,6 +113,10 @@ public final class CheNativeControlsModule: Module {
       self.filePreviewActivity.withLock { self.finishedFilePreview == identifier }
     }
 
+    Function("getLastBackgroundDurationMs") { () -> Double? in
+      CheBackgroundDurationTracker.lastBackgroundDurationMs()
+    }
+
     // A nil URL marks the item as one that could not be resolved.
     AsyncFunction("updateFile") { (identifier: String, index: Int, url: URL?) in
       if self.imageViewer?.identifier == identifier { self.imageViewer?.update(index: index, url: url) }

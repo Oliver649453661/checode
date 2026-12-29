@@ -6,14 +6,24 @@ import { msg } from "gt-i18n";
 import { createStackNavigator } from "nitro-ui-navigation";
 
 import type { MessageResolver } from "../../i18n/messages.ts";
+import { lazyScreen } from "../../navigation/lazyScreen.tsx";
 import type { AddProjectRoutes } from "../../routes.ts";
-import {
-  AddProjectDestinationScreen,
-  AddProjectLocalScreen,
-  AddProjectNewScreen,
-  AddProjectRepositoryScreen,
-  AddProjectScreen,
-} from "./AddProjectScreens.tsx";
+
+const AddProjectScreen = lazyScreen(() =>
+  import("./AddProjectScreens.tsx").then((m) => m.AddProjectScreen),
+);
+const AddProjectRepositoryScreen = lazyScreen(() =>
+  import("./AddProjectScreens.tsx").then((m) => m.AddProjectRepositoryScreen),
+);
+const AddProjectDestinationScreen = lazyScreen(() =>
+  import("./AddProjectScreens.tsx").then((m) => m.AddProjectDestinationScreen),
+);
+const AddProjectLocalScreen = lazyScreen(() =>
+  import("./AddProjectScreens.tsx").then((m) => m.AddProjectLocalScreen),
+);
+const AddProjectNewScreen = lazyScreen(() =>
+  import("./AddProjectScreens.tsx").then((m) => m.AddProjectNewScreen),
+);
 
 // Only its Screen is used: React Navigation reads any navigator's Screen elements, so the Chats
 // and Settings stacks both hold this flow.

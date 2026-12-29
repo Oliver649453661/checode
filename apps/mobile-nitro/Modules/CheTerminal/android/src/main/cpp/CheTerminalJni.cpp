@@ -445,6 +445,11 @@ Java_com_margelo_nitro_app_cheterminal_GhosttyBridge_nativeSnapshot(JNIEnv* env,
     return env->NewByteArray(0);
   }
 
+  std::vector<uint8_t> utf8;
+  utf8.reserve(16);
+  std::vector<uint32_t> codepoints;
+  codepoints.reserve(8);
+
   uint16_t written_rows = 0;
   while (written_rows < rows &&
          ghostty_render_state_row_iterator_next(session->row_iterator)) {
@@ -479,27 +484,48 @@ Java_com_margelo_nitro_app_cheterminal_GhosttyBridge_nativeSnapshot(JNIEnv* env,
       ghostty_render_state_row_cells_get(
           session->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN,
           &grapheme_count);
-      std::vector<uint8_t> utf8;
-      if (grapheme_count > 0) {
-        std::vector<uint32_t> codepoints(grapheme_count);
+
+      writer.U32(ArgbFromRgb(foreground));
+      writer.U32(ArgbFromRgb(background));
+      writer.U16(StyleFlags(style, selected));
+      if (grapheme_count == 0) {
+        writer.U16(0);
+      } else if (grapheme_count == 1) {
+        uint32_t codepoint = 0;
+        GhosttyCodepointBuffer buffer{};
+        buffer.ptr = &codepoint;
+        buffer.cap = 1;
+        if (ghostty_render_state_row_cells_get(
+                session->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+                &buffer) == GHOSTTY_SUCCESS) {
+          if (codepoint <= 0x7F) {
+            writer.U16(1);
+            writer.U8(static_cast<uint8_t>(codepoint));
+          } else {
+            utf8.clear();
+            AppendUtf8(&utf8, codepoint);
+            writer.U16(static_cast<uint16_t>(utf8.size()));
+            writer.Bytes(utf8);
+          }
+        } else {
+          writer.U16(0);
+        }
+      } else {
+        utf8.clear();
+        codepoints.resize(grapheme_count);
         GhosttyCodepointBuffer buffer{};
         buffer.ptr = codepoints.data();
         buffer.cap = codepoints.size();
         if (ghostty_render_state_row_cells_get(
                 session->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
                 &buffer) == GHOSTTY_SUCCESS) {
-          utf8.reserve(grapheme_count * 4);
           for (const auto codepoint : codepoints) AppendUtf8(&utf8, codepoint);
         }
+        const auto text_length = static_cast<uint16_t>(std::min<size_t>(utf8.size(), 65535));
+        writer.U16(text_length);
+        if (text_length != utf8.size()) utf8.resize(text_length);
+        writer.Bytes(utf8);
       }
-
-      const auto text_length = static_cast<uint16_t>(std::min<size_t>(utf8.size(), 65535));
-      writer.U32(ArgbFromRgb(foreground));
-      writer.U32(ArgbFromRgb(background));
-      writer.U16(StyleFlags(style, selected));
-      writer.U16(text_length);
-      if (text_length != utf8.size()) utf8.resize(text_length);
-      writer.Bytes(utf8);
       ++written_cols;
     }
 

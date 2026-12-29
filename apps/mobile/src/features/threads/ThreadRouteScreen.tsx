@@ -94,10 +94,9 @@ import {
 } from "../terminal/terminalLaunchContext";
 import type { ThreadDetailScreenProps } from "./ThreadDetailScreen";
 import { ThreadScreenBinding, ThreadScreenFallback, ThreadScreenHost } from "./ThreadScreenHost";
-import { draftRouteIdentity } from "./thread-route-state";
-import { NewTaskDraftRouteScreen, type NewTaskDraftRouteParams } from "./NewTaskDraftRouteScreen";
-import { GitOverviewSheet } from "./git/GitOverviewSheet";
-import { ThreadAgentsSheet, useThreadHasSubagents } from "./ThreadAgentsSheet";
+import { lazyScreen } from "../../lib/lazyScreen";
+import { draftRouteIdentity, type NewTaskDraftRouteParams } from "./thread-route-state";
+import { useThreadHasSubagents } from "./useThreadSubagents";
 import { useHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useSelectedThreadGitActions } from "../../state/use-selected-thread-git-actions";
@@ -125,7 +124,6 @@ import {
   useAdaptiveWorkspaceLayout,
   useWorkspacePaneState,
 } from "../layout/AdaptiveWorkspaceLayout";
-import { ThreadFileNavigatorPane } from "../files/thread-file-navigator-pane";
 import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
 import type { InspectorContent } from "../layout/inspector-panes";
 import {
@@ -153,6 +151,19 @@ import {
   forgetWorkspaceThread,
   workspaceThreadReopening,
 } from "../layout/workspace/workspace-selection-store";
+
+const NewTaskDraftRouteScreen = lazyScreen<
+  typeof import("./NewTaskDraftRouteScreen").NewTaskDraftRouteScreen
+>(() => require("./NewTaskDraftRouteScreen").NewTaskDraftRouteScreen);
+const GitOverviewSheet = lazyScreen<typeof import("./git/GitOverviewSheet").GitOverviewSheet>(
+  () => require("./git/GitOverviewSheet").GitOverviewSheet,
+);
+const ThreadAgentsSheet = lazyScreen<typeof import("./ThreadAgentsSheet").ThreadAgentsSheet>(
+  () => require("./ThreadAgentsSheet").ThreadAgentsSheet,
+);
+const ThreadFileNavigatorPane = lazyScreen<
+  typeof import("../files/thread-file-navigator-pane").ThreadFileNavigatorPane
+>(() => require("../files/thread-file-navigator-pane").ThreadFileNavigatorPane);
 
 function firstRouteParam(value: string | string[] | undefined): string | null {
   const first = Array.isArray(value) ? value[0] : value;

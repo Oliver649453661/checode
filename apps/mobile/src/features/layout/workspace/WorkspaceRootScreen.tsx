@@ -3,9 +3,9 @@ import { isSharedSlotTab } from "./navigation-tab-order";
 import { SharedSlotTitle } from "./SharedSlotTitle";
 import { WORKSPACE_TAB_LABELS, useEnabledNavigationTabs } from "./navigation-tabs";
 import { WorkspaceExtraTab } from "./WorkspaceExtraTab";
-import { WorkspaceSettingsList } from "../../settings/SettingsRouteScreen";
 import { WorkspaceSectionToolbar, useSectionHeaderCompose } from "./WorkspaceSectionToolbar";
 import { Toolbar } from "../../../components/ui/Toolbar";
+import { lazyScreen } from "../../../lib/lazyScreen";
 import { useNavigation } from "@react-navigation/native";
 import { useGT, useMessages } from "gt-react-native";
 import { use } from "react";
@@ -30,8 +30,6 @@ import {
 import { HomeRouteScreen } from "../../home/HomeRouteScreen";
 import { WorkspaceConnectionTitle } from "../../home/WorkspaceConnectionTitle";
 import { useAdaptiveWorkspaceLayout } from "../AdaptiveWorkspaceLayout";
-import { PullRequestsScreen } from "../../pull-requests/PullRequestsScreen";
-import { IssuesScreen } from "../../issues/IssuesScreen";
 import {
   WorkspaceTabsContext,
   WorkspaceTabsProvider,
@@ -53,6 +51,16 @@ import {
 import { openSettings } from "../../settings/settings-navigation";
 
 const TAB_TITLES = WORKSPACE_TAB_LABELS;
+
+const WorkspaceSettingsList = lazyScreen<
+  typeof import("../../settings/SettingsRouteScreen").WorkspaceSettingsList
+>(() => require("../../settings/SettingsRouteScreen").WorkspaceSettingsList);
+const PullRequestsScreen = lazyScreen<
+  typeof import("../../pull-requests/PullRequestsScreen").PullRequestsScreen
+>(() => require("../../pull-requests/PullRequestsScreen").PullRequestsScreen);
+const IssuesScreen = lazyScreen<typeof import("../../issues/IssuesScreen").IssuesScreen>(
+  () => require("../../issues/IssuesScreen").IssuesScreen,
+);
 
 function WorkspaceRootTitle(props: {
   readonly columnWidth: number;
