@@ -6,6 +6,7 @@ import { WorkspaceExtraTab } from "./WorkspaceExtraTab";
 import { WorkspaceSectionToolbar, useSectionHeaderCompose } from "./WorkspaceSectionToolbar";
 import { Toolbar } from "../../../components/ui/Toolbar";
 import { lazyScreen } from "../../../lib/lazyScreen";
+import { PullRequestsScreen, IssuesScreen } from "./LazyWorkspaceScreens";
 import { useNavigation } from "@react-navigation/native";
 import { useGT, useMessages } from "gt-react-native";
 import { use } from "react";
@@ -55,12 +56,6 @@ const TAB_TITLES = WORKSPACE_TAB_LABELS;
 const WorkspaceSettingsList = lazyScreen<
   typeof import("../../settings/SettingsRouteScreen").WorkspaceSettingsList
 >(() => require("../../settings/SettingsRouteScreen").WorkspaceSettingsList);
-const PullRequestsScreen = lazyScreen<
-  typeof import("../../pull-requests/PullRequestsScreen").PullRequestsScreen
->(() => require("../../pull-requests/PullRequestsScreen").PullRequestsScreen);
-const IssuesScreen = lazyScreen<typeof import("../../issues/IssuesScreen").IssuesScreen>(
-  () => require("../../issues/IssuesScreen").IssuesScreen,
-);
 
 function WorkspaceRootTitle(props: {
   readonly columnWidth: number;

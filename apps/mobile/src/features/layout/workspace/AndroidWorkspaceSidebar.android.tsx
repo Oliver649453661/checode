@@ -9,7 +9,7 @@ import { useAndroidControlSizing } from "../../../components/ui/useAndroidContro
 import { FLOATING_TABS } from "./floating-workspace-tabs";
 import { View } from "react-native";
 import { ScreenContent } from "../../../components/ui/ScreenContent";
-import { lazyScreen } from "../../../lib/lazyScreen";
+import { PullRequestsScreen, IssuesScreen } from "./LazyWorkspaceScreens";
 import { ListSearchToolbar } from "./ListSearchToolbar.android";
 import { selectedIssueKey } from "../../issues/issueParams";
 import { selectedPullRequestKey } from "../../pull-requests/pullRequestSelection";
@@ -24,13 +24,6 @@ import {
 import { WorkspaceTabPanes } from "./WorkspaceTabPanes";
 import { WorkspaceThreadSidebar } from "./WorkspaceThreadSidebar";
 import { WorkspaceAppBarScope } from "../../../components/ui/WorkspaceAppBar.android";
-
-const PullRequestsScreen = lazyScreen<
-  typeof import("../../pull-requests/PullRequestsScreen").PullRequestsScreen
->(() => require("../../pull-requests/PullRequestsScreen").PullRequestsScreen);
-const IssuesScreen = lazyScreen<typeof import("../../issues/IssuesScreen").IssuesScreen>(
-  () => require("../../issues/IssuesScreen").IssuesScreen,
-);
 
 /** The Home route in the sidebar column: the selected tab's list. */
 export function AndroidWorkspaceSidebar() {

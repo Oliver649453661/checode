@@ -33,6 +33,7 @@ const platformInputs: Record<NativePlatform, ReadonlyArray<string>> = {
     // android/app/build.gradle.kts and Modules/CheTerminal/android/nitro-ui.cmake.
     "apps/mobile/modules/che-terminal/android/src/main/jniLibs",
     "native/libghostty-vt/include",
+    "native/che-terminal",
   ],
 };
 // A module's other platform never reaches this platform's binary.
