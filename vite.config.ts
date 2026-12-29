@@ -300,25 +300,34 @@ export default defineConfig({
       "checode/no-global-process-runtime": "error",
       "checode/no-inline-schema-compile": "error",
       "checode/no-low-value-comments": "error",
-      "checode/no-manual-effect-runtime-in-tests": "error",
-      "checode/no-native-title-tooltip": "error",
-      // Test files only (the rule checks the filename).
-      "checode/no-polling-loop-in-tests": "error",
       "checode/no-layout-command-approval-writes": "error",
       "checode/no-raw-mcp-registration": "error",
-      "checode/no-real-time-wait-in-tests": "error",
-      "checode/no-test-in-loop": "error",
-      "checode/no-test-timeout-or-unreasoned-skip": "error",
       "checode/no-rpc-permission-bypass": ["error", { allowRawClientAccess: true }],
-      "checode/no-unscoped-has": "error",
-      "checode/no-wall-clock-in-tests": "error",
       "checode/namespace-node-imports": "error",
       "checode/prefer-catch-tags": "error",
       "checode/prefer-effect-fn": "error",
-      "checode/require-centered-scroll-gutter": "error",
       "checode/require-suppression-reason": "error",
     },
     overrides: [
+      {
+        files: ["**/*.{test,spec}.{ts,tsx,js,jsx,mts,cts,mjs,cjs}"],
+        rules: {
+          "checode/no-manual-effect-runtime-in-tests": "error",
+          "checode/no-polling-loop-in-tests": "error",
+          "checode/no-real-time-wait-in-tests": "error",
+          "checode/no-test-in-loop": "error",
+          "checode/no-test-timeout-or-unreasoned-skip": "error",
+          "checode/no-wall-clock-in-tests": "error",
+        },
+      },
+      {
+        files: ["**/*.{tsx,jsx}"],
+        rules: {
+          "checode/no-native-title-tooltip": "error",
+          "checode/no-unscoped-has": "error",
+          "checode/require-centered-scroll-gutter": "error",
+        },
+      },
       {
         files: [
           "**/*.{test,spec,testkit}.{ts,tsx}",

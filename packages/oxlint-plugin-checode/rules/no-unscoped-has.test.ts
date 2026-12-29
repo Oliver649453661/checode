@@ -1,4 +1,3 @@
-/* oxlint-disable checode/no-unscoped-has -- the fixtures are invalid on purpose */
 import { assert, describe } from "@effect/vitest";
 
 import { createOxlintRuleHarness } from "../test/utils.ts";

@@ -12,29 +12,55 @@ export default defineRule({
       description: "Require every lint or type-checker suppression to say why.",
     },
   },
-  create(context) {
-    const { sourceCode } = context;
+  createOnce(context) {
     return {
       Program() {
+        const { sourceCode } = context;
         const comments = sourceCode.getAllComments();
-        const ownLineCommentsByEndLine = new Map<number, ESTree.Comment>();
-        for (const comment of comments) {
-          const { line, column } = comment.loc.start;
-          if ((sourceCode.lines[line - 1] ?? "").slice(0, column).trim() === "") {
-            ownLineCommentsByEndLine.set(comment.loc.end.line, comment);
+        if (comments.length === 0) return;
+
+        let ownLineCommentsByEndLine: Map<number, ESTree.Comment> | undefined;
+        const getOwnLineCommentsByEndLine = () => {
+          if (ownLineCommentsByEndLine === undefined) {
+            ownLineCommentsByEndLine = new Map<number, ESTree.Comment>();
+            for (const comment of comments) {
+              const { line, column } = comment.loc.start;
+              if ((sourceCode.lines[line - 1] ?? "").slice(0, column).trim() === "") {
+                ownLineCommentsByEndLine.set(comment.loc.end.line, comment);
+              }
+            }
           }
-        }
+          return ownLineCommentsByEndLine;
+        };
 
         const explainedAbove = (directive: ESTree.Comment) => {
-          let above = ownLineCommentsByEndLine.get(directive.loc.start.line - 1);
+          const byEndLine = getOwnLineCommentsByEndLine();
+          let above = byEndLine.get(directive.loc.start.line - 1);
           while (
             above &&
             (DIRECTIVE_PATTERN.test(above.value) || EMPTY_COMMENT_PATTERN.test(above.value))
           ) {
-            above = ownLineCommentsByEndLine.get(above.loc.start.line - 1);
+            above = byEndLine.get(above.loc.start.line - 1);
           }
           return above !== undefined;
         };
+
+        let mayHaveDisableDirective = false;
+        for (const comment of comments) {
+          if (!mayHaveDisableDirective && comment.value.includes("disable")) {
+            mayHaveDisableDirective = true;
+          }
+          const after = TS_DIRECTIVE_PATTERN.exec(comment.value)?.[1];
+          if (after === undefined || after.replace(/^[\s:-]+/u, "").trim()) continue;
+          if (explainedAbove(comment)) continue;
+          context.report({
+            loc: comment.loc,
+            message:
+              "Say why: write the reason after the directive or in a comment on the line above.",
+          });
+        }
+
+        if (!mayHaveDisableDirective) return;
 
         for (const directive of sourceCode.getDisableDirectives().directives) {
           if (directive.type === "enable" || directive.justification?.trim()) continue;
@@ -43,17 +69,6 @@ export default defineRule({
             loc: directive.node.loc,
             message:
               "Say why: end the directive with `-- reason` or put a comment on the line above.",
-          });
-        }
-
-        for (const comment of comments) {
-          const after = TS_DIRECTIVE_PATTERN.exec(comment.value)?.[1];
-          if (after === undefined || after.replace(/^[\s:-]+/u, "").trim()) continue;
-          if (explainedAbove(comment)) continue;
-          context.report({
-            loc: comment.loc,
-            message:
-              "Say why: write the reason after the directive or in a comment on the line above.",
           });
         }
       },
