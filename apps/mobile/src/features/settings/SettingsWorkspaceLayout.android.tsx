@@ -5,10 +5,14 @@ import { View } from "react-native";
 
 import { AppText } from "../../components/ui/AppText";
 import { PaneContext } from "../../components/ui/Pane";
+import { lazyScreen } from "../../lib/lazyScreen";
 import { useAdaptiveWorkspaceLayout } from "../layout/adaptive-workspace-context";
 import { useAndroidWorkspaceRoot } from "../layout/workspace/AndroidWorkspaceTabsProvider";
-import { SettingsListScreen } from "./SettingsRouteScreen";
 import { SettingsScreen } from "./components/SettingsScreen";
+
+const SettingsListScreen = lazyScreen<typeof import("./SettingsRouteScreen").SettingsListScreen>(
+  () => require("./SettingsRouteScreen").SettingsListScreen,
+);
 
 const SETTINGS_LIST_ROUTE = { key: "settings-sidebar", name: "Settings" };
 

@@ -537,19 +537,11 @@ export function VoiceScreen() {
 
       <GroupedSection
         title={m(msg("Preferred order"))}
-        footer={
-          Platform.OS === "android"
-            ? m(
-                msg(
-                  "Voice input uses the first connected microphone in this list. Tap a row to reorder it. A wired or Bluetooth microphone is added by name when detected or used; swipe left on a named microphone to forget it.",
-                ),
-              )
-            : m(
-                msg(
-                  "Voice input uses the first connected microphone in this list. Tap a row to reorder it. A wired or Bluetooth microphone is added by name when detected or used; swipe left on a named microphone to forget it.",
-                ),
-              )
-        }
+        footer={m(
+          msg(
+            "Voice input uses the first connected microphone in this list. Tap a row to reorder it. A wired or Bluetooth microphone is added by name when detected or used; swipe left on a named microphone to forget it.",
+          ),
+        )}
       >
         {entries.map((entry, index) => {
           const key = microphoneEntryKey(entry);

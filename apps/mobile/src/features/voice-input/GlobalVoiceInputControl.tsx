@@ -1,6 +1,6 @@
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { useGT, useMessages } from "gt-react-native";
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import { Linking, Platform, Pressable, useWindowDimensions, View } from "react-native";
 import Animated, {
   Easing,
@@ -20,7 +20,7 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
 import { cn } from "../../lib/cn";
 import { CompactVoiceWaveform, DictationElapsedTime } from "./ComposerDictationControl";
-import { useGlobalVoiceInput } from "./VoiceInputProvider";
+import { useGlobalVoiceInput, usePassiveVoiceInputOverlay } from "./VoiceInputProvider";
 import { resolveVoiceComposerPresentation } from "./voiceInputPresentation";
 
 const PILL_HEIGHT = 36;
@@ -34,8 +34,8 @@ const MORPH_TIMING = {
 } as const;
 const ENTERING = FadeIn.duration(180).reduceMotion(ReduceMotion.System);
 
-export function GlobalVoiceInputControl(props: { readonly children: ReactNode }) {
-  const voice = useGlobalVoiceInput();
+export function GlobalVoiceInputControl() {
+  const voice = usePassiveVoiceInputOverlay();
   const [expanded, setExpanded] = useState(false);
   const resolveMessage = useMessages();
   const presentation = resolveVoiceComposerPresentation(
@@ -48,23 +48,9 @@ export function GlobalVoiceInputControl(props: { readonly children: ReactNode })
     !(voice.ownerKey && voice.focusedOwners.has(voice.ownerKey));
   // A pill that reappears starts collapsed.
   if (!visible && expanded) setExpanded(false);
-  const pill = visible ? (
-    <EdgeDictationPill expanded={expanded} onExpandedChange={setExpanded} />
-  ) : null;
-  return (
-    <>
-      <View
-        className="flex-1"
-        onStartShouldSetResponderCapture={() => {
-          if (expanded) setExpanded(false);
-          return false;
-        }}
-      >
-        {props.children}
-      </View>
-      {pill && Platform.OS === "ios" ? <FullWindowOverlay>{pill}</FullWindowOverlay> : pill}
-    </>
-  );
+  if (!visible) return null;
+  const pill = <EdgeDictationPill expanded={expanded} onExpandedChange={setExpanded} />;
+  return Platform.OS === "ios" ? <FullWindowOverlay>{pill}</FullWindowOverlay> : pill;
 }
 
 function EdgeDictationPill(props: {
@@ -108,6 +94,14 @@ function EdgeDictationPill(props: {
 
   return (
     <View pointerEvents="box-none" className="absolute inset-0">
+      {expanded ? (
+        <Pressable
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          className="absolute inset-0"
+          onPress={() => setExpanded(false)}
+        />
+      ) : null}
       <Animated.View
         entering={ENTERING}
         className="absolute rounded-l-full border border-r-0 border-border bg-card shadow-md shadow-black/10"

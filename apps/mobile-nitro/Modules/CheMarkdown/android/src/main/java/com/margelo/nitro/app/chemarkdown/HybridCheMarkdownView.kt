@@ -19,6 +19,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Layout
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -53,12 +54,14 @@ import com.margelo.nitro.renderer.LayoutNode
 import com.margelo.nitro.renderer.NativeView
 import com.margelo.nitro.renderer.ViewOperations
 import com.margelo.nitro.renderer.ViewState
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.ref.WeakReference
 import java.text.BreakIterator
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -154,7 +157,7 @@ private constructor(
     val density = AndroidHost.context.resources.displayMetrics.density
     val style = parseStyle(styleJson)
     val links = parseLinkVariants(linksJson)
-    val document = renderCached(markdown, styleJson, linksJson, style, links, density, false, null)
+    val document = renderCached(markdown, styleJson, linksJson, style, links, density, false, 0, null)
     // A code block's and a table's layout do not depend on the width, so they are built here too.
     for (segment in document.segments) {
       if (segment is CodeSegment) segment.layout else if (segment is TableSegment) segment.grid
@@ -224,7 +227,16 @@ private constructor(
     val selfRef = WeakReference(this)
     val timed = Log.isLoggable(LOG_TAG, Log.DEBUG)
     val started = if (timed) System.nanoTime() else 0L
-    val rendered = renderCached(shownMarkdown(), styleJson, linksJson, style, links, density, preserveSoftBreaks) {
+    val rendered = renderCached(
+      shownMarkdown(),
+      styleJson,
+      linksJson,
+      style,
+      links,
+      density,
+      preserveSoftBreaks,
+      System.identityHashCode(this),
+    ) {
       mainHandler.post {
         val host = selfRef.get() ?: return@post
         host.onImageBitmapLoaded()
@@ -273,15 +285,22 @@ private constructor(
   companion object : HybridCheMarkdownViewSpec.Companion {
     private val mainHandler = Handler(Looper.getMainLooper())
     private const val LOG_TAG = "CheMarkdown"
+    private const val MAX_IMAGE_BYTES = 16 * 1024 * 1024
+    private const val FAILED_IMAGE_TTL_MS = 60_000L
     private val EMPTY_DOCUMENT = RenderedDocument(emptyList(), false)
-    private val styleCache = HashMap<String, MarkdownStyle>(16)
+    private val styleCache = LruCache<String, MarkdownStyle>(16)
     private val linkVariantCache = LruCache<String, DocumentLinks>(64)
     private val renderedCache = LruCache<String, RenderedDocument>(128)
     private val imageBitmapCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
       override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
-    private val pendingImageWaiters = ConcurrentHashMap<String, MutableList<() -> Unit>>()
-    private val imageHttpClient = OkHttpClient()
+    private val failedImages = LruCache<String, Long>(256)
+    private val pendingImageWaiters = HashMap<String, MutableMap<Int, () -> Unit>>()
+    private val imageHttpClient = OkHttpClient.Builder()
+      .connectTimeout(15, TimeUnit.SECONDS)
+      .readTimeout(20, TimeUnit.SECONDS)
+      .callTimeout(30, TimeUnit.SECONDS)
+      .build()
     private val imageExecutor = Executors.newFixedThreadPool(3) { r ->
       Thread(r, "che-md-image").apply { isDaemon = true }
     }
@@ -408,7 +427,7 @@ private constructor(
 
     private fun parseStyle(json: String): MarkdownStyle {
       if (json.isEmpty()) return MarkdownStyle.DEFAULT
-      styleCache[json]?.let { return it }
+      styleCache.get(json)?.let { return it }
       val parsed = try {
         val obj = JSONObject(json)
         val bodyColor = parseCssColor(obj.optString("paragraphColor")) ?: Color.DKGRAY
@@ -491,8 +510,7 @@ private constructor(
       } catch (_: Throwable) {
         MarkdownStyle.DEFAULT
       }
-      if (styleCache.size >= 16) styleCache.clear()
-      styleCache[json] = parsed
+      styleCache.put(json, parsed)
       return parsed
     }
 
@@ -527,38 +545,69 @@ private constructor(
       links: DocumentLinks,
       density: Float,
       softBreaks: Boolean,
+      viewId: Int,
       onImageLoaded: (() -> Unit)?,
     ): RenderedDocument {
       if (markdown.isEmpty()) return EMPTY_DOCUMENT
       val key = cacheKey(styleJson, linksJson, density, softBreaks, markdown)
-      // A render with placeholders is not reused by a view that can wait for the images: it renders
-      // again, which asks for them (another view of the same text may be the one waiting so far).
-      renderedCache.get(key)?.let { if (!it.missingImages || onImageLoaded == null) return it }
-      val built = renderMarkdown(markdown, style, links, density, softBreaks, onImageLoaded)
+      // Reuse cached renders while all missing images are still within negative-cache TTL;
+      // live pending fetches still re-enter so another view can register itself as a waiter.
+      renderedCache.get(key)?.let { cached ->
+        if (
+          !cached.missingImages ||
+          onImageLoaded == null ||
+          (cached.retryAfterMs > 0L && SystemClock.elapsedRealtime() < cached.retryAfterMs)
+        ) {
+          return cached
+        }
+      }
+      val built = renderMarkdown(markdown, style, links, density, softBreaks, viewId, onImageLoaded)
       renderedCache.put(key, built)
       return built
     }
 
-    private fun requestImage(url: String, onLoaded: (() -> Unit)?): Bitmap? {
+    private fun requestImage(url: String, context: RenderContext): Bitmap? {
       imageBitmapCache.get(url)?.let { return it }
-      if (onLoaded == null) return null
+      val failedAt = failedImages.get(url)
+      if (failedAt != null) {
+        val retryAt = failedAt + FAILED_IMAGE_TTL_MS
+        if (SystemClock.elapsedRealtime() < retryAt) {
+          context.recordFailedImageRetry(retryAt)
+          return null
+        }
+        failedImages.remove(url)
+      }
+      val onLoaded = context.onImageLoaded
+      if (onLoaded == null) {
+        context.hasPendingImageFetch = true
+        return null
+      }
+      context.hasPendingImageFetch = true
+      if (!context.awaited.add(url)) return null
       val shouldFetch: Boolean
       synchronized(pendingImageWaiters) {
         val existing = pendingImageWaiters[url]
         if (existing != null) {
-          existing.add(onLoaded)
+          existing[context.viewId] = onLoaded
           shouldFetch = false
         } else {
-          pendingImageWaiters[url] = mutableListOf(onLoaded)
+          pendingImageWaiters[url] = LinkedHashMap<Int, () -> Unit>().apply {
+            put(context.viewId, onLoaded)
+          }
           shouldFetch = true
         }
       }
       if (shouldFetch) {
         imageExecutor.execute {
           val bmp = decodeImageFromUrl(url)
-          if (bmp != null) imageBitmapCache.put(url, bmp)
+          if (bmp != null) {
+            failedImages.remove(url)
+            imageBitmapCache.put(url, bmp)
+          } else {
+            failedImages.put(url, SystemClock.elapsedRealtime())
+          }
           val waiters = synchronized(pendingImageWaiters) {
-            pendingImageWaiters.remove(url) ?: emptyList()
+            pendingImageWaiters.remove(url)?.values?.toList() ?: emptyList()
           }
           if (bmp != null) {
             for (cb in waiters) cb()
@@ -566,6 +615,20 @@ private constructor(
         }
       }
       return null
+    }
+
+    private fun readBoundedBytes(stream: java.io.InputStream, maxBytes: Int): ByteArray? {
+      val buffer = ByteArray(16 * 1024)
+      val out = ByteArrayOutputStream()
+      var total = 0
+      while (true) {
+        val read = stream.read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > maxBytes) return null
+        out.write(buffer, 0, read)
+      }
+      return out.toByteArray()
     }
 
     private fun decodeImageFromUrl(url: String): Bitmap? {
@@ -578,8 +641,12 @@ private constructor(
             } else {
               val meta = url.substring(5, comma)
               val payload = url.substring(comma + 1).substringBefore('#')
-              if (meta.contains(";base64", ignoreCase = true)) {
-                Base64.decode(Uri.decode(payload), Base64.DEFAULT)
+              if (
+                meta.contains(";base64", ignoreCase = true) &&
+                payload.length <= (MAX_IMAGE_BYTES / 3 + 1) * 4
+              ) {
+                val decoded = Base64.decode(Uri.decode(payload), Base64.DEFAULT)
+                if (decoded.size <= MAX_IMAGE_BYTES) decoded else null
               } else {
                 null
               }
@@ -587,12 +654,18 @@ private constructor(
           }
           url.startsWith("file://") -> {
             val path = Uri.parse(url).path
-            if (path != null) File(path).takeIf { it.isFile }?.readBytes() else null
+            val file = path?.let(::File)?.takeIf { it.isFile && it.length() <= MAX_IMAGE_BYTES }
+            file?.readBytes()
           }
           url.startsWith("http://") || url.startsWith("https://") -> {
             val req = Request.Builder().url(url).get().build()
             imageHttpClient.newCall(req).execute().use { resp ->
-              if (resp.isSuccessful) resp.body?.bytes() else null
+              val body = if (resp.isSuccessful) resp.body else null
+              if (body == null || body.contentLength() > MAX_IMAGE_BYTES) {
+                null
+              } else {
+                body.byteStream().use { stream -> readBoundedBytes(stream, MAX_IMAGE_BYTES) }
+              }
             }
           }
           else -> null
@@ -610,7 +683,20 @@ private constructor(
       }
     }
 
-    private val HEADING_RE = Regex("^(#{1,6})\\s+(.+?)\\s*#*$")
+    // CommonMark §4.2: optional closing `#` run must be preceded by whitespace (so `# C#` keeps `#`),
+    // while all-hash headings (`#`, `# ###`) produce an empty heading.
+    private val EMPTY_HEADING_RE = Regex("^(#{1,6})(?:[ \\t]+#+)?[ \\t]*$")
+    private val HEADING_RE = Regex("^(#{1,6})[ \\t]+(.+?)(?:[ \\t]+#+)?[ \\t]*$")
+
+    private fun parseAtxHeading(trimmed: String): Pair<Int, String>? {
+      EMPTY_HEADING_RE.matchEntire(trimmed)?.let { match ->
+        return match.groupValues[1].length.coerceIn(1, 6) to ""
+      }
+      HEADING_RE.matchEntire(trimmed)?.let { match ->
+        return match.groupValues[1].length.coerceIn(1, 6) to match.groupValues[2]
+      }
+      return null
+    }
     private val HR_RE = Regex("^(\\s*[-*_]\\s*){3,}$")
     private val UL_RE = Regex("^(\\s*)[-*+]\\s+(.*)$")
     private val OL_RE = Regex("^(\\s*)(\\d+)[.)]\\s+(.*)$")
@@ -708,6 +794,7 @@ private constructor(
       val density: Float,
       /** `preserveSoftBreaks`: a paragraph's line breaks are drawn as typed. */
       val softBreaks: Boolean,
+      val viewId: Int,
       val onImageLoaded: (() -> Unit)?,
       /** Link reference definitions by their label, lower case with single spaces. */
       val references: Map<String, String>,
@@ -715,6 +802,14 @@ private constructor(
       val lineHeightPx = ceil(style.bodyLineHeight * density).toInt()
       var taskCount = 0
       var missingImages = false
+      var hasPendingImageFetch = false
+      var nextFailedRetryMs = 0L
+
+      fun recordFailedImageRetry(retryAtMs: Long) {
+        if (nextFailedRetryMs == 0L || retryAtMs < nextFailedRetryMs) {
+          nextFailedRetryMs = retryAtMs
+        }
+      }
 
       /** Changes when the same text would link elsewhere: other reference definitions, other variants. */
       val linkStamp = references.hashCode() * 31 + System.identityHashCode(links)
@@ -876,14 +971,18 @@ private constructor(
       links: DocumentLinks,
       density: Float,
       softBreaks: Boolean,
+      viewId: Int,
       onImageLoaded: (() -> Unit)?,
     ): RenderedDocument {
       val lines = raw.replace("\r\n", "\n").split("\n")
       val references = if (raw.contains("]:")) collectReferences(lines) else emptyMap()
-      val out = DocumentBuilder(RenderContext(style, links, density, softBreaks, onImageLoaded, references))
+      val out = DocumentBuilder(
+        RenderContext(style, links, density, softBreaks, viewId, onImageLoaded, references),
+      )
       renderBlocks(out, lines, 0)
       out.flushText()
-      return RenderedDocument(out.segments, out.context.missingImages)
+      val retryAfterMs = if (!out.context.hasPendingImageFetch) out.context.nextFailedRetryMs else 0L
+      return RenderedDocument(out.segments, out.context.missingImages, retryAfterMs)
     }
 
     /**
@@ -907,7 +1006,7 @@ private constructor(
     private fun startsBlock(trimmed: String): Boolean =
       fenceOpening(trimmed) ||
         trimmed.startsWith(">") ||
-        HEADING_RE.matches(trimmed) ||
+        parseAtxHeading(trimmed) != null ||
         HR_RE.matches(trimmed)
 
     /** Where the HTML block that starts at `start` ends, or `start` when that line starts none. */
@@ -1068,12 +1167,12 @@ private constructor(
         }
 
         // Heading
-        val heading = HEADING_RE.matchEntire(trimmed)
+        val heading = parseAtxHeading(trimmed)
         if (heading != null) {
           beginText(BLOCK_MARGIN_DP)
-          val level = heading.groupValues[1].length.coerceIn(1, 6)
+          val (level, headingText) = heading
           val start = sb.length
-          appendInline(sb, heading.groupValues[2], context)
+          if (headingText.isNotEmpty()) appendInline(sb, headingText, context)
           styleHeading(sb, start, level, context)
           afterList = false
           i++
@@ -1310,6 +1409,7 @@ private constructor(
     private fun styleHeading(sb: SpannableStringBuilder, start: Int, level: Int, context: RenderContext) {
       val style = context.style
       val end = sb.length
+      if (start >= end) return
       val sizePx = (style.headingSizes[level - 1] * context.density).roundToInt()
       sb.setSpan(AbsoluteSizeSpan(sizePx, false), start, end, EXCLUSIVE)
       sb.setSpan(StyleSpan(Typeface.BOLD), start, end, EXCLUSIVE)
@@ -1620,8 +1720,8 @@ private constructor(
             }
           }
           imgUrl != null -> {
-            // One wait per image and render, however often the document shows it.
-            val bitmap = requestImage(imgUrl, if (context.awaited.add(imgUrl)) context.onImageLoaded else null)
+            // One wait per image and view, however often the document renders or streams.
+            val bitmap = requestImage(imgUrl, context)
             if (bitmap == null) context.missingImages = true
             sb.append("\uFFFC")
             sb.setSpan(

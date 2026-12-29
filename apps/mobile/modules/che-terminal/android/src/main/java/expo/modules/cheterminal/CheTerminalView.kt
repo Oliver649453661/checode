@@ -72,6 +72,11 @@ class CheTerminalView(context: Context, appContext: AppContext) : ExpoView(conte
   private var measuredRows = 0
   private var clearingInput = false
   private var isCleanedUp = false
+  private var snapshotScheduled = false
+  private val snapshotRunnable = Runnable {
+    snapshotScheduled = false
+    renderSnapshotNow()
+  }
   private var backgroundColorValue = Color.parseColor("#24292E")
   private var foregroundColorValue = Color.parseColor("#D1D5DA")
   private var mutedForegroundColorValue = Color.parseColor("#959DA5")
@@ -83,6 +88,7 @@ class CheTerminalView(context: Context, appContext: AppContext) : ExpoView(conte
       if (field == value) return
       field = value
       contentDescription = "che-terminal-$value"
+      streamedOutput = null
       recreateTerminal()
     }
 
@@ -196,27 +202,27 @@ class CheTerminalView(context: Context, appContext: AppContext) : ExpoView(conte
       override fun selectWordAt(col: Int, row: Int): Boolean {
         if (terminalHandle == 0L) return false
         val selected = GhosttyBridge.nativeSelectWordAt(terminalHandle, col, row)
-        if (selected) renderSnapshot()
+        if (selected) renderSnapshotNow()
         return selected
       }
 
       override fun extendSelection(anchorCol: Int, anchorRow: Int, col: Int, row: Int) {
         if (terminalHandle == 0L) return
         GhosttyBridge.nativeExtendSelection(terminalHandle, anchorCol, anchorRow, col, row)
-        renderSnapshot()
+        renderSnapshotNow()
       }
 
       override fun selectAll(): Boolean {
         if (terminalHandle == 0L) return false
         val selected = GhosttyBridge.nativeSelectAll(terminalHandle)
-        if (selected) renderSnapshot()
+        if (selected) renderSnapshotNow()
         return selected
       }
 
       override fun clearSelection() {
         if (terminalHandle == 0L) return
         GhosttyBridge.nativeClearSelection(terminalHandle)
-        renderSnapshot()
+        renderSnapshotNow()
       }
 
       override fun selectionText(): String? =
@@ -414,6 +420,8 @@ class CheTerminalView(context: Context, appContext: AppContext) : ExpoView(conte
   }
 
   private fun destroyTerminal() {
+    terminalCanvas.removeCallbacks(snapshotRunnable)
+    snapshotScheduled = false
     if (terminalHandle == 0L) return
     GhosttyBridge.nativeDestroy(terminalHandle)
     terminalHandle = 0L
@@ -470,8 +478,17 @@ class CheTerminalView(context: Context, appContext: AppContext) : ExpoView(conte
     }
   }
 
+  // Coalesce burst writes to at most one Ghostty snapshot + canvas redraw per vsync frame.
   private fun renderSnapshot() {
-    if (terminalHandle == 0L) return
+    if (isCleanedUp || terminalHandle == 0L || snapshotScheduled) return
+    snapshotScheduled = true
+    terminalCanvas.postOnAnimation(snapshotRunnable)
+  }
+
+  private fun renderSnapshotNow() {
+    terminalCanvas.removeCallbacks(snapshotRunnable)
+    snapshotScheduled = false
+    if (isCleanedUp || terminalHandle == 0L) return
     TerminalFrame.decode(
       GhosttyBridge.nativeSnapshot(terminalHandle)
     )?.let(terminalCanvas::setFrame)

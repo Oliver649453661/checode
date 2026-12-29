@@ -227,6 +227,7 @@ class HybridCheWebSocket private constructor(
     private val sharedClient: OkHttpClient = OkHttpClient.Builder()
       .pingInterval(25, TimeUnit.SECONDS)
       .readTimeout(0, TimeUnit.MILLISECONDS)
+      .minWebSocketMessageToCompress(Long.MAX_VALUE)
       .build()
 
     override fun constructor(url: String, headers: Map<String, String>) =

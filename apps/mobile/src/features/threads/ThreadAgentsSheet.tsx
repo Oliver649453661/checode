@@ -1,25 +1,15 @@
-import { useAtomMount, useAtomValue } from "@effect/atom-react";
-import type { EnvironmentThreadShell } from "@cheche/client-runtime/state/shell";
+import { useAtomValue } from "@effect/atom-react";
 import {
   deriveThreadSubagentsOverview,
-  hasAnyThreadSubagents,
   subagentThreadTarget,
   type SubagentThreadTarget,
   type ThreadSubagentOverviewRow,
-  type ThreadTurnSubagents,
 } from "@cheche/client-runtime/state/thread-subagents";
-import {
-  isOrchestrationV2WorkActive,
-  type EnvironmentId,
-  type OrchestrationV2ThreadProjection,
-  type OrchestrationV2ThreadShell,
-  type ThreadId,
-} from "@cheche/contracts";
+import { isOrchestrationV2WorkActive, type EnvironmentId } from "@cheche/contracts";
 import { deriveSubagentElapsedMs } from "@cheche/shared/orchestrationTiming";
 import { formatDuration } from "@cheche/shared/orchestrationTimingCopy";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import * as DateTime from "effect/DateTime";
-import { Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
 import { T, useGT, useMessages } from "gt-react-native";
 import { use } from "react";
@@ -30,11 +20,7 @@ import { AppBar } from "../../components/ui/AppBar";
 import { SheetHeader } from "../../components/ui/SheetHeader";
 import { SheetPane } from "../../components/ui/SheetPane";
 import { AppText as Text } from "../../components/ui/AppText";
-import {
-  environmentThreadDetails,
-  environmentThreadShells,
-  threadFamilies,
-} from "../../state/threads";
+import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
 import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
 import { SubagentRow } from "./SubagentRow";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
@@ -45,72 +31,11 @@ import { useLinkedThreadReach } from "../../state/linkedThread";
 
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
 import { useOpenLinkedThreadRead } from "./useOpenLinkedThread";
+import { useMountThreadFamily, type ThreadSubagentsTarget } from "./useThreadSubagents";
 
-type AgentsTarget = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
-
-type ThreadAgentsSheetProps = StaticScreenProps<AgentsTarget> & {
+type ThreadAgentsSheetProps = StaticScreenProps<ThreadSubagentsTarget> & {
   readonly presentation?: "sheet" | "inspector";
 };
-
-const EMPTY_TURN_SUBAGENTS_ATOM = Atom.make<ThreadTurnSubagents | null>(null).pipe(
-  Atom.withLabel("mobile-thread-turn-subagents:empty"),
-);
-const EMPTY_SUBAGENTS_SOURCE_ATOM = Atom.make<Pick<
-  OrchestrationV2ThreadProjection,
-  "runs" | "subagents"
-> | null>(null).pipe(Atom.withLabel("mobile-thread-subagents-source:empty"));
-const EMPTY_DESCENDANT_SUBAGENTS_ATOM = Atom.make<ReadonlyArray<OrchestrationV2ThreadShell>>(
-  [],
-).pipe(Atom.withLabel("mobile-thread-descendant-subagents:empty"));
-const EMPTY_THREAD_SHELL_ATOM = Atom.make<EnvironmentThreadShell | null>(null).pipe(
-  Atom.withLabel("mobile-thread-running-subagents:empty"),
-);
-const NO_FAMILY_MOUNT_ATOM = Atom.make(null).pipe(
-  Atom.withLabel("mobile-thread-family-mount:empty"),
-);
-
-function useMountThreadFamily(target: AgentsTarget | null, scope: "badge" | "sheet"): void {
-  useAtomMount(
-    target === null
-      ? NO_FAMILY_MOUNT_ATOM
-      : threadFamilies.mountAtom(target.environmentId, target.threadId, scope),
-  );
-}
-
-export function useThreadTurnSubagents(target: AgentsTarget | null): ThreadTurnSubagents | null {
-  return useAtomValue(
-    target === null
-      ? EMPTY_TURN_SUBAGENTS_ATOM
-      : environmentThreadDetails.turnSubagentsAtom(target),
-  );
-}
-
-export function useThreadHasSubagents(target: AgentsTarget | null): boolean {
-  useMountThreadFamily(target, "badge");
-  const subagentsSource = useAtomValue(
-    target === null
-      ? EMPTY_SUBAGENTS_SOURCE_ATOM
-      : environmentThreadDetails.subagentsSourceAtom(target),
-  );
-  const descendantShells = useAtomValue(
-    target === null
-      ? EMPTY_DESCENDANT_SUBAGENTS_ATOM
-      : environmentThreadShells.descendantSubagentsAtom(target),
-  );
-  const hasRunningSubagent = useAtomValue(
-    target === null
-      ? EMPTY_THREAD_SHELL_ATOM
-      : environmentThreadShells.quietThreadShellAtom(target),
-    (shell) => (shell?.runningSubagentCount ?? 0) > 0,
-  );
-  if (target === null) return false;
-  if (hasRunningSubagent) return true;
-  return hasAnyThreadSubagents({
-    currentThreadId: target.threadId,
-    projection: subagentsSource,
-    shells: descendantShells,
-  });
-}
 
 export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
   const target = props.route.params;

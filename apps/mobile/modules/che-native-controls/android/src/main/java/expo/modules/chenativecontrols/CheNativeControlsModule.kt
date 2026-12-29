@@ -1,11 +1,15 @@
 package expo.modules.chenativecontrols
 
+import android.app.Activity
+import android.app.Application
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.format.DateFormat
 import androidx.annotation.RequiresApi
@@ -17,6 +21,8 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
 import java.net.URI
+import java.util.Collections
+import java.util.IdentityHashMap
 
 class CheNativeControlsModule : Module() {
   private var filePreviewPromise: Promise? = null
@@ -24,6 +30,10 @@ class CheNativeControlsModule : Module() {
   @Suppress("TooGenericExceptionCaught") // Clear the pending promise before rethrowing.
   override fun definition() = ModuleDefinition {
     Name("CheNativeControls")
+
+    OnCreate {
+      ensureBackgroundDurationTracker()
+    }
 
     // React Native sets this once, at launch, from the system theme rather than the app's.
     AsyncFunction("setNavigationBarStyle") { light: Boolean ->
@@ -37,6 +47,11 @@ class CheNativeControlsModule : Module() {
     Function("is24HourFormat") {
       val context = appContext.reactContext ?: error("The app is not active.")
       DateFormat.is24HourFormat(context)
+    }
+
+    Function("getLastBackgroundDurationMs") {
+      ensureBackgroundDurationTracker()
+      AndroidBackgroundDurationTracker.lastBackgroundDurationMs
     }
 
     AsyncFunction("generateDpopKey") { CheDpopKeys.generate() }
@@ -117,6 +132,87 @@ class CheNativeControlsModule : Module() {
         ?.resolve("che-showcase-ready")
         ?.writeText(scene)
     }
+  }
+
+  private fun ensureBackgroundDurationTracker() {
+    val application = appContext.reactContext?.applicationContext as? Application ?: return
+    AndroidBackgroundDurationTracker.ensureInitialized(application, appContext.currentActivity)
+  }
+}
+
+/**
+ * Tracks monotonic background duration across Activity transitions using a real Set<Activity>,
+ * avoiding headless-launch drift while counting deep sleep via SystemClock.elapsedRealtime().
+ */
+private object AndroidBackgroundDurationTracker {
+  private val lock = Any()
+  private var initialized = false
+  private val startedActivities: MutableSet<Activity> =
+    Collections.newSetFromMap(IdentityHashMap())
+  private var backgroundedAtMs: Long? = null
+  private var completedDurationMs: Double? = null
+
+  val lastBackgroundDurationMs: Double?
+    get() = synchronized(lock) { completedDurationMs }
+
+  fun ensureInitialized(application: Application, currentActivity: Activity?) {
+    val shouldRegister = synchronized(lock) {
+      if (currentActivity != null && !currentActivity.isFinishing && !currentActivity.isDestroyed) {
+        startedActivities.add(currentActivity)
+      }
+      if (initialized) {
+        false
+      } else {
+        initialized = true
+        true
+      }
+    }
+    if (!shouldRegister) return
+    application.registerActivityLifecycleCallbacks(
+      object : Application.ActivityLifecycleCallbacks {
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+
+        override fun onActivityStarted(activity: Activity) {
+          val nowMs = SystemClock.elapsedRealtime()
+          synchronized(lock) {
+            val wasEmpty = startedActivities.isEmpty()
+            startedActivities.add(activity)
+            if (wasEmpty) {
+              val started = backgroundedAtMs
+              completedDurationMs = if (started != null) {
+                (nowMs - started).coerceAtLeast(0L).toDouble()
+              } else {
+                null
+              }
+              backgroundedAtMs = null
+            }
+          }
+        }
+
+        override fun onActivityResumed(activity: Activity) {
+          synchronized(lock) { startedActivities.add(activity) }
+        }
+
+        override fun onActivityPaused(activity: Activity) = Unit
+
+        override fun onActivityStopped(activity: Activity) {
+          val nowMs = SystemClock.elapsedRealtime()
+          synchronized(lock) {
+            startedActivities.remove(activity)
+            if (!activity.isChangingConfigurations && startedActivities.isEmpty()) {
+              backgroundedAtMs = nowMs
+              completedDurationMs = null
+            }
+          }
+        }
+
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+
+        override fun onActivityDestroyed(activity: Activity) {
+          synchronized(lock) { startedActivities.remove(activity) }
+        }
+      },
+    )
   }
 }
 

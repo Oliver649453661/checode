@@ -67,6 +67,7 @@ export type AudioCppLibrary = {
     path: string,
     options: { readonly backend: string; readonly threads: number },
   ) => AudioCppModel;
+  readonly dispose: () => void;
 };
 
 /**
@@ -187,6 +188,25 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
   };
   const registry: [unknown] = [null];
   check(native.registryCreate(null, registry), "registry creation");
+  let libraryDisposed = false;
+  const assertLibraryAlive = () => {
+    if (libraryDisposed) throw new Error("audio.cpp library has been disposed.");
+  };
+  const validateAudio = (audio: AudioCppAudio, operation: string) => {
+    if (
+      !Number.isInteger(audio.channels) ||
+      audio.channels <= 0 ||
+      audio.samples.length % audio.channels !== 0
+    ) {
+      throw new Error(
+        `audio.cpp ${operation} requires positive integer channels dividing samples.length.`,
+      );
+    }
+    if (!Number.isFinite(audio.sampleRate) || audio.sampleRate <= 0) {
+      throw new Error(`audio.cpp ${operation} requires a positive sampleRate.`);
+    }
+    return audio.samples.length / audio.channels;
+  };
 
   const openSession = (model: unknown, mode: string, backend: string, threads: number) => {
     const session: [unknown] = [null];
@@ -220,6 +240,7 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
   return {
     buildVersion: native.buildVersion(),
     loadAligner(path, { backend, threads }) {
+      assertLibraryAlive();
       const loaded: [unknown] = [null];
       check(native.modelLoad(registry[0], path, null, null, loaded), "model load");
       const model = loaded[0];
@@ -254,9 +275,15 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
         native.modelFree(model);
         throw error;
       }
+      let disposed = false;
+      const assertAlive = () => {
+        if (disposed) throw new Error("audio.cpp aligner has been disposed.");
+      };
       return {
         backend: sessionBackend,
         align({ audio, text, language, options = {} }) {
+          assertAlive();
+          const frames = validateAudio(audio, "request audio");
           const request = native.requestCreate();
           if (!request) throw new Error("audio.cpp could not allocate a request.");
           const result: [unknown] = [null];
@@ -266,7 +293,7 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
               native.requestSetAudio(
                 request,
                 audio.samples,
-                audio.samples.length / audio.channels,
+                frames,
                 audio.sampleRate,
                 audio.channels,
               ),
@@ -276,7 +303,8 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
               check(native.requestSetOption(request, key, value), `request option ${key}`);
             check(native.sessionRun(session, request, result), "alignment");
             const words: AudioCppAlignedWord[] = [];
-            for (let index = 0; index < Number(native.wordCount(result[0])); index++) {
+            const wordTotal = Number(native.wordCount(result[0]));
+            for (let index = 0; index < wordTotal; index++) {
               const word: [string] = [""];
               const start: [number | bigint] = [0];
               const end: [number | bigint] = [0];
@@ -294,12 +322,15 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
           }
         },
         dispose() {
+          if (disposed) return;
+          disposed = true;
           native.sessionFree(session);
           native.modelFree(model);
         },
       };
     },
     loadSpeechModel(path, { backend, threads }) {
+      assertLibraryAlive();
       const loaded: [unknown] = [null];
       check(native.modelLoad(registry[0], path, null, null, loaded), "model load");
       const model = loaded[0];
@@ -322,19 +353,30 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
         throw error;
       }
       const languages: string[] = [];
-      for (let index = 0; index < native.languageCount(model); index++) {
+      const languageTotal = Number(native.languageCount(model));
+      for (let index = 0; index < languageTotal; index++) {
         const language: [string] = [""];
         if (native.language(model, index, language) === 0 && language[0])
           languages.push(language[0]);
       }
+      let disposed = false;
+      let activeStreamId = 0;
+      let closeActiveStream: (() => void) | null = null;
+      const assertAlive = () => {
+        if (disposed) throw new Error("audio.cpp speech model has been disposed.");
+      };
       return {
         family: native.modelFamily(model),
         backend: sessionBackend,
         languages,
         stream({ text, language, options = {}, voiceAudio }) {
-          const request = native.requestCreate();
-          if (!request) throw new Error("audio.cpp could not allocate a request.");
-          const build = () => {
+          assertAlive();
+          const voiceFrames = voiceAudio ? validateAudio(voiceAudio, "voice audio") : 0;
+          // Close the previous stream before advancing the generation so only its session resets.
+          closeActiveStream?.();
+          closeActiveStream = null;
+          const streamId = ++activeStreamId;
+          const populateRequest = (request: unknown) => {
             check(native.requestSetText(request, text, language ?? null), "request text");
             for (const [key, value] of Object.entries(options))
               check(native.requestSetOption(request, key, value), `request option ${key}`);
@@ -343,7 +385,7 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
                 native.requestSetVoiceAudio(
                   request,
                   voiceAudio.samples,
-                  voiceAudio.samples.length / voiceAudio.channels,
+                  voiceFrames,
                   voiceAudio.sampleRate,
                   voiceAudio.channels,
                 ),
@@ -351,31 +393,38 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
               );
           };
           if (!streaming) {
-            // Generates the whole text in one call, which `next` makes so it can be cancelled first.
+            // Defer native request allocation until `next` so abandoned streams never leak.
             let pending = true;
             const close = () => {
               if (!pending) return;
               pending = false;
-              native.requestFree(request);
+              if (activeStreamId === streamId) closeActiveStream = null;
             };
+            closeActiveStream = close;
             return {
               next() {
-                if (!pending) return undefined;
+                if (!pending || disposed || activeStreamId !== streamId) return undefined;
+                pending = false;
+                if (activeStreamId === streamId) closeActiveStream = null;
+                const request = native.requestCreate();
+                if (!request) throw new Error("audio.cpp could not allocate a request.");
                 const result: [unknown] = [null];
                 try {
-                  build();
+                  populateRequest(request);
                   check(native.sessionRun(session, request, result), "synthesis");
                   return readAudio(result[0]);
                 } finally {
                   if (result[0]) native.resultFree(result[0]);
-                  close();
+                  native.requestFree(request);
                 }
               },
               close,
             };
           }
+          const request = native.requestCreate();
+          if (!request) throw new Error("audio.cpp could not allocate a request.");
           try {
-            build();
+            populateRequest(request);
             // Starting copies the request into the session, so it can be freed right away.
             check(native.streamStart(session, request), "stream start");
           } finally {
@@ -385,11 +434,15 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
           const close = () => {
             if (!open) return;
             open = false;
-            native.streamReset(session);
+            if (activeStreamId === streamId) {
+              closeActiveStream = null;
+              if (!disposed) native.streamReset(session);
+            }
           };
+          closeActiveStream = close;
           return {
             next() {
-              if (!open) return undefined;
+              if (!open || disposed || activeStreamId !== streamId) return undefined;
               const event: [unknown] = [null];
               try {
                 check(native.streamNextEvent(session, event), "synthesis");
@@ -411,10 +464,22 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
           };
         },
         dispose() {
+          if (disposed) return;
+          closeActiveStream?.();
+          closeActiveStream = null;
+          disposed = true;
           native.sessionFree(session);
           native.modelFree(model);
         },
       };
+    },
+    dispose() {
+      if (libraryDisposed) return;
+      libraryDisposed = true;
+      if (registry[0]) {
+        native.registryFree(registry[0]);
+        registry[0] = null;
+      }
     },
   };
 }

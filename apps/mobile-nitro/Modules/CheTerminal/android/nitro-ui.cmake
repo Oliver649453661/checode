@@ -9,7 +9,7 @@ set_target_properties(
 
 target_include_directories(
   CheTerminal
-  PRIVATE "${Che_REPO_ROOT}/native/libghostty-vt/include"
+  PRIVATE "${Che_REPO_ROOT}/native/libghostty-vt/include" "${Che_REPO_ROOT}/native/che-terminal"
 )
 
 target_link_libraries(CheTerminal che-ghostty-vt log)
@@ -22,6 +22,6 @@ target_sources(
 )
 target_include_directories(
   NitroUIRuntime
-  PRIVATE "${Che_REPO_ROOT}/native/libghostty-vt/include"
+  PRIVATE "${Che_REPO_ROOT}/native/libghostty-vt/include" "${Che_REPO_ROOT}/native/che-terminal"
 )
 target_link_libraries(NitroUIRuntime PRIVATE che-ghostty-vt log)
