@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
+import { vitePlusCommand } from "../check-changed-command.ts";
 import { readWorkspace } from "../lib/ci-changes.cjs";
 import { releasePackageFiles } from "../lib/tagged-source-version.ts";
 
@@ -212,7 +213,8 @@ try {
     },
   );
 
-  NodeChildProcess.execFileSync("vp", ["install", "--lockfile-only", "--ignore-scripts"], {
+  const [vpCommand, vpArgs] = vitePlusCommand(["install", "--lockfile-only", "--ignore-scripts"]);
+  NodeChildProcess.execFileSync(vpCommand, vpArgs, {
     cwd: tempRoot,
     stdio: "inherit",
   });
