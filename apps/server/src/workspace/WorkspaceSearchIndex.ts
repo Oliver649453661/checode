@@ -1162,6 +1162,21 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   });
   const hasIncompleteInitialScan = () => (initialScanTimedOut ? isScanning : Effect.succeed(false));
 
+  let pathScanReady = variant === "paths";
+  // When a `"content"` index serves path searches, wait only for the file scan, not content warmup.
+  const ensurePathsReady = Effect.fn("WorkspaceSearchIndex.ensurePathsReady")(function* () {
+    if (pathScanReady) return;
+    const deadline = (yield* Clock.currentTimeMillis) + WORKSPACE_INDEX_SCAN_TIMEOUT_MS;
+    while (yield* isScanning) {
+      if ((yield* Clock.currentTimeMillis) >= deadline) {
+        initialScanTimedOut = true;
+        return;
+      }
+      yield* Effect.sleep("25 millis");
+    }
+    pathScanReady = true;
+  });
+
   const isContentIndexReady = Effect.fn("WorkspaceSearchIndex.isContentIndexReady")(function* () {
     if (!contentIndexPending) return true;
     const progress = yield* Effect.promise(() =>
@@ -1903,6 +1918,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
 
   const list: WorkspaceSearchIndex["Service"]["list"] = Effect.fn("WorkspaceSearchIndex.list")(
     function* () {
+      yield* ensurePathsReady();
       const incompleteBeforeQuery = yield* hasIncompleteInitialScan();
       const result = yield* searchVisible(
         "",
@@ -2005,6 +2021,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     // matching is subsequence-based, so dropping them still matches "[id]" and "a{b}" paths.
     // "{" is dropped only when the query finds nothing as a glob, so "*.{ts,tsx}" keeps working.
     const query = rawQuery.replaceAll("[", "");
+    yield* ensurePathsReady();
     const incompleteBeforeQuery = yield* hasIncompleteInitialScan();
     let mapped = yield* searchNames(query, limit, kind, imageOnly);
     if (mapped.entries.length === 0 && query.includes("{")) {
