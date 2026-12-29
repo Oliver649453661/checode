@@ -178,6 +178,9 @@ describe("DesktopAppIdentity", () => {
           assert.isDefined(runtimeName);
           assert.equal(runtimeName, `CheCode ${stage}`);
           assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
+          assert.equal(calls.setAboutPanelOptions.length, 0);
+
+          yield* identity.configureAboutPanel;
           assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `CheCode (${stage})`);
         }),
         { calls, environment },

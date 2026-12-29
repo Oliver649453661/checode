@@ -66,6 +66,16 @@ export class DesktopBackendOutputLogFactory extends Context.Service<
   }
 >()("@cheche/desktop/app/DesktopObservability/DesktopBackendOutputLogFactory") {}
 
+/** Shares the cold-boot settings.json parse with DesktopBackendConfiguration to avoid a duplicate read. */
+export class PersistedObservabilitySettingsCache extends Context.Service<
+  PersistedObservabilitySettingsCache,
+  {
+    readonly consumeInitial: (
+      settingsPath: string,
+    ) => Effect.Effect<Option.Option<PersistedServerObservabilitySettings>>;
+  }
+>()("@cheche/desktop/app/DesktopObservability/PersistedObservabilitySettingsCache") {}
+
 const textEncoder = new TextEncoder();
 
 export type DesktopLogAnnotations = Record<string, unknown>;
@@ -384,6 +394,7 @@ const resolveOtlpEndpoints = Effect.gen(function* () {
       logs: undefined,
       warnings: otel.warnings,
       resourceAttributes: otel.resourceAttributes,
+      persisted: Option.none<PersistedServerObservabilitySettings>(),
     };
   }
 
@@ -415,6 +426,7 @@ const resolveOtlpEndpoints = Effect.gen(function* () {
     ),
     warnings: otel.warnings,
     resourceAttributes: otel.resourceAttributes,
+    persisted: Option.some(persisted),
   };
 });
 
@@ -715,12 +727,31 @@ const layerTelemetry = Layer.unwrap(
       }),
     ).pipe(Layer.provide(OtlpExporter.layerFlusher));
 
+    const persistedCacheRef = yield* Ref.make(
+      Option.map(endpoints.persisted, (settings) => ({
+        path: environment.serverSettingsPath,
+        settings,
+      })),
+    );
+    const layerPersistedCache = Layer.succeed(
+      PersistedObservabilitySettingsCache,
+      PersistedObservabilitySettingsCache.of({
+        consumeInitial: Effect.fnUntraced(function* (settingsPath: string) {
+          return yield* Ref.modify(persistedCacheRef, (cached) =>
+            Option.isSome(cached) && cached.value.path === settingsPath
+              ? ([Option.some(cached.value.settings), Option.none()] as const)
+              : ([Option.none(), cached] as const),
+          );
+        }),
+      }),
+    );
+
     const layerOtelWarnings = Layer.effectDiscard(
       Effect.forEach(endpoints.warnings, (warning) => Effect.logWarning(warning)),
     );
 
     return layerOtelWarnings.pipe(
-      Layer.provideMerge(Layer.mergeAll(layerLogger, layerTracer)),
+      Layer.provideMerge(Layer.mergeAll(layerLogger, layerTracer, layerPersistedCache)),
       Layer.provide(OtelEnvironment.layerResourceAttributes(endpoints.resourceAttributes)),
     );
   }),

@@ -42,7 +42,7 @@ import * as NodeURL from "node:url";
 
 import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
-import * as BrowserImport from "../../preview/BrowserImport/BrowserImport.ts";
+import * as BrowserImport from "../../preview/BrowserImport/BrowserImportService.ts";
 import * as LoopbackTunnel from "../../preview/LoopbackTunnel.ts";
 import * as PreviewManager from "../../preview/Manager.ts";
 import { normalizeCaptureFailure } from "../../preview/captureErrors.ts";

@@ -1227,6 +1227,8 @@ describe("PreviewManager", () => {
         Effect.gen(function* () {
           const guest = makeAttachingGuest(48);
           fromId.mockReturnValue(guest.wc);
+          yield* manager.prepareWebview(guest.wc);
+          expect(guest.attach).not.toHaveBeenCalled();
           yield* manager.createTab("tab_detached");
           yield* manager.registerWebview("tab_detached", 48);
           yield* Effect.yieldNow;
@@ -1696,6 +1698,9 @@ describe("PreviewManager", () => {
       expect(JSON.parse(yield* Queue.take(lines))).toEqual({ type: "detached", ...serverTab });
       expect(JSON.parse(yield* Queue.take(lines))).toEqual({ type: "attached", ...serverTab });
       expect(statuses.at(-1)?.kind).toBe("Success");
+      yield* manager.setShown("tab_1", true);
+      yield* manager.resetTabs!();
+      expect(Exit.isFailure(yield* Effect.exit(manager.refresh("tab_1")))).toBe(true);
     }).pipe(Effect.provide(managerLayer())),
   );
 

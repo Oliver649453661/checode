@@ -1,39 +1,24 @@
-import type {
-  DesktopDiscoveredSshHost,
-  DesktopSshEnvironmentBootstrap,
-  DesktopSshEnvironmentTarget,
-  DesktopSshEnvironmentEnsureOptions,
-} from "@cheche/contracts";
 import { CLI_RELEASE_BASE_URL_ENV } from "@cheche/shared/cliRelease";
-import * as NetService from "@cheche/shared/Net";
+import type * as NetService from "@cheche/shared/Net";
 import * as SshAuth from "@cheche/ssh/auth";
 import { resolveSshTarget } from "@cheche/ssh/command";
 import { discoverSshHosts } from "@cheche/ssh/config";
-import {
-  SshCommandError,
-  SshHostDiscoveryError,
-  SshInvalidTargetError,
-  SshLaunchError,
-  SshPairingError,
-  SshPasswordPromptError,
-  SshReadinessError,
-} from "@cheche/ssh/errors";
+import { SshPasswordPromptError } from "@cheche/ssh/errors";
 import * as SshTunnel from "@cheche/ssh/tunnel";
-import * as Context from "effect/Context";
 import type * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
-import * as HttpClient from "effect/http/HttpClient";
-import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import type * as Path from "effect/Path";
+import type * as HttpClient from "effect/http/HttpClient";
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Option from "effect/Option";
 import serverPackageJson from "../../../server/package.json" with { type: "json" };
 
 import type * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 
+import { DesktopSshEnvironment } from "./DesktopSshEnvironmentService.ts";
 import * as DesktopSshPasswordPrompts from "./DesktopSshPasswordPrompts.ts";
 
 export type DesktopSshEnvironmentRuntimeServices =
@@ -44,38 +29,6 @@ export type DesktopSshEnvironmentRuntimeServices =
   | Path.Path
   | HttpClient.HttpClient
   | NetService.NetService;
-
-export type DesktopSshEnvironmentOperationError =
-  | SshCommandError
-  | SshInvalidTargetError
-  | SshLaunchError
-  | SshPairingError
-  | SshReadinessError
-  | SshPasswordPromptError
-  | NetService.NetError;
-
-export type DesktopSshEnvironmentDiscoverError = SshHostDiscoveryError;
-
-export class DesktopSshEnvironment extends Context.Service<
-  DesktopSshEnvironment,
-  {
-    readonly discoverHosts: (input?: {
-      readonly homeDir?: string;
-    }) => Effect.Effect<readonly DesktopDiscoveredSshHost[], DesktopSshEnvironmentDiscoverError>;
-    readonly resolveHost: (
-      alias: string,
-    ) => Effect.Effect<DesktopSshEnvironmentTarget, SshCommandError | SshInvalidTargetError>;
-    readonly ensureEnvironment: (
-      target: DesktopSshEnvironmentTarget,
-      options?: DesktopSshEnvironmentEnsureOptions,
-    ) => Effect.Effect<DesktopSshEnvironmentBootstrap, DesktopSshEnvironmentOperationError>;
-    readonly finishTunnelClaim: (claim: string, retain: boolean) => Effect.Effect<void>;
-    readonly disconnectEnvironment: (
-      target: DesktopSshEnvironmentTarget,
-    ) => Effect.Effect<void, DesktopSshEnvironmentOperationError>;
-    readonly closeAllTunnels: Effect.Effect<void>;
-  }
->()("@cheche/desktop/ssh/DesktopSshEnvironment") {}
 
 export interface DesktopSshEnvironmentLayerOptions {
   readonly resolveCliRunner?: Effect.Effect<SshTunnel.RemoteCheRunnerOptions>;
@@ -123,17 +76,6 @@ export const readOrCreateLauncherId = Effect.fn("desktop.ssh.readOrCreateLaunche
 
 function discoverDesktopSshHostsEffect(input?: { readonly homeDir?: string }) {
   return discoverSshHosts(input ?? {});
-}
-
-const isSshPasswordPromptError = Schema.is(SshPasswordPromptError);
-
-export function isDesktopSshPasswordPromptCancellation(
-  error: unknown,
-): error is SshPasswordPromptError {
-  return (
-    isSshPasswordPromptError(error) &&
-    DesktopSshPasswordPrompts.isDesktopSshPasswordPromptCancellation(error.cause)
-  );
 }
 
 function unexpectedPasswordPromptError(error: never): never {

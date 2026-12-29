@@ -5,6 +5,7 @@ import {
   DesktopSnapShotId,
   type QuitConfirmationMode,
 } from "@cheche/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -249,6 +250,7 @@ function layerTest(input: {
     bounds: DesktopAppSettings.DesktopWindowBounds,
   ) => Effect.Effect<void>;
   readonly setPreviewMainWindow?: (window: Electron.BrowserWindow) => Effect.Effect<void>;
+  readonly onPreviewReset?: () => Effect.Effect<void>;
   readonly destroyAll?: Effect.Effect<void>;
   readonly onWindowCreate?: Effect.Effect<void>;
   readonly openedExternalUrls?: unknown[];
@@ -387,6 +389,7 @@ function layerTest(input: {
         Layer.mock(PreviewManager.PreviewManager)({
           getBrowserSession: () => Effect.succeed({} as Electron.Session),
           setMainWindow: input.setPreviewMainWindow ?? (() => Effect.void),
+          resetTabs: input.onPreviewReset ?? (() => Effect.void),
           prepareWebview: () => Effect.void,
           isBrowserPartition: (partition) => partition.startsWith("persist:checode-preview-"),
           getBrowserPartition: () => Effect.succeed("persist:checode-preview-test"),
@@ -1185,5 +1188,42 @@ describe("DesktopWindow", () => {
         );
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect(
+    "cleans up orphaned preview tabs on main-window did-navigate and render-process-gone",
+    () =>
+      Effect.gen(function* () {
+        const fakeWindow = makeFakeBrowserWindow();
+        const reloadReset = yield* Deferred.make<void>();
+        const crashReset = yield* Deferred.make<void>();
+        let resetCount = 0;
+        const layer = layerTest({
+          window: fakeWindow.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+          onPreviewReset: () =>
+            Effect.gen(function* () {
+              resetCount += 1;
+              if (resetCount === 1) yield* Deferred.succeed(reloadReset, undefined);
+              if (resetCount === 2) yield* Deferred.succeed(crashReset, undefined);
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+
+          fakeWindow.webContentsListeners.get("did-navigate")?.();
+          yield* Deferred.await(reloadReset);
+
+          fakeWindow.webContentsListeners.get("render-process-gone")?.(
+            {},
+            { reason: "clean-exit", exitCode: 0 },
+          );
+          yield* Deferred.await(crashReset);
+          assert.equal(resetCount, 2);
+        }).pipe(Effect.provide(layer));
+      }),
   );
 });

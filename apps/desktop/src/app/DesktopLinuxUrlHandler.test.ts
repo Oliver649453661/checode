@@ -13,6 +13,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopAssets from "./DesktopAssets.ts";
 import * as DesktopLinuxUrlHandler from "./DesktopLinuxUrlHandler.ts";
+import * as DesktopLinuxUrlHandlerEntry from "./DesktopLinuxUrlHandlerEntry.ts";
 
 interface RecordedRegistration {
   readonly directories: string[];
@@ -25,7 +26,7 @@ interface RecordedRegistration {
 
 const ICON_BYTES = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 const HANDLER_PATH = "/home/alice/.local/share/com.cheche.CheCode/open-url";
-const CURRENT_HANDLER = DesktopLinuxUrlHandler.renderAppImageUrlHandler({
+const CURRENT_HANDLER = DesktopLinuxUrlHandlerEntry.renderAppImageUrlHandler({
   appImagePath: "/home/alice/Applications/Che-Code.AppImage",
   executablePath: process.execPath,
   pid: process.pid,
@@ -184,7 +185,7 @@ const runRegister = (
   input: Parameters<typeof layerHandler>[1] = {},
 ) =>
   Effect.gen(function* () {
-    const handler = yield* DesktopLinuxUrlHandler.DesktopLinuxUrlHandler;
+    const handler = yield* DesktopLinuxUrlHandlerEntry.DesktopLinuxUrlHandler;
     yield* handler.register;
   }).pipe(Effect.provide(layerHandler(recorded, input)));
 
@@ -215,13 +216,13 @@ describe("DesktopLinuxUrlHandler", () => {
   ])("finds the launch path an update from $from to $to removed", ({ from, to, restored }) => {
     for (const dir of ["/home/alice/Applications", '/home/al ice/My "100%" $Apps\\x']) {
       const previous = dir + "/" + from;
-      const previousEntry = DesktopLinuxUrlHandler.renderUrlHandlerDesktopEntry({
+      const previousEntry = DesktopLinuxUrlHandlerEntry.renderUrlHandlerDesktopEntry({
         displayName: "CheCode (Beta)",
         execTarget: previous,
         scheme: "checode",
       });
       assert.equal(
-        DesktopLinuxUrlHandler.replacedVersionedAppImagePath({
+        DesktopLinuxUrlHandlerEntry.replacedVersionedAppImagePath({
           previousEntry,
           appImagePath: dir + "/" + to,
         }),
@@ -280,7 +281,7 @@ describe("DesktopLinuxUrlHandler", () => {
 
       assert.include(
         recorded.files[0]?.content,
-        DesktopLinuxUrlHandler.renderUrlHandlerDesktopEntry({
+        DesktopLinuxUrlHandlerEntry.renderUrlHandlerDesktopEntry({
           displayName: "CheCode (Alpha)",
           execTarget: process.execPath,
           scheme: "checode",

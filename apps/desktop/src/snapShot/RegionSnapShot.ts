@@ -7,6 +7,7 @@ import * as Electron from "electron";
 import type { ActiveWindow } from "./ActiveWindow.ts";
 
 const CAPTURE_TIMEOUT_MS = 15_000;
+const DEFAULT_IDLE_TTL_MS = 60_000;
 
 export type RegionSnapShotRequest = { readonly region: Electron.Rectangle };
 export type RegionSnapShotResult =
@@ -134,17 +135,39 @@ export type RegionSnapShotPool = {
 export function makeRegionSnapShotPool(
   workerPath: string,
   start: (workerPath: string) => RegionSnapShotProcess = startRegionSnapShotProcess,
+  options?: { readonly idleTtlMs?: number },
 ): RegionSnapShotPool {
+  const idleTtlMs = options?.idleTtlMs ?? DEFAULT_IDLE_TTL_MS;
   let standby: RegionSnapShotProcess | undefined;
   let inFlight: RegionSnapShotProcess | undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
-  const warm = () => {
-    if (closed || standby?.alive) return;
-    standby = start(workerPath);
+  const clearIdleTimer = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
   };
   const cool = () => {
+    clearIdleTimer();
     standby?.close();
     standby = undefined;
+  };
+  const scheduleIdleExit = () => {
+    clearIdleTimer();
+    if (closed || !standby?.alive || idleTtlMs <= 0) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = undefined;
+      cool();
+    }, idleTtlMs);
+    idleTimer.unref();
+  };
+  const warm = () => {
+    if (closed) return;
+    if (!standby?.alive) {
+      standby = start(workerPath);
+    }
+    scheduleIdleExit();
   };
   return {
     warm,
@@ -154,6 +177,7 @@ export function makeRegionSnapShotPool(
       if (inFlight?.alive) {
         throw new Error("Windows window capture is still in progress. Try again.");
       }
+      clearIdleTimer();
       const current = standby?.alive ? standby : start(workerPath);
       standby = undefined;
       inFlight = current;

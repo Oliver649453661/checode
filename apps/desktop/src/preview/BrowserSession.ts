@@ -952,7 +952,7 @@ ${{ url: truncateForPrompt(url) }}`),
           const clientHints = lowEntropyClientHints(process.versions.chrome, platform);
           // Electron adds client hints to subresources only; sites that compare them across a session reject navigations without them.
           browserSession.webRequest.onBeforeSendHeaders(
-            { urls: ["http://*/*", "https://*/*"] },
+            { urls: ["http://*/*", "https://*/*"], types: ["mainFrame", "subFrame"] },
             ({ url, resourceType, requestHeaders }, callback) => {
               callback(
                 (resourceType === "mainFrame" || resourceType === "subFrame") &&

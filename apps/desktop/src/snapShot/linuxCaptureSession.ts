@@ -8,6 +8,8 @@ import { nativeImage } from "electron";
 // Keep dbus-next out of desktop detection and PNG reads in the main process.
 
 export const HYPRLAND_CAPTURE_ACTION = "capture-window";
+export const HYPRLAND_CAPTURE_EXECUTABLE = "che-hyprland-snap-shot";
+export const KDE_CAPTURE_EXECUTABLE = "che-kde-snap-shot";
 
 export class CaptureSetupRequiredError extends Schema.TaggedError<CaptureSetupRequiredError>()(
   "CaptureSetupRequiredError",

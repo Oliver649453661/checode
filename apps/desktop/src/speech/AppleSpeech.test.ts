@@ -10,6 +10,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as AppleSpeech from "./AppleSpeech.ts";
+import * as AppleSpeechService from "./AppleSpeechService.ts";
 
 const encoder = new TextEncoder();
 const text = (value: string) => (value ? Stream.make(encoder.encode(value)) : Stream.empty);
@@ -89,7 +90,7 @@ describe("AppleSpeech", () => {
   ] as const)("maps helper output %j to %j", ([output, expected]) => {
     const { layer, commands } = setup(output);
     return Effect.gen(function* () {
-      const speech = yield* AppleSpeech.AppleSpeech;
+      const speech = yield* AppleSpeechService.AppleSpeech;
       assert.deepEqual(yield* speech.prepare("en-US"), expected);
       assert.deepEqual(commands, [
         ["/app/Resources/apple-speech/che-apple-speech", "prepare", "en-US"],
@@ -105,7 +106,7 @@ describe("AppleSpeech", () => {
     ([release, exitCode, expected, probes]) => {
       const { layer, commands } = setup({ stdout: '{"value":"en-US,fr-FR"}', exitCode }, release);
       return Effect.gen(function* () {
-        const speech = yield* AppleSpeech.AppleSpeech;
+        const speech = yield* AppleSpeechService.AppleSpeech;
         assert.deepEqual(yield* speech.supportedLocales, expected);
         assert.deepEqual(yield* speech.supportedLocales, expected);
         assert.lengthOf(commands, probes);
@@ -122,7 +123,7 @@ describe("AppleSpeech", () => {
     new DataView(pcm.buffer).setFloat32(9, -1, true);
     new DataView(pcm.buffer).setFloat32(13, 2, true);
     return Effect.gen(function* () {
-      const result = yield* (yield* AppleSpeech.AppleSpeech).transcribe(
+      const result = yield* (yield* AppleSpeechService.AppleSpeech).transcribe(
         "en-US",
         Buffer.from(pcm.buffer).subarray(1),
       );

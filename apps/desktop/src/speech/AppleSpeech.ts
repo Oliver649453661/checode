@@ -1,6 +1,5 @@
 import type { DesktopAppleSpeechResult } from "@cheche/contracts";
 import * as HostProcess from "@cheche/shared/HostProcess";
-import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -11,6 +10,7 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import { AppleSpeech } from "./AppleSpeechService.ts";
 
 const SAMPLE_RATE = 16_000;
 const MAX_PCM_BYTES = SAMPLE_RATE * Float32Array.BYTES_PER_ELEMENT * 5 * 60;
@@ -59,18 +59,6 @@ function encodeSpeechWav(pcmBytes: Uint8Array): Uint8Array {
   });
   return wav;
 }
-
-export class AppleSpeech extends Context.Service<
-  AppleSpeech,
-  {
-    readonly supportedLocales: Effect.Effect<readonly string[]>;
-    readonly prepare: (locale: string) => Effect.Effect<DesktopAppleSpeechResult>;
-    readonly transcribe: (
-      locale: string,
-      pcm: Uint8Array,
-    ) => Effect.Effect<DesktopAppleSpeechResult>;
-  }
->()("@cheche/desktop/speech/AppleSpeech") {}
 
 const unavailable: DesktopAppleSpeechResult = { ok: false, code: "unavailable" };
 const failed: DesktopAppleSpeechResult = { ok: false, code: "failed" };
